@@ -100,7 +100,8 @@ fn cpu_ticks() -> [u32; 4] {
 }
 
 fn disk(dir: &str) -> (u64, u64) {
-    let Ok(path) = CString::new(dir) else { return (0, 0) };
+    let there = std::path::Path::new(dir).ancestors().find(|path| path.exists()).unwrap_or("/".as_ref());
+    let Ok(path) = CString::new(there.as_os_str().as_encoded_bytes()) else { return (0, 0) };
     let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
     if unsafe { libc::statvfs(path.as_ptr(), &mut stat) } != 0 {
         return (0, 0);
@@ -189,6 +190,11 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn a_folder_that_is_gone_shows_the_disk_it_was_on() {
+        assert!(disk("/gone-for-leo/app").1 > 0);
+    }
 
     #[test]
     fn history_keeps_half_an_hour() {

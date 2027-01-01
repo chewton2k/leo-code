@@ -963,7 +963,7 @@ impl App {
         } else {
             let dir = root.to_owned();
             let ctx = ui.ctx().clone();
-            let files = FILES.get(root, move || crate::graph::files(&dir), move || ctx.request_repaint());
+            let files = FILES.get(root, move || crate::graph::every_file(&dir), move || ctx.request_repaint());
             // Filtering every indexed path is the costly part, so it is redone only when the query or the list changes.
             let (memo, key) = (egui::Id::new("composer-menu-memo"), format!("{q}\0{root}\0{:p}", Arc::as_ptr(&files)));
             match ui.data(|d| d.get_temp::<(String, Vec<Hit>)>(memo)).filter(|m| m.0 == key) {

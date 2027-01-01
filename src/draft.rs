@@ -64,6 +64,13 @@ pub fn pull(core: &Core, provider: Provider, project: &str, cwd: &str) -> Result
     Ok((title, body))
 }
 
+pub fn closing(body: String, issue: Option<&str>) -> String {
+    match issue {
+        Some(line) if !body.contains(line) => format!("{body}\n\n{line}").trim_start().to_string(),
+        _ => body,
+    }
+}
+
 pub(crate) fn unfenced(reply: &str) -> &str {
     let text = reply.trim();
     match text.strip_prefix("```").and_then(|t| t.strip_suffix("```")) {
@@ -122,6 +129,15 @@ pub(crate) fn small_model(core: &Core, provider: Provider, prompt: &str) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pull_request_from_an_issue_says_which_one_it_fixes() {
+        let line = Some("Fixes a/b#31");
+        assert_eq!(closing("Why it changed.".into(), line), "Why it changed.\n\nFixes a/b#31");
+        assert_eq!(closing(String::new(), line), "Fixes a/b#31");
+        assert_eq!(closing("Fixes a/b#31".into(), line), "Fixes a/b#31");
+        assert_eq!(closing("Why it changed.".into(), None), "Why it changed.");
+    }
 
     #[test]
     fn a_reply_becomes_a_clean_title_and_a_diff_never_carries_env_values() {

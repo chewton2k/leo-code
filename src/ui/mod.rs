@@ -1092,7 +1092,7 @@ impl App {
                     x.worktree_pending = self.worktree && copies;
                     if let Some(picked) = picked {
                         x.title = picked.title;
-                        x.harness.from = (x.worktree_pending || picked.here).then_some(picked.from);
+                        x.harness.from = (x.worktree_pending || picked.here || picked.from.pull.is_none()).then_some(picked.from);
                     }
                 });
                 if let Some(free) = self.approval_picks.remove(&project) {

@@ -1348,6 +1348,12 @@ impl Thread {
         }
     }
 
+    pub fn closes(&self) -> Option<String> {
+        let from = self.harness.from.as_ref().filter(|from| from.pull.is_none() && from.ticket.is_empty())?;
+        let ((_, owner, name), number) = (crate::github::repo_of(&from.url)?, from.url.rsplit('/').next()?.parse::<u64>().ok()?);
+        Some(format!("Fixes {owner}/{name}#{number}"))
+    }
+
     pub fn on_fork(&self) -> bool {
         self.harness.from.as_ref().is_some_and(|from| from.fork) || self.cwd.as_deref().is_some_and(|cwd| cwd.contains("/.leo/worktrees/pr-"))
     }
@@ -2680,6 +2686,19 @@ pub fn truncate(s: &str, max: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_a_github_issue_is_closed_by_its_pull_request() {
+        let core = crate::core::tests::TestDir::new().core();
+        let id = core.new_thread("", crate::state::Provider::Claude, "default", None);
+        let closes = |url: &str, pull, ticket: &str| {
+            core.edit(&id, |t| t.harness.from = Some(BranchFrom { name: "x".into(), pull, fork: false, url: url.into(), ticket: ticket.into() }));
+            core.lock().thread(&id).unwrap().closes()
+        };
+        assert_eq!(closes("https://github.com/a/b/issues/31", None, "").as_deref(), Some("Fixes a/b#31"));
+        assert_eq!(closes("https://github.com/a/b/pull/31", Some(31), ""), None);
+        assert_eq!(closes("https://linear.app/a/issue/ENG-31", None, "ENG-31"), None);
+    }
+
     #[test]
     fn projects_of_several_repos_get_their_own_blocks_until_every_stack_is_used() {
         let main = |id: usize| Project { id: id.to_string(), holds_repos: true, ..Default::default() };

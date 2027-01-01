@@ -379,7 +379,7 @@ impl App {
         let page = &mut self.lists.pages[usize::from(pull)];
         for fetch in &mut page.shelves {
             let Some((homes, result)) = fetch.job.as_ref().and_then(details::take) else { continue };
-            fetch.job = None;
+            (fetch.job, fetch.at) = (None, Some(Instant::now()));
             self.lists.reads += 1;
             self.lists.homes = homes;
             match result {

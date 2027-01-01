@@ -1285,6 +1285,7 @@ impl Core {
         };
         self.worktrees_kept.lock().unwrap().retain(|kept, _| paths.iter().any(|(_, path)| path == kept));
         for (repo, path) in paths {
+            let head = (!manual).then(|| self.settled_head(&repo, &path)).flatten();
             let _cleanup = self.worktree_cleanup.lock().unwrap();
             let (reclaim, clear, seen) = {
                 let st = self.lock();
@@ -1300,7 +1301,7 @@ impl Core {
                 let reclaim = !manual && threads.clone().all(|t| t.archived || merged(t) || finished(t));
                 let clear = manual || (st.settings.auto_clear_build_files && threads.clone().all(old));
                 let threads: Vec<_> = threads.map(|t| (&t.id, t.turn, t.last_active, t.archived, t.settled, merged(t))).collect();
-                (reclaim, clear, format!("{reclaim} {clear} {threads:?}"))
+                (reclaim, clear, format!("{reclaim} {clear} {head:?} {threads:?}"))
             };
             if !manual {
                 let mut kept = self.worktrees_kept.lock().unwrap();
@@ -1310,7 +1311,7 @@ impl Core {
                 kept.remove(&path);
             }
             if reclaim {
-                let copy = copies::Removal { repo: &repo, path: &path, command: self.cleanup_of(&repo), clear, merged: None, keep_record: true };
+                let copy = copies::Removal { repo: &repo, path: &path, command: self.cleanup_of(&repo), clear, merged: head.as_deref(), keep_record: true };
                 let _ = self.remove_copy(&copy, &|| !self.copy_busy(&self.lock(), &path));
                 (self.repaint)();
             } else if clear {
@@ -1575,6 +1576,7 @@ impl Core {
             }
             let t = blank_thread(st, project, chat.provider, &chat.model, None);
             (t.title, t.session, t.imported) = (chat.title.clone(), Some(chat.session.clone()), Some(chat.session.clone()));
+            t.final_text = items.iter().rev().find(|i| i.kind == Kind::Assistant).map(|i| i.text.clone());
             (t.items, t.last_active) = (items, unix_now());
             let id = t.id.clone();
             self.store.save_items(&id, &t.items);
@@ -6128,6 +6130,20 @@ pub(crate) mod tests {
         assert!(!Path::new(&path).exists());
         assert!(core.set_settled(&id, false));
         assert!(!core.lock().thread(&id).unwrap().settled);
+    }
+
+    #[test]
+    fn a_settled_thread_s_merged_commits_go_with_its_copy() {
+        for (known, gone) in [(true, true), (false, false)] {
+            let dir = TestDir::new();
+            let (core, _, id, path) = merged_copy(&dir);
+            if !known {
+                core.merges.lock().unwrap().clear();
+            }
+            core.edit(&id, |t| (t.settled, t.merged, t.settled_pull) = (true, true, 42));
+            core.clean_worktrees(unix_now(), false);
+            assert_eq!(!Path::new(&path).exists(), gone, "merged at GitHub: {known}");
+        }
     }
 
     #[test]

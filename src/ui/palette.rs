@@ -253,7 +253,7 @@ fn short_ask(item: &Item) -> Option<String> {
 
 fn references(mode: Mode, root: &str, query: &str) -> Vec<Entry> {
     if mode == Mode::Files {
-        let files = crate::graph::files(root);
+        let files = crate::graph::every_file(root);
         return composer::matching_files(&files, &query.to_lowercase(), 32)
             .map(|path| {
                 let (dir, file) = path.rsplit_once('/').unwrap_or(("", path));
@@ -548,7 +548,7 @@ impl App {
             return;
         }
         let key = |e: &Entry| (e.group, e.label.clone(), e.detail.clone());
-        let kept = palette.results.iter().flatten().nth(palette.sel).filter(|_| !edited).map(key);
+        let kept = palette.results.iter().flatten().nth(palette.sel).filter(|e| !edited && !(arrived && e.group == Group::Start)).map(key);
         let mut rows = self.palette_items(palette.mode, &palette.query);
         let at = rows.partition_point(|e| e.group < Group::Chats);
         rows.splice(at..at, self.found_in_chats(palette));
@@ -1357,6 +1357,16 @@ mod tests {
         palette.reads = u64::MAX;
         app.find_everything(&ctx, &mut palette, false);
         assert_eq!(palette.results.as_ref().unwrap()[palette.sel].group, Group::Start);
+
+        let found = palette.files.as_mut().unwrap().results.take();
+        app.project = Some(project);
+        palette.query = "zzz".into();
+        app.find_everything(&ctx, &mut palette, true);
+        assert_eq!(palette.results.as_ref().unwrap()[palette.sel].group, Group::Start);
+        let files = palette.files.as_mut().unwrap();
+        files.job = Some((files.changed, Arc::new(Mutex::new(found))));
+        app.find_everything(&ctx, &mut palette, false);
+        assert_eq!(palette.results.as_ref().unwrap()[palette.sel].group, Group::Files);
 
         assert!(matches!(palette.file_rows(false)[..], [Entry { cmd: Cmd::Insert(_), group: Group::Files, .. }]));
         palette.files.as_mut().unwrap().results = None;

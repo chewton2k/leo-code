@@ -510,7 +510,7 @@ impl App {
             let st = self.core.lock();
             let thread = st.thread(&past.id);
             let asked = thread.and_then(|t| t.items.iter().find(|i| i.kind == Kind::User)).map(|i| crate::github::shown(&i.text).chars().take(ASKED_CAP).collect::<String>());
-            (asked, thread.and_then(|t| t.final_text.clone()))
+            (asked, thread.and_then(|t| t.final_text.clone().or_else(|| t.items.iter().rev().find(|i| i.kind == Kind::Assistant).map(|i| i.text.clone()))))
         };
         let when = age(now, past.last_active);
         let exact_time = full_timestamp(past.last_active);

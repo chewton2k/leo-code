@@ -242,6 +242,12 @@ impl Core {
         ended
     }
 
+    pub(super) fn settled_head(&self, repo: &str, path: &str) -> Option<String> {
+        let number = self.lock().threads.iter().find(|t| t.cwd.as_deref() == Some(path) && t.settled && t.merged).map(|t| t.settled_pull)?;
+        let head = crate::git::head_commit(path)?;
+        self.merged_at(repo, path, &head, number).map(|_| head)
+    }
+
     pub(crate) fn finished_copies(&self, held: &[PathBuf]) -> Vec<FinishedCopy> {
         let serving = crate::machine::server_folders();
         self.storage_worktrees().into_iter().filter_map(|(repo, path)| {

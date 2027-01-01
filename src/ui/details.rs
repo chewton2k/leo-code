@@ -546,18 +546,19 @@ impl App {
 
     fn change_rows(&mut self, ui: &mut Ui) {
         let mut open_tab = None;
-        let totals = self.side.git.totals;
-        let changed = line(ui, "Changes", icon::GIT_DIFF, p().muted, |ui| {
+        let GitInfo { totals, loaded, .. } = self.side.git;
+        let plain = loaded && totals.is_none() && self.side.git.place.branch.is_empty();
+        let changed = !plain && line(ui, "Changes", icon::GIT_DIFF, p().muted, |ui| {
             name(ui, "Changes");
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| match totals {
-                Some((0, 0)) => {}
-                Some((added, removed)) => counts(ui, added, removed),
-                None => {
+                Some((added, removed)) if added + removed > 0 => counts(ui, added, removed),
+                None if !loaded => {
                     ui.label(small("…"));
                 }
+                _ => {}
             });
-        });
-        if changed.clicked() {
+        }).clicked();
+        if changed {
             open_tab = Some(changes::RightTab::Changes);
         }
         if line(ui, "Browse code", icon::FILE_CODE, p().muted, |ui| name(ui, "Browse code")).clicked() {
@@ -645,8 +646,8 @@ impl App {
         }
         if self.side.confirm_merge.as_ref().is_some_and(|(n, head)| *n == pr.number && *head == pr.head) {
             let method = self.core.lock().settings.merge_method;
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(format!("{} #{} into {}?", method.action(), pr.number, pr.base)).size(SMALL).color(p().warn));
+            ui.add(egui::Label::new(RichText::new(format!("{} #{} into {}?", method.action(), pr.number, pr.base)).size(SMALL).color(p().warn)).wrap());
+            ui.horizontal(|ui| {
                 if ui.button("Confirm merge").clicked() {
                     self.side.confirm_merge = None;
                     if let Some(dir) = self.side.dir.clone() {

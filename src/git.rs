@@ -988,6 +988,9 @@ pub fn review(target: &Target, action: Move) -> Result<Option<Discarded>, String
         _ => return Err(stale()),
     };
     if action == Move::Discard {
+        if *staged && !diff_bytes(root, &[], &paths, READ_TIMEOUT)?.0.is_empty() {
+            return Err(format!("{path} also has changes that are not staged. Unstage this one first, then discard it."));
+        }
         return reverse_change(root, path, patch, *staged, flags).map(Some);
     }
     apply_patch(root, &patch, flags).map_err(|e| format!("{path} could not be changed, so nothing was. {e}"))?;

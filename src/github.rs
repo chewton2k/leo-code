@@ -693,6 +693,8 @@ fn plainly(error: String) -> String {
     let lower = error.to_lowercase();
     if lower.contains("gh auth login") || lower.contains("http 401") {
         SIGNED_OUT.into()
+    } else if lower.contains("error connecting to") {
+        "Leo can't reach GitHub. Check your connection.".into()
     } else if lower.contains("no such file or directory (os error 2)") {
         "The GitHub command line tool (gh) is not installed on this Mac.".into()
     } else if lower.contains("no git remotes") || lower.contains("none of the git remotes") || lower.contains("not a git repository") {
@@ -703,7 +705,7 @@ fn plainly(error: String) -> String {
 }
 
 fn read_json(cwd: &str, args: &[&str]) -> Result<Value, String> {
-    serde_json::from_str(&read(cwd, args).map_err(plainly)?).map_err(|e| format!("gh: {e}"))
+    serde_json::from_str(&read(cwd, args).map_err(plainly)?).map_err(|_| "Leo could not read GitHub's answer. Try again.".into())
 }
 
 pub const PULL_DIFF_CAP: usize = 90_000;

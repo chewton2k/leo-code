@@ -176,6 +176,7 @@ impl RightTab {
 type ReloadJob = (String, String, Job<Result<LoadedFile, String>>);
 
 type TreeRow = (usize, bool, String, String);
+const TREE_ROWS: usize = 5_000;
 
 struct Tree {
     drafts: Vec<String>,
@@ -351,7 +352,7 @@ impl CodeEditor {
                 collapsed: &HashSet<String>,
                 out: &mut Vec<TreeRow>,
             ) {
-                if out.len() >= 600 {
+                if out.len() >= TREE_ROWS {
                     return;
                 }
                 let Some((dirs, mut files)) = children.remove(dir) else { return };
@@ -367,6 +368,7 @@ impl CodeEditor {
                 }
             }
             walk("", 0, &mut children, &self.collapsed_dirs, &mut rows);
+            rows.truncate(TREE_ROWS);
         }
         let rows = Arc::new(rows);
         let drafts = drafts.into_iter().map(str::to_string).collect();
@@ -1017,7 +1019,7 @@ impl App {
     fn refresh_editor_files(&mut self, ctx: &egui::Context) {
         let Some(root) = self.editor.root.clone() else { return };
         if self.editor.files_job.is_none() {
-            self.editor.files_job = Some((root.clone(), spawn_job(ctx, move || crate::graph::files(&root))));
+            self.editor.files_job = Some((root.clone(), spawn_job(ctx, move || crate::graph::every_file(&root))));
         }
     }
 
@@ -1287,6 +1289,11 @@ impl App {
             pick = Some(path.clone());
         }
         let mut toggle_dir = None;
+        let note = |ui: &mut Ui, words: &str| {
+            Frame::new().inner_margin(Margin { left: 8, right: 8, top: 12, bottom: 12 }).show(ui, |ui| {
+                ui.add(egui::Label::new(RichText::new(words).size(13.0).color(p().muted)).wrap());
+            });
+        };
         egui::ScrollArea::vertical().id_salt(if words.is_empty() { "code-explorer-tree" } else { "code-explorer-found" }).min_scrolled_height(0.0).auto_shrink(false).content_margin(Margin::symmetric(10, 0)).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             if rows.is_empty() && (words.is_empty() || self.editor.files_job.is_some() && hits.is_empty()) {
@@ -1315,6 +1322,11 @@ impl App {
             let mut recorded_first_file = false;
             for (at, &(depth, is_dir, ref full, ref name)) in rows.iter().enumerate() {
                 let active = picked.map_or_else(|| !is_dir && self.editor.open_path.as_deref() == Some(full.as_str()), |picked| picked == at);
+                let size = egui::vec2(ui.available_width(), ROW_HEIGHT);
+                if !active && !ui.is_rect_visible(egui::Rect::from_min_size(ui.cursor().min, size).expand(ROW_HEIGHT)) {
+                    ui.allocate_space(size);
+                    continue;
+                }
                 let indent = (depth as f32) * TREE_INDENT;
                 let resp = row(ui, full, active, 8.0 + indent, |ui| {
                     if is_dir {
@@ -1369,6 +1381,9 @@ impl App {
                 }
             }
             if words.is_empty() {
+                if rows.len() >= TREE_ROWS {
+                    note(ui, "More files aren't shown. Search to find them.");
+                }
                 return;
             }
             let digits = hits.iter().map(|hit| hit.line).max().unwrap_or(0).to_string().len();
@@ -1412,7 +1427,7 @@ impl App {
                     open = Some(hit.clone());
                 }
             }
-            let note = if looking {
+            let words = if looking {
                 "Searching…"
             } else if more && hits.is_empty() {
                 "Search took too long. Type more to narrow."
@@ -1423,9 +1438,7 @@ impl App {
             } else {
                 return;
             };
-            Frame::new().inner_margin(Margin { left: 8, right: 8, top: 12, bottom: 12 }).show(ui, |ui| {
-                ui.add(egui::Label::new(RichText::new(note).size(13.0).color(p().muted)).wrap());
-            });
+            note(ui, words);
         });
         if let Some(hit) = open {
             self.open_hit(ctx, hit);
@@ -1513,11 +1526,12 @@ impl App {
                         resp.request_focus();
                         self.editor.find_focus = false;
                     }
-                    if resp.has_focus() && ui.input(|i| i.key_pressed(Key::Escape)) {
+                    if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Escape)) {
                         close_find = true;
                     }
-                    if resp.has_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                    if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                         step = Some(!ui.input(|i| i.modifiers.shift));
+                        resp.request_focus();
                     }
                     let count_txt = if self.editor.find_query.trim().is_empty() {
                         String::new()
@@ -1542,8 +1556,7 @@ impl App {
                 self.editor.step_find(forward);
             }
             if close_find {
-                self.editor.cursor_pos = (1, 1);
-        self.editor.find_open = false;
+                self.editor.find_open = false;
                 self.editor.cached_matches.clear();
             }
         }
@@ -2606,6 +2619,9 @@ impl App {
         if selected.is_none() {
             lines::Reader::close(ui, open_lines(store));
         }
+        if selected != opened {
+            self.review.error = None;
+        }
         if loaded || selected.is_some() {
             ui.data_mut(|d| {
                 if let Some(selected) = selected {
@@ -2830,7 +2846,7 @@ impl App {
     fn review_error(&mut self, ui: &mut Ui, store: egui::Id) {
         let Some((_, error)) = self.review.error.clone().filter(|(owner, _)| *owner == store) else { return };
         Frame::new().outer_margin(Margin::symmetric(12, 4)).show(ui, |ui| {
-            error_state_with(ui, "Review failed", &error, |ui| {
+            error_state_with(ui, "That didn't work", &error, |ui| {
                 if icon_pill_button(ui, icon::ARROWS_CLOCKWISE, "Refresh diff", "Refresh diff").clicked() {
                     self.review.error = None;
                     self.refresh_changes(ui.ctx());
@@ -3215,6 +3231,10 @@ impl App {
         expanded
     }
 
+    pub(super) fn closes(&self) -> Option<String> {
+        self.core.lock().thread(self.git_thread.as_ref()?)?.closes()
+    }
+
     /// The provider that writes this thread's drafts: its own, when it can.
     pub(super) fn drafter(&self) -> Option<Provider> {
         let st = self.core.lock();
@@ -3225,11 +3245,11 @@ impl App {
     pub(super) fn start_draft(&mut self, ctx: &egui::Context, owner: egui::Id, diff: Option<String>) {
         let (Some(provider), Some(cwd), None) = (self.drafter(), self.git_project.clone(), &self.draft_job) else { return };
         self.draft_error = None;
-        let (core, for_pull, project) = (self.core.clone(), diff.is_none(), self.git_project_id().unwrap_or_default());
+        let (core, for_pull, project, issue) = (self.core.clone(), diff.is_none(), self.git_project_id().unwrap_or_default(), self.closes());
         self.draft_job = Some((owner, for_pull, spawn_job(ctx, move || {
             let text = match &diff {
                 Some(diff) => crate::draft::commit(&core, provider, &project, &cwd, diff).map(|title| (title, String::new())),
-                None => crate::draft::pull(&core, provider, &project, &cwd),
+                None => crate::draft::pull(&core, provider, &project, &cwd).map(|(title, body)| (title, crate::draft::closing(body, issue.as_deref()))),
             };
             let what = provider.short_label();
             text.map_err(|why| {
@@ -3585,13 +3605,17 @@ impl App {
             return true;
         }
         let Some(project) = self.project.clone() else { return false };
+        let composer = reuse && self.thread.is_none();
+        let provider = if composer { self.provider } else { provider };
         if !self.core.lock().settings.prefs(provider).enabled {
             self.toast_as(Tone::Warn, "Enable the review provider in Settings first.");
             return false;
         }
         let (model, effort) = {
             let st = self.core.lock();
-            if let Some(t) = self.thread.as_ref().and_then(|id| st.thread(id)).filter(|t| t.provider == provider) {
+            if composer {
+                (self.model.clone(), Some(self.effort.clone()).filter(|effort| !effort.is_empty()))
+            } else if let Some(t) = self.thread.as_ref().and_then(|id| st.thread(id)).filter(|t| t.provider == provider) {
                 (t.model.clone(), t.effort.clone())
             } else if st.settings.model == AUTO {
                 ("default".into(), None)
@@ -3600,6 +3624,9 @@ impl App {
             }
         };
         let id = self.core.new_thread(&project, provider, &model, None);
+        if composer {
+            self.core.use_last_options(&id);
+        }
         self.core.edit(&id, |t| t.effort = effort);
         // An explicit cwd makes the thread own the worktree and delete it with the thread.
         let project_path = self.project_path();

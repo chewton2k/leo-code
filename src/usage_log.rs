@@ -11,9 +11,10 @@ use std::io::{self, BufRead, BufReader, Read};
 use std::ops::AddAssign;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 const CACHE_VERSION: u32 = 3;
+const SAVE_EVERY: Duration = Duration::from_secs(10);
 const SQLITE_BIN: &str = "/usr/bin/sqlite3";
 const SQLITE_TIMEOUT: Duration = Duration::from_secs(10);
 const SQLITE_MAX_BYTES: usize = 64 * 1024 * 1024;
@@ -367,7 +368,7 @@ pub fn session_cost(rows: &[Row], sessions: &[(String, i64)], used: u64) -> Opti
 
 pub fn scan(home: &Path, homes: &Homes, store: &Store, since_unix: i64) -> io::Result<Vec<Row>> {
     let mut cache = load_cache(store);
-    let mut dirty = false;
+    let (mut dirty, mut saved) = (false, Instant::now());
 
     let mut claude_files = Vec::new();
     let claude_root = homes.claude.join("projects");
@@ -391,6 +392,7 @@ pub fn scan(home: &Path, homes: &Homes, store: &Store, since_unix: i64) -> io::R
 
     let mut claude: HashMap<u64, Row> = HashMap::new();
     for path in &claude_files {
+        keep_scan(store, &cache, &mut dirty, &mut saved);
         let Ok(meta) = fs::metadata(path) else { continue };
         let stamp = FileStamp::from_meta(&meta);
         if stamp.mtime_secs < since_unix {
@@ -424,6 +426,7 @@ pub fn scan(home: &Path, homes: &Homes, store: &Store, since_unix: i64) -> io::R
     let mut codex = HashMap::new();
     let mut read_paths = Vec::new();
     for path in &codex_files {
+        keep_scan(store, &cache, &mut dirty, &mut saved);
         let Ok(meta) = fs::metadata(path) else { continue };
         let stamp = FileStamp::from_meta(&meta);
         if stamp.mtime_secs < since_unix {
@@ -483,6 +486,7 @@ pub fn scan(home: &Path, homes: &Homes, store: &Store, since_unix: i64) -> io::R
 
     let mut counted = HashSet::new();
     for path in &agy_files {
+        keep_scan(store, &cache, &mut dirty, &mut saved);
         let Ok((stamp, wal)) = sqlite_stamp(path) else { continue };
         let modified = wal.map_or(stamp.mtime_secs, |wal| wal.mtime_secs.max(stamp.mtime_secs));
         if modified < since_unix {
@@ -541,6 +545,13 @@ fn load_cache(store: &Store) -> Cache {
         .and_then(|bytes| serde_json::from_slice::<Cache>(&bytes).ok())
         .filter(|c| c.version == CACHE_VERSION)
         .unwrap_or_else(|| Cache { version: CACHE_VERSION, files: HashMap::new() })
+}
+
+fn keep_scan(store: &Store, cache: &Cache, dirty: &mut bool, saved: &mut Instant) {
+    if *dirty && saved.elapsed() >= SAVE_EVERY {
+        save_cache(store, cache);
+        (*dirty, *saved) = (false, Instant::now());
+    }
 }
 
 fn save_cache(store: &Store, cache: &Cache) {
