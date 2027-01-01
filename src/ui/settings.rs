@@ -1,4 +1,5 @@
 use super::*;
+use crate::core::programs::Stage;
 use crate::state::{BRANCH_PREFIX, Overrides, branch_prefix};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -607,6 +608,8 @@ fn cli(program: &Path, args: &[&str], timeout: Duration) -> Option<(bool, String
 
 pub(super) type ProviderChecks = Arc<Mutex<Option<[ProviderInfo; Provider::ALL.len()]>>>;
 
+const MODEL_ROW: f32 = 34.0;
+
 const PROVIDERS: [(Provider, &str); Provider::ALL.len()] = [
     (Provider::Claude, "Claude Code"),
     (Provider::Codex, "Codex"),
@@ -841,7 +844,67 @@ fn provider_default(ui: &mut Ui, id: (&str, &str), value: &mut String, selected:
     });
 }
 
-fn provider_index(provider: Provider) -> usize {
+fn hidden_models_row(ui: &mut Ui, next: &mut Settings, provider: Provider, models: &[(String, String)]) {
+    let r = ui.cursor();
+    ui.painter().hline(r.x_range(), r.min.y, Stroke::new(1.0, p().line));
+    let hidden = models.iter().filter(|(id, _)| next.hidden(provider, id)).count();
+    let note = if hidden == 0 { String::new() } else { format!("{hidden} hidden") };
+    let id = egui::Id::new(("provider-models", provider.name()));
+    let mut open = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
+    let openness = disclosure_openness(ui.ctx(), id, open);
+    ui.add_space(6.0);
+    let (rect, row) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 36.0), Sense::click());
+    row.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::CollapsingHeader, true, open, format!("Models {note}")));
+    ui.painter().rect_filled(rect.expand2(egui::vec2(8.0, 0.0)), 8, row_fill(ui, &row, false));
+    if row.has_focus() {
+        ui.painter().rect_stroke(rect.expand2(egui::vec2(8.0, 0.0)), 8, Stroke::new(2.0, p().text), egui::StrokeKind::Inside);
+    }
+    let mut lead = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(Layout::left_to_right(Align::Center)));
+    lead.spacing_mut().item_spacing.x = 6.0;
+    lead.add(egui::Label::new(RichText::new("Models").color(p().text)).selectable(false));
+    info(&mut lead, "Hides them from the model list only");
+    lead.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        let (caret, _) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), Sense::hover());
+        disclosure_caret(ui, caret, openness, p().muted, 13.0);
+        ui.add(egui::Label::new(RichText::new(&note).size(12.5).color(p().faint)).selectable(false));
+    });
+    ui.add_space(6.0);
+    if row.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+        open = !open;
+        ui.data_mut(|d| d.insert_temp(id, open));
+    }
+    disclosure_body(ui, id, open, |ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        if models.is_empty() {
+            quiet(ui, "No models yet", p().faint);
+        }
+        let list = egui::ScrollArea::vertical().id_salt(id.with("list")).max_height(MODEL_ROW * 7.5).auto_shrink([false, true]);
+        list.show(ui, |ui| {
+            for (model, name) in models {
+                let off = next.hidden(provider, model);
+                let last = !off && models.len() - hidden <= 1;
+                let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), MODEL_ROW), Sense::hover());
+                let mut line = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(Layout::right_to_left(Align::Center)));
+                line.spacing_mut().item_spacing.x = 10.0;
+                let tip = if last { "Keep at least one".to_string() } else { format!("{} {name}", if off { "Show" } else { "Hide" }) };
+                if tip_icon_button(&mut line, if off { icon::EYE_SLASH } else { icon::EYE }, &tip, !last).clicked() {
+                    next.hide_model(provider, model, !off);
+                }
+                line.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    let ink = if off { p().faint } else { p().text };
+                    let default = next.prefs(provider).model == *model;
+                    ui.add(egui::Label::new(RichText::new(name).color(ink)).truncate().selectable(false));
+                    if default {
+                        ui.add(egui::Label::new(RichText::new("Default").size(12.5).color(p().faint)).selectable(false));
+                    }
+                });
+            }
+        });
+        ui.add_space(8.0);
+    });
+}
+
+pub(super) fn provider_index(provider: Provider) -> usize {
     PROVIDERS.iter().position(|(p, _)| *p == provider).unwrap_or(0)
 }
 
@@ -883,6 +946,11 @@ impl App {
             self.core.save_settings(settings);
         }
         self.signed_in
+    }
+
+    pub(super) fn provider_found(&self, provider: Provider) -> Option<ProviderInfo> {
+        let all = self.providers.as_ref()?.lock().unwrap_or_else(|e| e.into_inner());
+        all.as_ref().map(|all| all[provider_index(provider)].clone())
     }
 
     pub(super) fn recheck_provider(&self, ctx: &egui::Context, provider: Provider) -> Option<Job<()>> {
@@ -1039,7 +1107,7 @@ impl App {
         });
         ui.add_space(8.0);
 
-        let mut sign = None;
+        let (mut sign, mut asked) = (None, None);
         let order = next.normalized_order();
         let enabled_count = order.iter().filter(|&&p| next.prefs(p).enabled).count();
         let drag_id = egui::Id::new("provider-order-grab");
@@ -1091,7 +1159,7 @@ impl App {
                 }
                 let surface = floating.then(|| row.painter().add(egui::Shape::Noop));
                 let rank = in_auto.iter().position(|&p| p == provider).map(|i| i + 1);
-                let (moved_by_key, cmd) = self.provider_row(&mut row, &mut next, provider, position, order.len(), enabled_count, rank, floating, checks.as_ref(), &codex_models, &agy_models);
+                let (moved_by_key, cmd, ask) = self.provider_row(&mut row, &mut next, provider, position, order.len(), enabled_count, rank, floating, checks.as_ref(), &codex_models, &agy_models);
                 if let Some(surface) = surface {
                     row.painter().set(surface, egui::Shape::rect_filled(row.min_rect(), 8, p().page));
                 }
@@ -1101,6 +1169,9 @@ impl App {
                 }
                 if cmd.is_some() {
                     sign = cmd;
+                }
+                if ask.is_some() {
+                    asked = ask;
                 }
             }
         });
@@ -1140,6 +1211,12 @@ impl App {
             self.recheck_on_terminal_exit = true;
             self.launch_terminal_command(command);
         }
+        if let Some(ask) = asked {
+            self.answer_updates(ask);
+        }
+        if needs_refresh || check_again || self.programs.looked.is_none() {
+            self.look_for_updates();
+        }
         if needs_refresh || check_again {
             self.recheck_providers(ui.ctx());
         }
@@ -1168,7 +1245,7 @@ impl App {
         info: Option<&[ProviderInfo; Provider::ALL.len()]>,
         codex_models: &[(String, String)],
         agy_models: &[(String, String)],
-    ) -> (Option<(usize, usize)>, Option<String>) {
+    ) -> (Option<(usize, usize)>, Option<String>, Option<updates::Ask>) {
         let index = provider_index(provider);
         let name = PROVIDERS[index].1;
         let fold_id = egui::Id::new(("provider-fold", provider.name()));
@@ -1187,6 +1264,8 @@ impl App {
             Some(x) if x.signed_in => (Some(p().good), format!("Signed in · {}", x.version)),
             Some(x) => (Some(p().warn), format!("Signed out · {}", x.version)),
         };
+        let newer = enabled && self.program_update(provider);
+        let short_status = if newer { format!("{short_status} · Update available") } else { short_status };
 
         let (row_rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), PROVIDER_ROW_HEIGHT), Sense::hover());
         let handle_rect = egui::Rect::from_min_size(row_rect.min, egui::vec2(26.0, row_rect.height()));
@@ -1307,6 +1386,7 @@ impl App {
         }
 
         let mut sign = None;
+        let mut ask = None;
         fold.show_body_unindented(ui, |ui| {
             let detail_note = match status {
                 None => "Checking CLI…".into(),
@@ -1331,9 +1411,32 @@ impl App {
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 0.0;
                         let prefs = next.prefs_mut(provider);
+                        let program = self.core.program(provider).filter(|_| enabled);
+                        if let Some(program) = &program {
+                            let stage = self.core.program_stage(provider);
+                            let note = match stage {
+                                Some(Stage::Failed) => "The last update did not finish".into(),
+                                _ if newer || program.newest.is_none() => updates::by_hand(&program.how).unwrap_or_default(),
+                                _ => String::new(),
+                            };
+                            setting(ui, true, |ui| label_with_note(ui, "Version", &note), |ui| {
+                                if stage == Some(Stage::Updating) {
+                                    ui.add_enabled(false, secondary_button("Updating…"));
+                                } else if self.update_waits(provider) {
+                                    ui.add_enabled(false, secondary_button("Waiting…")).on_disabled_hover_text(format!("Waits until {} is idle", provider.spoken()));
+                                } else if newer {
+                                    if ui.add(secondary_button("See updates")).clicked() {
+                                        ask = Some(updates::Ask::See);
+                                    }
+                                } else if program.newest.is_none() && program.can_update() && ui.add(secondary_button("Update")).clicked() {
+                                    ask = Some(updates::Ask::Update(provider));
+                                }
+                                quiet(ui, &program.version, p().muted);
+                            });
+                        }
                         setting(
                             ui,
-                            true,
+                            program.is_none(),
                             |ui| label_with_note(ui, "Account", &detail_note),
                             |ui| {
                                 if let Some(status) = status
@@ -1397,6 +1500,8 @@ impl App {
                         if reset {
                             prefs.model.clear();
                         }
+                        hidden_models_row(ui, next, provider, &models);
+                        let prefs = next.prefs_mut(provider);
                         let listed = self.core.lock().efforts(provider, &prefs.model);
                         if !listed.is_empty() {
                             let (changed, mut reset) = (!prefs.effort.is_empty(), false);
@@ -1444,7 +1549,7 @@ impl App {
             });
         });
 
-        (key_move, sign)
+        (key_move, sign, ask)
     }
 
     fn notification_settings(&mut self, ui: &mut Ui, next: &mut crate::state::Settings) {
@@ -1893,7 +1998,7 @@ impl App {
                     let mut shown = over_model.clone().unwrap_or_else(|| global.clone());
                     shown.2 = self.core.lock().fit_effort(shown.0, &shown.1, &shown.2);
                     let mut choice = shown.clone();
-                    self.pick_for(ui, &mut choice, false);
+                    self.pick_for(ui, &mut choice, Approve::Hidden);
                     if let Some(&chip) = self.hot.get("model-chip") {
                         self.hot.insert("project-model-chip", chip);
                     }
@@ -2876,7 +2981,7 @@ impl App {
                         true,
                         |ui| reset = reset_label(ui, "Default model & effort", "Each thread keeps its own; new ones start here", changed),
                         |ui| {
-                            self.model_picker(ui);
+                            self.model_menu(ui, Approve::Everywhere, &Provider::ALL);
                             if let Some(&chip) = self.hot.get("model-chip") {
                                 self.hot.insert("settings-model-chip", chip);
                             }
@@ -2896,6 +3001,7 @@ impl App {
                     choice_setting(ui, false, "New threads start in", "A separate copy keeps a thread's edits away from your folder. A project can have its own choice.", &mut next.separate_copy, &DEFAULTS.separate_copy, &[(false, "This folder"), (true, "Separate copy")]);
                     choice_setting(ui, false, "Reply style", "Applies to all agents", &mut next.terse_replies, &DEFAULTS.terse_replies, &[(true, "Short"), (false, "Standard")]);
                     switch_setting(ui, false, "Continue open plans", "Nudges an agent that stops early, up to 10 automatic turns per message", &mut next.auto_continue, DEFAULTS.auto_continue);
+                    choice_setting(ui, false, "Plan limits show", "Everywhere in Leo", &mut next.limits_used, &DEFAULTS.limits_used, &[(false, "What's left"), (true, "What's used")]);
                 });
                 section(ui, "Pull requests", |ui| {
                     choice_setting(ui, true, "Merge with", "Used wherever Leo merges a pull request", &mut next.merge_method, &DEFAULTS.merge_method, &crate::state::MergeMethod::ALL);
@@ -2909,6 +3015,7 @@ impl App {
                         separate_copy: next.separate_copy,
                         terse_replies: next.terse_replies,
                         auto_continue: next.auto_continue,
+                        limits_used: next.limits_used,
                         merge_method: next.merge_method,
                         pr_template: next.pr_template,
                         ..current

@@ -217,6 +217,7 @@ impl Core {
 
     #[allow(clippy::too_many_arguments)]
     pub(super) fn read_only_reply(self: &Arc<Self>, by: Provider, settings: &Settings, walls: &[PathBuf], cwd: &str, prompt: String, wanted: &dyn Fn() -> bool, attended: bool) -> Result<String, String> {
+        let _using = self.use_program(by);
         if by == Provider::Copilot {
             let once = crate::copilot::Once { folder: Some(cwd), walls, model: &settings.copilot.model, effort: &settings.copilot.effort, small: false, attended, limit: REVIEW_LIMIT };
             return crate::copilot::read_only(self, once, &prompt, wanted);

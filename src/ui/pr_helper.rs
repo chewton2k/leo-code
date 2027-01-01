@@ -1437,12 +1437,12 @@ impl Detail {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ask |= icon_button(ui, icon::ARROW_UP, "Ask", ready, ready).on_hover_text("Ask").clicked();
                         if one_line {
-                            ui.push_id("pr-model", |ui| app.pick_from(ui, &mut choice, false, &allowed));
+                            ui.push_id("pr-model", |ui| app.pick_from(ui, &mut choice, Approve::Hidden, &allowed));
                         }
                     });
                 });
                 if !one_line {
-                    ui.push_id("pr-model", |ui| app.pick_from(ui, &mut choice, false, &allowed));
+                    ui.push_id("pr-model", |ui| app.pick_from(ui, &mut choice, Approve::Hidden, &allowed));
                 }
                 if choice != before {
                     let mut settings = app.core.lock().settings.clone();

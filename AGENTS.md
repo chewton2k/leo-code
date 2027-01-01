@@ -32,6 +32,7 @@ Native desktop app (Rust, eframe/egui 0.35, wgpu) that runs and orchestrates Cla
 | `src/core/schedule.rs` | scheduled runs: when each is next due, firing it once, and its thread |
 | `src/core/pulls.rs` | watches a thread's pull request: fetching the base branch and asking for conflict resolution, fixing failed checks up to a cap, committing each fix, pushing it when the person clicks Push, merging when ready; whether a folder's Git hooks may run (`ship_hooks`) |
 | `src/core/moves.rs` | moving a thread to another project, what keeps it where it is, and undoing the move |
+| `src/core/programs.rs` | the agents' own programs: how each was installed, its newest version, updating it, and holding new turns meanwhile |
 | `src/core/provider.rs` | what differs by provider: send, steer, answer, interrupt, ending processes, reset times, the model a task moves to |
 | `src/confine.rs` | the macOS sandbox around a provider that cannot keep itself inside its folder |
 | `src/compact.rs` | built-in Bash output compaction and the hidden hook modes that run it |
@@ -102,6 +103,7 @@ Native desktop app (Rust, eframe/egui 0.35, wgpu) that runs and orchestrates Cla
 | `src/ui/settings.rs` | settings tabs, provider checks |
 | `src/ui/environments.rs` | the Environments tab in Settings: phone access, paired devices, pairing and removal |
 | `src/ui/widgets.rs` | shared widgets: blot, row, keycap, switch, choice, column |
+| `src/ui/updates.rs` | the Update button and its list: agents one at a time, then leo |
 | `src/ui/toast.rs` | toasts |
 | `src/ui/palette.rs` | ⌘K command palette: commands, threads, files, pull requests and issues |
 | `src/theme.rs` | the only place colors, fonts and widget styles are defined |

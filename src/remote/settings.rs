@@ -3,6 +3,7 @@ use crate::core::Core;
 use crate::state::*;
 use crate::theme::{DEFAULT_CHAT_WIDTH, TRANSCRIPT_FONTS, WIDE_CHAT};
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::net::IpAddr;
 use std::path::Path;
 use std::sync::Arc;
@@ -18,6 +19,7 @@ pub(super) type Usage = (Option<u64>, Vec<(String, Option<u64>)>);
 struct Facts {
     reach: Option<Reach>,
     storage: Option<Usage>,
+    programs: HashMap<Provider, (String, bool)>,
 }
 
 fn facts(core: &Arc<Core>, remote: &Remote) -> Facts {
@@ -32,7 +34,8 @@ fn facts(core: &Arc<Core>, remote: &Remote) -> Facts {
             }
         });
     }
-    Facts { reach: Some(remote.reach()), storage: storage.1.clone() }
+    let programs = Provider::ALL.into_iter().filter_map(|p| core.program(p).map(|program| (p, (program.version.clone(), program.outdated())))).collect();
+    Facts { reach: Some(remote.reach()), storage: storage.1.clone(), programs }
 }
 
 fn size(bytes: Option<u64>) -> String {
@@ -146,14 +149,17 @@ fn groups(state: &State, facts: &Facts) -> Value {
     ];
 
     let freed = state.projects.iter().filter(|p| p.overrides.autonomous == Some(true)).count();
+    let freed_threads = state.threads.iter().filter(|t| t.approvals == Some(true)).count();
     let runs = match (settings.autonomous, freed) {
         (true, _) => "Run freely".to_string(),
+        (false, 0) if freed_threads == 1 => "Run freely in 1 thread".to_string(),
+        (false, 0) if freed_threads > 1 => format!("Run freely in {freed_threads} threads"),
         (false, 0) => "Ask first".to_string(),
         (false, 1) => "Run freely in 1 project".to_string(),
         (false, n) => format!("Run freely in {n} projects"),
     };
-    let approvals = if settings.autonomous || freed > 0 {
-        let mut row = choice("autonomous", "Command approvals", "Ask first covers every project. Only your Mac can turn Run freely back on.", vec![(json!(false), "Ask first"), (json!(true), "Run freely")]);
+    let approvals = if settings.autonomous || freed + freed_threads > 0 {
+        let mut row = choice("autonomous", "Command approvals", "Ask first covers every project and thread. Only your Mac can turn Run freely back on.", vec![(json!(false), "Ask first"), (json!(true), "Run freely")]);
         row["value"] = json!(true);
         row
     } else {
@@ -253,7 +259,7 @@ fn groups(state: &State, facts: &Facts) -> Value {
     ])
 }
 
-fn provider_details(state: &State) -> Vec<Value> {
+fn provider_details(state: &State, facts: &Facts) -> Vec<Value> {
     let settings = &state.settings;
     settings
         .normalized_order()
@@ -267,6 +273,8 @@ fn provider_details(state: &State) -> Vec<Value> {
                 "enabled": settings.prefs(p).enabled,
                 "priority": at + 1,
                 "autoSwitch": settings.auto_switch,
+                "version": facts.programs.get(&p).map(|(version, _)| version),
+                "update": facts.programs.get(&p).is_some_and(|(_, newer)| *newer),
             })
         })
         .collect()
@@ -277,7 +285,7 @@ fn model(state: &State, facts: &Facts) -> Value {
         "api": 1,
         "version": env!("CARGO_PKG_VERSION"),
         "groups": groups(state, facts),
-        "providers": provider_details(state),
+        "providers": provider_details(state, facts),
         "theme": state.settings.theme,
         "background": super::phone_sky(&state.settings.background),
         "backgroundStrength": state.settings.background_strength,
@@ -333,6 +341,9 @@ fn apply(state: &mut State, field: &str, value: &Value, was: Option<&Value>) -> 
     if field == "autonomous" {
         for project in &mut state.projects {
             project.overrides.autonomous = project.overrides.autonomous.filter(|&freely| !freely);
+        }
+        for thread in &mut state.threads {
+            thread.approvals = thread.approvals.filter(|&freely| !freely);
         }
     }
     Ok(allowed.clone())

@@ -411,9 +411,10 @@ impl App {
                 let has_images = composer::has_images(Some(&owner));
                 let has_draft = !self.side_draft.trim().is_empty() || has_images;
                 let narrow = ui.available_width() < 250.0;
+                let approve = t.map_or(Approve::Everywhere, |t| Approve::Thread(&t.id));
                 if narrow {
                     ui.horizontal(|ui| {
-                        ui.add_enabled_ui(!busy, |ui| self.pick_for(ui, &mut choice, true));
+                        self.pick_for(ui, &mut choice, approve);
                     });
                 }
                 ui.horizontal(|ui| {
@@ -430,7 +431,7 @@ impl App {
                         ui.ctx().request_repaint();
                     }
                     if !narrow {
-                        ui.add_enabled_ui(!busy, |ui| self.pick_for(ui, &mut choice, true));
+                        self.pick_for(ui, &mut choice, approve);
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;

@@ -2590,7 +2590,7 @@ function renderPicker() {
         : pickerTab === "favorites"
           ? catalog.favorites.includes(model.id)
           : pickerTab === prov.id;
-      if (!match) continue;
+      if (!match || (model.hidden && !(choice.provider === prov.id && choice.model === model.id))) continue;
       rows.push({ prov, model });
     }
   }
@@ -2621,7 +2621,7 @@ function renderPicker() {
         star.setAttribute("aria-pressed", String(fav));
         star.setAttribute("aria-label", fav ? `Remove ${model.label} from favorites` : `Add ${model.label} to favorites`);
         star.append(icon("star", ""));
-        wrap.append(pick, ...(may("approve") ? [star] : []));
+        wrap.append(pick, ...(may("approve") && !model.hidden ? [star] : []));
         return wrap;
       }),
     );
@@ -4100,6 +4100,10 @@ function syncUsagePace(node, text) {
   node.dataset.pace = text === "Ahead of pace" ? "ahead" : text === "Under pace" ? "under" : "even";
 }
 
+function limitFill(left) {
+  return usageCache?.showUsed ? 100 - left : left;
+}
+
 function usageResetCopy(win, now) {
   const rem = Math.max(0, Math.min(100, Number(win.remaining) || 0));
   const used = Math.max(0, Math.round(100 - rem));
@@ -4140,7 +4144,7 @@ function showUsage(data) {
   const hasAny = providers.some((p) => p.limits?.length);
   const now = typeof data?.now === "number" ? data.now : Math.floor(Date.now() / 1000);
   subtitle("");
-  const drawKey = "usage:" + JSON.stringify(
+  const drawKey = "usage:" + Boolean(data?.showUsed) + JSON.stringify(
     providers.map((p) => [
       p.id,
       (p.limits || []).map((w) => [w.window, w.label, w.remaining === null ? null : Math.round(Number(w.remaining) || 0), w.resetsAt, typeof w.paceLeft === "number", Boolean(usageResetCopy(w, now))]),
@@ -4179,16 +4183,16 @@ function showUsage(data) {
         const top = el("div", "usage-row");
         top.append(
           el("span", "usage-label", win.label || win.window || "Plan"),
-          el("span", low ? "usage-pct is-low" : "usage-pct", rem === null ? "Unknown" : `${Math.round(rem)}% left`),
+          el("span", low ? "usage-pct is-low" : "usage-pct", rem === null ? "Unknown" : `${limitFill(Math.round(rem))}% ${data.showUsed ? "used" : "left"}`),
         );
         const track = el("div", "usage-track");
         const fill = el("div", `usage-fill ${prov.id}`);
-        fill.style.width = `${rem ?? 0}%`;
+        fill.style.width = `${rem === null ? 0 : limitFill(rem)}%`;
         track.append(fill);
         let markEl = null;
         if (typeof win.paceLeft === "number") {
           markEl = el("span", "usage-pace-mark");
-          markEl.style.left = `${Math.max(0, Math.min(100, win.paceLeft))}%`;
+          markEl.style.left = `${limitFill(Math.max(0, Math.min(100, win.paceLeft)))}%`;
           track.append(markEl);
         }
         wrap.append(top, track);
@@ -4233,7 +4237,7 @@ function showUsage(data) {
           if (next && slot.textEl.textContent !== next) slot.textEl.textContent = next;
         }
         if (slot.markEl && typeof win.paceLeft === "number") {
-          const left = `${Math.max(0, Math.min(100, win.paceLeft))}%`;
+          const left = `${limitFill(Math.max(0, Math.min(100, win.paceLeft)))}%`;
           if (slot.markEl.style.left !== left) slot.markEl.style.left = left;
         }
         if (slot.paceEl) {
@@ -5053,6 +5057,7 @@ function openProviderSheet(prov) {
   const card = el("div", "s-group");
   card.append(
     sFact("Used for new work", prov.enabled ? "On" : "Off", true),
+    ...(prov.version ? [sFact("Version", prov.update ? `${prov.version} · Update available` : prov.version, true)] : []),
     sFact("Sign-in", "Set on the Mac", true),
     sFact("Auto-switch on limit", prov.autoSwitch ? "On" : "Off", true),
   );
@@ -5075,7 +5080,7 @@ function renderProvidersScreen() {
     const lbl = el("span", "s-lbl");
     lbl.append(el("b", "", prov.label || prov.short || prov.id));
     const st = el("small", "s-st");
-    st.append(el("i", prov.enabled ? "s-dot is-on" : "s-dot is-off"), el("span", "", `${prov.enabled ? "On" : "Off"} · ${ord[(prov.priority || 1) - 1] || `Priority ${prov.priority}`}`));
+    st.append(el("i", prov.enabled ? "s-dot is-on" : "s-dot is-off"), el("span", "", `${prov.enabled ? "On" : "Off"} · ${ord[(prov.priority || 1) - 1] || `Priority ${prov.priority}`}${prov.enabled && prov.update ? " · Update available" : ""}`));
     lbl.append(st);
     row.append(tileBox, lbl, sIcon("dots", "s-ico is-dots"));
     card.append(row);
@@ -6650,6 +6655,7 @@ function threadHeaderCapabilities(thread) {
     showRun: !remote && !locked && mayOn("approve", macId),
     showNew: canSendHere && !thread.closed,
     showModel: canSendHere && !locked,
+    showAsk: !remote && !locked && Boolean(thread.canAsk) && mayOn("approve", macId),
   };
 }
 
@@ -6749,6 +6755,22 @@ function openThreadActionsSheet() {
     card.append(row);
   }
 
+  if (caps.showAsk) {
+    const asks = thread.approvals === "Asks first";
+    const row = button("", "row", () => {
+      closeActionSheet(false);
+      act(current, "approvals", { mode: "ask" }, "approvals" + current, {});
+    });
+    row.disabled = asks || sending.has("approvals" + current);
+    const label = el("span", "label");
+    label.append(
+      el("span", "name", asks ? "Asks first" : "Ask first in this thread"),
+      el("span", "meta", asks ? "Change it on your Mac" : thread.approvals === "Runs freely" ? "Runs freely now" : "Risky commands wait for you"),
+    );
+    row.append(icon("shield", "glyph"), label);
+    card.append(row);
+  }
+
   if (caps.showNew) {
     const row = button("", "row", () => {
       closeActionSheet(false);
@@ -6765,7 +6787,8 @@ function openThreadActionsSheet() {
     caps.remote ? macInfo(caps.macId)?.name : "",
     caps.showModel ? "" : [threadProviderTitle(thread), thread.modelLabel].filter(Boolean).join(" · "),
   ].filter(Boolean).join(" · ");
-  openActionSheet("More", [...(about ? [el("p", "hint", about)] : []), card]);
+  const used = Array.isArray(thread.used) ? thread.used : [];
+  openActionSheet("More", [...[about, ...used].filter(Boolean).map((line) => el("p", "hint", line)), card]);
 }
 
 function localSyncWarning(data) {

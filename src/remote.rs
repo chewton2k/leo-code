@@ -1401,10 +1401,16 @@ fn providers_json(state: &State) -> Vec<Value> {
             let rows = |model: &str| -> Vec<Value> { state.efforts(p, model).iter().map(|e| json!({"id": e, "label": effort_label(e)})).collect() };
             let model_rows: Vec<Value> = models
                 .iter()
-                .map(|(id, label)| match p {
-                    Provider::Copilot => json!({"id": id, "label": label, "efforts": rows(id),
-                        "defaultEffort": default_effort_for(state, p, id).or_else(|| crate::copilot::reasoning(state, id)?.1.clone())}),
-                    _ => json!({"id": id, "label": label}),
+                .map(|(id, label)| {
+                    let mut row = match p {
+                        Provider::Copilot => json!({"id": id, "label": label, "efforts": rows(id),
+                            "defaultEffort": default_effort_for(state, p, id).or_else(|| crate::copilot::reasoning(state, id)?.1.clone())}),
+                        _ => json!({"id": id, "label": label}),
+                    };
+                    if state.settings.left_out(p, id) {
+                        row["hidden"] = json!(true);
+                    }
+                    row
                 })
                 .collect();
             let effort_rows = rows("");
@@ -1464,6 +1470,8 @@ fn summary(state: &State, t: &Thread) -> Value {
         "effort": t.effort,
         "effortLabel": t.effort.as_deref().map(effort_label),
         "walled": t.walled,
+        "approvals": state.approval_word(t),
+        "canAsk": !t.walled && !t.is_worker(),
         "auto": t.auto,
         "archived": t.archived,
         "settled": t.settled,
@@ -1704,6 +1712,7 @@ fn usage_json(state: &State, core: &Core) -> Value {
         "updatedAt": core.plan_updated(),
         "refreshing": refreshing,
         "failed": failed,
+        "showUsed": state.settings.limits_used,
         "providers": providers,
     })
 }
@@ -1720,6 +1729,9 @@ fn set_favorite(core: &Core, body: &Value, peer: IpAddr) -> Result<Value, u16> {
         let models = valid_models(&state, provider);
         if !models.iter().any(|(id, _)| id == model) {
             return Err(400);
+        }
+        if favorite && state.settings.hidden(provider, model) {
+            return Err(409);
         }
         (model.to_string(), favorite)
     };
@@ -1823,6 +1835,10 @@ fn opened(core: &Arc<Core>, remote: &Remote, state: &State, signed: [bool; Provi
     out["folder"] = json!(folder);
     out["contextTokens"] = json!(t.context_tokens);
     out["contextWindow"] = json!(t.effective_context_window());
+    let tokens = state.used_tokens(&t.id);
+    let used = core.used(&t.id).filter(|used| used.tokens == tokens).unwrap_or(crate::usage_log::Used { tokens, ..Default::default() });
+    let lines = crate::ui::used_lines(&used).into_iter().map(|(name, tokens, price)| [Some(format!("{name} {tokens}")), price].into_iter().flatten().collect::<Vec<_>>().join(" · "));
+    out["used"] = json!(lines.collect::<Vec<_>>());
     out["scriptRunning"] = json!(core.script_run(&t.id).is_some_and(|r| r.running()));
     out["changes"] = totals.map_or(Value::Null, |(added, removed)| json!({"added": added, "removed": removed}));
     out["planOffer"] = plan_offer_json(state, signed, t);
@@ -2184,7 +2200,10 @@ fn item(provider: Provider, i: &Item) -> Value {
         }
         _ => None,
     };
-    let (text, detail) = if open { (i.text.clone(), i.detail.clone()) } else { (truncate(&crate::github::shown(&i.text), TEXT_CAP), truncate(&i.detail, DETAIL_CAP)) };
+    let signed_out = i.kind == Kind::Notice && crate::core::signed_out(&i.text);
+    let (text, detail) = if signed_out {
+        (format!("{} is signed out. Sign in on your Mac.", provider.spoken()), String::new())
+    } else if open { (i.text.clone(), i.detail.clone()) } else { (truncate(&crate::github::shown(&i.text), TEXT_CAP), truncate(&i.detail, DETAIL_CAP)) };
     let detail = if questions.is_some() || opinion.is_some() || review.is_some() { String::new() } else { detail };
     json!({
         "id": i.id,
@@ -4700,6 +4719,15 @@ fn act(core: &Arc<Core>, remote: &Remote, id: &str, action: &[&str], body: &Valu
             core.log_event("remote", id, json!({"action": "model", "provider": provider.name(), "model": model, "effort": effort, "peer": peer.to_string()}));
             return Ok(());
         }
+        ["approvals"] => {
+            if body["mode"] != "ask" {
+                return Err(400);
+            }
+            if walled || !core.set_approvals(id, Some(false)) {
+                return Err(403);
+            }
+            "approvals"
+        }
         ["stop"] => {
             core.stop(id);
             "stop"
@@ -5490,6 +5518,7 @@ mod tests {
                 ("PATCH", "/api/push/prefs".into(), json!({"endpoint": endpoint, "prefs": {"failed": false}}), Look, 200),
                 ("POST", "/api/push/unsubscribe".into(), json!({"endpoint": endpoint}), Look, 200),
                 ("POST", at(&format!("approvals/{item}")), json!({"allow": false}), Approve, 202),
+                ("POST", at("approvals"), json!({"mode": "ask"}), Approve, 202),
                 ("POST", "/api/attachments".into(), json!("a file"), Send, 200),
                 ("POST", "/api/keep-working".into(), json!({"mode": "off"}), Send, 200),
                 ("POST", at("messages"), json!({"text": "hi"}), Send, 202),
@@ -6276,6 +6305,8 @@ mod tests {
         codex_ok.done = true;
         codex_ok.detail = "ok\nexit 0".into();
         assert_eq!(item(Provider::Codex, &codex_ok)["failed"], false);
+        let signed_out = Item::new(Kind::Notice, "Claude is signed out. Sign in from Settings, then send again: API Error: 401");
+        assert_eq!(item(Provider::Claude, &signed_out)["text"], "Claude is signed out. Sign in on your Mac.");
     }
 
     #[test]
@@ -6322,6 +6353,9 @@ mod tests {
         assert_eq!(agy["limits"][1]["label"], "Weekly");
         assert_eq!(agy["limits"][1]["remaining"], 60.0);
         assert!(agy["limits"][1]["paceLeft"].as_f64().is_some());
+        assert_eq!(data["showUsed"], false);
+        r.core.update(|st| st.settings.limits_used = true);
+        assert_eq!(r.get("/api/usage").1["showUsed"], true);
     }
 
     #[test]
@@ -6518,6 +6552,13 @@ mod tests {
         assert_eq!(code, 200);
         assert_eq!(out["favorites"], json!(["gpt-test"]));
         assert_eq!(r.core.lock().settings.favorite_models, vec!["gpt-test"]);
+
+        r.core.update(|st| st.settings.hide_model(Provider::Claude, "claude-sonnet-5-6", true));
+        assert_eq!(r.send("/api/favorites", json!({"provider": "claude", "model": "claude-sonnet-5-6", "favorite": true})).0, 409);
+        let listed = r.get("/api/threads").1;
+        let models = listed["providers"].as_array().unwrap().iter().find(|p| p["id"] == "claude").unwrap()["models"].clone();
+        let hidden: Vec<&str> = models.as_array().unwrap().iter().filter(|m| m["hidden"] == true).filter_map(|m| m["id"].as_str()).collect();
+        assert_eq!(hidden, ["claude-sonnet-5-6"]);
     }
 
     #[test]
@@ -6641,6 +6682,8 @@ mod tests {
             assert_eq!(r.request("PATCH", "/api/settings", token, r#"{"field":"notify","value":false}"#).0, 401);
         }
         assert!(r.core.lock().settings.notify);
+        let how = crate::core::programs::How::Brew { brew: "/secret/bin/brew".into(), name: "codex", cask: true };
+        r.core.set_program(Provider::Codex, crate::core::programs::Program { binary: "/secret/bin/codex".into(), version: "1.0.0".into(), newest: Some("1.1.0".into()), how });
         r.core.edit(&r.id, |t| {
             t.title = "shelved".into();
             t.archived = true;
@@ -6654,6 +6697,8 @@ mod tests {
         let read: Value = serde_json::from_str(&body).unwrap();
         assert_eq!((read["theme"].as_str(), read["reduceMotion"].as_bool(), read["steerMidTurn"].as_bool()), (Some("system"), Some(false), Some(false)));
         assert_eq!(settings_row(&read, "autonomous")["value"], true);
+        let told = |id: &str| read["providers"].as_array().unwrap().iter().find(|p| p["id"] == id).map(|p| (p["version"].clone(), p["update"].clone())).unwrap();
+        assert_eq!((told("codex"), told("claude")), ((json!("1.0.0"), json!(true)), (Value::Null, json!(false))));
         assert!(body.contains("shelved"));
         r.core.update(|st| st.settings.remote = false);
         assert_eq!(r.request("PATCH", "/api/settings", &r.token, r#"{"field":"notify","value":false}"#).0, 403);
@@ -6749,6 +6794,26 @@ mod tests {
         assert_eq!(r.request("PATCH", "/api/settings", &r.token, "nonsense").0, 400);
         assert_eq!(r.request("POST", "/api/settings", &r.token, r#"{"field":"notify","value":false}"#).0, 404);
         assert_eq!(r.core.lock().settings, before);
+    }
+
+    #[test]
+    fn a_phone_can_tighten_one_thread_but_never_loosen_it() {
+        let r = Running::new();
+        let saved = || r.core.lock().thread(&r.id).unwrap().approvals;
+        for mode in [json!("free"), json!("same"), json!(true), Value::Null] {
+            assert_eq!(r.post("approvals", json!({"mode": mode})), 400);
+        }
+        r.core.update(|st| st.settings.autonomous = false);
+        assert!(r.core.set_approvals(&r.id, Some(true)));
+        assert_eq!(r.get("/api/threads").1["threads"][0]["approvals"], "Runs freely");
+        assert_eq!(settings_row(&r.get("/api/settings").1, "autonomous")["value"], true);
+        assert_eq!(patch(&r, json!({"field": "autonomous", "value": false})).0, 200);
+        assert_eq!(saved(), None, "asking everywhere reaches threads that ran freely");
+        assert_eq!(r.post("approvals", json!({"mode": "ask"})), 202);
+        assert_eq!(saved(), Some(false));
+        assert_eq!(r.get("/api/threads").1["threads"][0]["approvals"], "Asks first");
+        r.core.edit(&r.id, |t| (t.walled, t.approvals) = (true, None));
+        assert_eq!(r.post("approvals", json!({"mode": "ask"})), 403);
     }
 
     #[test]

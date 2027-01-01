@@ -56,6 +56,7 @@ mod settings;
 mod setup;
 #[cfg(not(test))]
 pub(crate) use settings::check_signed_in;
+pub(crate) use spend::used_lines;
 mod side_chat;
 mod sidebar;
 mod overview;
@@ -68,12 +69,14 @@ mod thread;
 pub(crate) use thread::code_fence;
 pub(crate) use thread::{JOB_CARD, even_pace_left, job_fix_prompt, job_helpers, job_verdict};
 mod toast;
+mod updates;
 mod usage;
 mod visit;
 mod widgets;
 
 use agents::Overview;
 use keys::{Action, Bound, Keys, SHORTCUTS};
+use picker::Approve;
 use settings::*;
 use toast::{Toast, ToastAction, Tone};
 pub(crate) use widgets::tilde;
@@ -150,6 +153,7 @@ pub struct App {
     seeded_choice: Option<(String, Option<composer::Choice>)>,
     seeded_worktree: Option<(String, bool)>,
     copy_picks: HashMap<String, bool>,
+    approval_picks: HashMap<String, bool>,
     own_choice: Option<composer::Choice>,
     /// ⌃O: thinking rows and expanded tool output. Per session, not a setting.
     details: bool,
@@ -254,7 +258,9 @@ pub struct App {
     turned_on: [bool; Provider::ALL.len()],
     extras: overview::Extras,
     update_wanted: bool,
+    programs: updates::Updates,
     auth_shells: HashSet<u64>,
+    sign_in: composer::SignIn,
     recheck_providers_due: bool,
     first_run: thread::FirstRun,
     focus_composer: bool,
@@ -445,6 +451,7 @@ impl App {
             seeded_choice: None,
             seeded_worktree: None,
             copy_picks: HashMap::new(),
+            approval_picks: HashMap::new(),
             own_choice: None,
             details: false,
             draft: String::new(),
@@ -542,7 +549,9 @@ impl App {
             turned_on: [false; Provider::ALL.len()],
             extras: Default::default(),
             update_wanted: false,
+            programs: Default::default(),
             auth_shells: Default::default(),
+            sign_in: Default::default(),
             recheck_providers_due: false,
             first_run: Default::default(),
             focus_composer: true,
@@ -770,6 +779,7 @@ impl App {
         }
         drop(st);
         self.copy_picks.remove(self.project.as_deref().unwrap_or_default());
+        self.approval_picks.remove(self.project.as_deref().unwrap_or_default());
         self.unseed();
         self.show_agents = false;
         self.show_settings = false;
@@ -965,6 +975,9 @@ impl App {
                         x.harness.from = (x.worktree_pending || picked.here).then_some(picked.from);
                     }
                 });
+                if let Some(free) = self.approval_picks.remove(&project) {
+                    self.core.set_approvals(&t, Some(free));
+                }
                 self.thread = Some(t.clone());
                 t
             }
@@ -1627,12 +1640,11 @@ impl eframe::App for App {
                 self.update_wanted = false;
             }
             if let Some((version, bundle)) = ready {
-                if asked {
-                    self.restart_into(ctx, bundle);
-                } else {
+                if !asked {
                     self.toast_with_action(format!("Leo Code {version} is ready"), "Restart to update", ToastAction::Restart(bundle));
                 }
             } else if asked {
+                self.programs.leo_failed();
                 self.toast_as(Tone::Bad, "Could not install the update");
             }
         }
@@ -1658,6 +1670,8 @@ impl eframe::App for App {
         if std::mem::take(&mut self.recheck_providers_due) {
             self.recheck_providers(ctx);
         }
+        self.follow_sign_in();
+        self.follow_updates(ctx);
         if ctx.input(|i| i.viewport().close_requested()) && !self.quitting {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             crate::mac::hide_app();
@@ -2184,11 +2198,11 @@ impl App {
             if all_seen && busy_count == self.seen_busy.len() && self.watch_sig == Some(sig) {
                 let notify_enabled = st.settings.notify;
                 drop(st);
-                for text in self.core.take_usage_warnings() {
+                for (text, left) in self.core.take_usage_warnings() {
                     if notify_enabled && !focused {
                         notify(None, "Plan usage", &text);
                     }
-                    self.toast_usage(text);
+                    self.toast_usage(text, left);
                 }
                 self.show_settled_pulls();
                 for (thread, text) in self.core.take_steer_notices() {
@@ -2265,11 +2279,11 @@ impl App {
                 play_sound(&settings, self.core.store.dir());
             }
         }
-        for text in self.core.take_usage_warnings() {
+        for (text, left) in self.core.take_usage_warnings() {
             if notify_enabled && !focused {
                 notify(None, "Plan usage", &text);
             }
-            self.toast_usage(text);
+            self.toast_usage(text, left);
         }
         self.show_settled_pulls();
         for (thread, text) in self.core.take_steer_notices() {

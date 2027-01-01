@@ -13,6 +13,7 @@ pub(crate) mod checks;
 pub(crate) mod opinion;
 pub(crate) mod moves;
 mod plan;
+pub(crate) mod programs;
 mod provider;
 pub(crate) mod pulls;
 pub(crate) mod pr_helper;
@@ -550,6 +551,18 @@ pub(crate) fn usage_spent(why: &str) -> bool {
 
 const SIGNED_OUT: [&str; 7] = ["signed out", "sign in", "log in", "login", "authentication", "unauthorized", "api key"];
 
+pub(crate) fn provider_missing(why: &str) -> bool {
+    let low = why.to_ascii_lowercase();
+    low.contains("not found on your path") || low.contains("cli not found")
+}
+
+pub(crate) fn signed_out(why: &str) -> bool {
+    let low = why.to_ascii_lowercase();
+    let offline = ["connection", "network", "timed out"].iter().any(|k| low.contains(k));
+    let refused = SIGNED_OUT.iter().any(|k| low.contains(k)) || low.split(|c: char| !c.is_ascii_alphanumeric()).any(|word| word == "401");
+    low.contains(" is signed out") || refused && !offline && !usage_spent(&low) && !provider_missing(&low)
+}
+
 /// A failure of this Mac's setup or of the provider's plan, which says nothing about the task or its tier.
 pub(crate) fn setup_failure(why: &str) -> bool {
     let low = why.to_ascii_lowercase();
@@ -641,6 +654,10 @@ pub struct Core {
     pub(crate) copilot: Mutex<HashMap<String, crate::copilot::Active>>,
     pub(crate) agy: Mutex<HashMap<String, Arc<crate::agy::AgyProc>>>,
     pub(crate) codex: Mutex<Option<Arc<codex::Server>>>,
+    codex_stale: AtomicBool,
+    programs: Mutex<programs::Programs>,
+    program_free: Condvar,
+    used: Mutex<HashMap<String, crate::usage_log::Used>>,
     pub(crate) codex_starting: Mutex<()>,
     pub mcp: OnceLock<crate::mcp::Endpoint>,
     pub remote: OnceLock<crate::remote::Remote>,
@@ -678,7 +695,7 @@ pub struct Core {
     /// Thread -> (turn, duplicate notes sent that turn, symbols already noted); see `take_dupe_note`. Locked innermost.
     dupe_notes: Mutex<HashMap<String, DupeState>>,
     /// Plan windows already warned about, and the warnings the UI has not shown yet. Not persisted.
-    usage_warned: Mutex<(HashSet<String>, Vec<String>)>,
+    usage_warned: Mutex<(HashSet<String>, Vec<(String, f64)>)>,
     /// Thread -> what leo is doing with its pull request right now. Not persisted; locked after `state`.
     pulls: Mutex<HashMap<String, pulls::PullRun>>,
     /// (thread, pull request) merged and settled that the UI has not shown yet.
@@ -801,6 +818,10 @@ impl Core {
             copilot: Mutex::new(HashMap::new()),
             agy: Mutex::new(HashMap::new()),
             codex: Mutex::new(None),
+            codex_stale: AtomicBool::new(false),
+            programs: Mutex::default(),
+            program_free: Condvar::new(),
+            used: Mutex::default(),
             codex_starting: Mutex::new(()),
             mcp: OnceLock::new(),
             remote: OnceLock::new(),
@@ -852,20 +873,54 @@ impl Core {
 
     /// Queue one warning when a plan window first reaches `usage_warn` percent; `window` + `resets_at` name the window.
     pub fn usage_warn(&self, who: &str, window: &str, percent: f64, resets_at: Option<i64>) {
-        let at = self.lock().settings.usage_warn;
+        let (at, used) = {
+            let st = self.lock();
+            (st.settings.usage_warn, st.settings.limits_used)
+        };
         let mut warned = self.usage_warned.lock().unwrap_or_else(|e| e.into_inner());
         if at == 0 || percent < f64::from(at) || !warned.0.insert(format!("{who}:{window}:{}", resets_at.unwrap_or(0))) {
             return;
         }
         let resets = resets_at.map(|t| format!(" — resets {}", reset_label(t))).unwrap_or_default();
         let remaining = remaining_percent(percent);
-        warned.1.push(format!("{who} plan has {remaining:.0}% left{resets}"));
+        warned.1.push((format!("{who} plan {}{resets}", limit_says(remaining, used)), remaining));
         drop(warned);
         (self.repaint)();
     }
 
-    pub fn take_usage_warnings(&self) -> Vec<String> {
+    pub fn take_usage_warnings(&self) -> Vec<(String, f64)> {
         std::mem::take(&mut self.usage_warned.lock().unwrap_or_else(|e| e.into_inner()).1)
+    }
+
+    pub fn used(&self, thread: &str) -> Option<crate::usage_log::Used> {
+        self.used.lock().unwrap_or_else(|e| e.into_inner()).get(thread).copied()
+    }
+
+    pub fn keep_used(&self, thread: &str, used: crate::usage_log::Used) {
+        self.used.lock().unwrap_or_else(|e| e.into_inner()).insert(thread.to_string(), used);
+    }
+
+    pub fn codex_stale(&self) -> bool {
+        self.codex_stale.load(Ordering::Acquire)
+    }
+
+    pub fn signed_back_in(self: &Arc<Self>, provider: Provider) {
+        let core = self.clone();
+        if provider != Provider::Codex {
+            std::thread::spawn(move || {
+                let idle: Vec<String> = core.lock().threads.iter().filter(|t| t.provider == provider && t.status == Status::Failed).map(|t| t.id.clone()).collect();
+                idle.iter().for_each(|id| core.kill_agent(id));
+            });
+        } else if !self.codex_stale.swap(true, Ordering::AcqRel) {
+            std::thread::spawn(move || {
+                while core.lock().threads.iter().any(|t| t.provider == provider && t.busy()) {
+                    std::thread::sleep(Duration::from_secs(1));
+                }
+                codex::reap_idle(&core, Duration::ZERO);
+                core.codex_stale.store(false, Ordering::Release);
+                (core.repaint)();
+            });
+        }
     }
 
     pub fn take_steer_notices(&self) -> Vec<(String, String)> {
@@ -1893,8 +1948,28 @@ impl Core {
     }
 
     pub(crate) fn runs_free(&self, thread: &str) -> Option<bool> {
-        let attended = self.lock().runs_free(thread)?;
-        Some(attended && !self.runs_foreign_code(thread))
+        let (attended, freed) = {
+            let st = self.lock();
+            let t = st.thread(thread)?;
+            (st.runs_free(thread)?, st.asks_first(&t.project) && st.freed(t))
+        };
+        let foreign = self.runs_foreign_code(thread);
+        (!(foreign && freed)).then_some(attended && !foreign)
+    }
+
+    pub fn set_approvals(&self, thread: &str, approvals: Option<bool>) -> bool {
+        self.update(|st| {
+            let Some(t) = st.thread(thread) else { return false };
+            if t.is_worker() || approvals == Some(true) && st.own_rules(t).is_some() {
+                return false;
+            }
+            if let Some(t) = st.thread_mut(thread) {
+                t.approvals = approvals;
+            }
+            self.store.save_meta(st);
+            self.log_event("approvals", thread, serde_json::json!({"mode": match approvals { Some(true) => "free", Some(false) => "ask", None => "same" }}));
+            true
+        })
     }
 
     /// Whether this thread, or one it works for, is in a worktree of a pull request from a fork.
@@ -2596,6 +2671,10 @@ impl Core {
                 core.wake(&id);
                 return;
             }
+            if !core.wait_for_program(provider, &id, turn) {
+                core.wake(&id);
+                return;
+            }
             let compact = core.compacting.lock().unwrap().get(&id) == Some(&turn);
             if !compact {
                 core.snapshot_turn(&id, turn);
@@ -2878,7 +2957,7 @@ impl Core {
     /// its conversation before item `upto`, or all of it; `setup` adjusts it before it is saved.
     fn branch(&self, thread: &str, upto: Option<&str>, taken: impl FnOnce(&State) -> Option<String>, setup: impl FnOnce(&mut Thread)) -> Option<String> {
         self.ensure_loaded(thread);
-        let (project, provider, model, effort, cwd, walled, auto, carried) = {
+        let (project, provider, model, effort, cwd, walled, auto, asks, carried) = {
             let st = self.lock();
             let t = st.thread(thread)?;
             if t.worktree_pending || t.project.is_empty() {
@@ -2893,7 +2972,7 @@ impl Core {
                 (before.queue, before.touched_paths) = (vec![], vec![]);
             }
             before.items.drain(..floor.min(before.items.len()));
-            (t.project.clone(), t.provider, t.model.clone(), t.effort.clone(), t.cwd.clone(), t.walled, t.auto, handoff_body(&before, None))
+            (t.project.clone(), t.provider, t.model.clone(), t.effort.clone(), t.cwd.clone(), t.walled, t.auto, st.told_to_ask(t), handoff_body(&before, None))
         };
         Some(self.update(|st| {
             if let Some(id) = taken(st) {
@@ -2902,6 +2981,7 @@ impl Core {
             let t = blank_thread(st, &project, provider, &model, None);
             (t.effort, t.cwd, t.handoff) = (effort, cwd, Some(wrap_handoff(provider, &carried)));
             (t.walled, t.auto, t.last_active) = (walled, auto, unix_now());
+            t.approvals = asks.then_some(false);
             t.inherited = (!carried.is_empty()).then_some(carried);
             setup(t);
             let id = t.id.clone();
@@ -2983,7 +3063,7 @@ impl Core {
     }
 
     pub fn open_side_chat(&self, source: &str) -> Option<String> {
-        let (source_title, (provider, model, effort, auto)) = {
+        let (source_title, freed, (provider, model, effort, auto)) = {
             let st = self.lock();
             let t = st.thread(source)?;
             if t.worktree_pending || t.project.is_empty() {
@@ -2997,12 +3077,15 @@ impl Core {
             }
             let (provider, model, effort) = st.model_override(&t.project).cloned().unwrap_or_else(|| side_chat_defaults(&st.settings));
             let (provider, model, auto) = resolve_auto(&st, provider, &model);
-            (t.title.clone(), (provider, model, effort, auto))
+            (t.title.clone(), t.approvals == Some(true) && st.own_rules(t).is_none(), (provider, model, effort, auto))
         };
         self.branch(source, None, |st| st.side_chat(source).map(|t| t.id.clone()), |t| {
             let carried = t.inherited.clone().unwrap_or_default();
             t.side_of = Some(source.to_string());
             t.scout = false;
+            if freed {
+                t.approvals = Some(true);
+            }
             (t.provider, t.model, t.auto) = (provider, model, auto);
             t.effort = Some(effort);
             t.handoff = Some(wrap_handoff(provider, &carried));
@@ -3928,6 +4011,8 @@ pub(crate) fn blank_thread<'a>(st: &'a mut State, project: &str, provider: Provi
         walled,
         captain: None,
         ask_push: false,
+        approvals: None,
+        sessions: vec![],
         routed_note: None,
         tried_providers: Vec::new(),
         overload: Default::default(),
@@ -4030,7 +4115,7 @@ fn auto_next(st: &State, t: &Thread) -> Option<AutoNext> {
         _ if skipped => format!("Auto no longer uses {name}"),
         Some((left, reset)) => {
             let until = reset.filter(|&at| at > unix_now()).map(|at| format!(" until {}", reset_label(at))).unwrap_or_default();
-            if left <= 0.0 { format!("{name} is at its limit{until}") } else { format!("{name} has {left:.0}% left{until}") }
+            if left <= 0.0 { format!("{name} is at its limit{until}") } else { format!("{name} {}{until}", limit_says(left, st.settings.limits_used)) }
         }
         None => return None,
     };
@@ -4233,9 +4318,7 @@ fn leads<'a>(st: &'a State, thread: &str) -> impl Iterator<Item = &'a Thread> {
 }
 
 pub(crate) fn from_fork(st: &State, thread: &str) -> bool {
-    leads(st, thread).any(|t| {
-        t.harness.from.as_ref().is_some_and(|from| from.fork) || t.cwd.as_deref().is_some_and(|cwd| cwd.contains("/.leo/worktrees/pr-"))
-    })
+    leads(st, thread).any(Thread::on_fork)
 }
 
 fn foreign_folders(st: &State, thread: &str) -> Vec<(String, String)> {
@@ -5195,6 +5278,24 @@ pub(crate) mod tests {
         let fork = new(&|t| t.cwd = Some(format!("{repo}/.leo/worktrees/pr-42")));
         assert_eq!([&own, &fixing, &fork].map(|id| core.runs_free(id)), [Some(true), Some(false), Some(false)]);
         assert!(core.reach(&fork).open.is_empty());
+        core.update(|st| st.settings.autonomous = false);
+        assert!(core.set_approvals(&own, Some(true)));
+        assert!([&fixing, &fork].iter().all(|id| !core.set_approvals(id, Some(true))));
+        for id in [&own, &fixing, &fork] {
+            core.edit(id, |t| t.approvals = Some(true));
+        }
+        assert_eq!([&own, &fixing, &fork].map(|id| core.runs_free(id)), [Some(true), None, None], "a saved choice never loosens strangers' code");
+        assert!(core.reach(&own).open.is_empty(), "a freed thread stays out of a repo that asks");
+        let side = core.open_side_chat(&own).unwrap();
+        let worker = core.new_thread(&api, Provider::Claude, "default", Some(&own));
+        assert_eq!([&side, &worker].map(|id| core.runs_free(id).is_some()), [true, false]);
+        assert!(core.set_approvals(&own, Some(false)) && !core.set_approvals(&worker, Some(false)));
+        let copy = core.branch(&worker, None, |_| None, |_| {}).unwrap();
+        assert_eq!(core.lock().thread(&copy).unwrap().approvals, Some(false), "a copy of a worker keeps what its lead was told");
+        core.edit(&own, |t| t.approvals = Some(true));
+        let copy = core.branch(&own, None, |_| None, |_| {}).unwrap();
+        assert_eq!(core.lock().thread(&copy).unwrap().approvals, None, "a copy never starts out free");
+        core.update(|st| st.settings.autonomous = true);
         let noted = |id: &str| {
             core.edit(id, |t| t.turn = 1);
             core.update(|st| {
@@ -7248,12 +7349,16 @@ pub(crate) mod tests {
         let core = Core::new(Store::open(dir.0.clone()), || {});
         let warn = |pct: f64, reset: i64| {
             core.usage_warn("Codex", "primary", pct, Some(reset));
-            core.take_usage_warnings()
+            core.take_usage_warnings().into_iter().map(|(text, _)| text).collect::<Vec<_>>()
         };
         assert!(warn(80.0, 100).is_empty());
         assert_eq!(warn(92.0, 100), ["Codex plan has 8% left — resets ".to_string() + &reset_label(100)]);
         assert!(warn(95.0, 100).is_empty());
         assert_eq!(warn(91.0, 200).len(), 1);
+        core.update(|st| st.settings.limits_used = true);
+        assert_eq!(warn(92.4, 300), ["Codex plan is 92% used — resets ".to_string() + &reset_label(300)]);
+        core.usage_warn("Codex", "primary", 100.0, Some(400));
+        assert_eq!(core.take_usage_warnings()[0].1, 0.0, "the notice keeps the number its color comes from");
         core.update(|st| st.settings.usage_warn = 0);
         assert!(warn(99.0, 300).is_empty());
     }

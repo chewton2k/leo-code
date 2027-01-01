@@ -36,7 +36,7 @@ pub fn enabled() -> bool {
 }
 
 // shortcut: releases use X.Y.Z only; use a semver crate when publishing prereleases.
-fn version(text: &str) -> Option<[u64; 3]> {
+pub(crate) fn version(text: &str) -> Option<[u64; 3]> {
     let mut parts = text.split('.');
     let mut version = [0; 3];
     for number in &mut version {
@@ -69,7 +69,7 @@ fn run_within(command: &mut Command, limit: Duration) -> io::Result<Vec<u8>> {
     Ok(stdout)
 }
 
-fn curl(url: &str, seconds: u32, limit: u64) -> Command {
+pub(crate) fn curl(url: &str, seconds: u32, limit: u64) -> Command {
     let mut command = Command::new("/usr/bin/curl");
     command.args(["-q", "-fsSL", "--proto", "=https", "--proto-redir", "=https", "--max-time"]);
     command.arg(seconds.to_string()).arg("--max-filesize").arg(limit.to_string()).arg(url);

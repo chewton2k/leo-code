@@ -511,7 +511,7 @@ impl App {
         let https = remote.https_host().is_some();
         let unattended = {
             let state = core.lock();
-            state.settings.autonomous || state.projects.iter().any(|p| p.overrides.autonomous == Some(true))
+            state.settings.autonomous || state.projects.iter().any(|p| p.overrides.autonomous == Some(true)) || state.threads.iter().any(|t| state.freed(t))
         };
         let (mut kind, mut level, mut plain) = (pairing.kind, pairing.level, pairing.plain);
         let (mut cancel, mut renew, mut copied) = (false, false, false);

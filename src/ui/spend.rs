@@ -1,5 +1,5 @@
 use super::*;
-use crate::usage_log::{Cost, Row, Tokens};
+use crate::usage_log::{Cost, Row, Tokens, Used, session_cost};
 use egui::{Align2, FontId, Pos2, Rect, Shape, pos2, vec2};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -63,6 +63,8 @@ pub(super) struct Spend {
     pub(super) only: Option<Provider>,
     by: By,
     summary: Option<CachedSummary>,
+    asked: HashMap<String, [u64; 2]>,
+    counted: Option<(String, [u64; 2], Arc<Vec<Row>>)>,
 }
 
 impl Spend {
@@ -256,6 +258,17 @@ fn grouped(n: u64) -> String {
 fn money(dollars: f64) -> String {
     let cents = (dollars.max(0.0) * 100.0).round() as u64;
     format!("${}.{:02}", grouped(cents / 100), cents % 100)
+}
+
+const PRICE_TIP: &str = "What this would cost at API prices. Your plan may already cover it.";
+
+pub(crate) fn used_lines(used: &Used) -> Vec<(&'static str, String, Option<String>)> {
+    let line = |(n, name): (usize, &'static str)| {
+        let (tokens, dollars) = used.priced[n].map_or((used.tokens[n], None), |(tokens, dollars)| (tokens, Some(dollars)));
+        let price = dollars.map(|d| if d < 0.01 { "under $0.01".into() } else { format!("about {}", money(d)) });
+        (used.tokens[n] > 0).then(|| (name, format!("{} tokens", compact(tokens)), price))
+    };
+    [(0, "Used"), (1, "Helpers")].into_iter().filter_map(line).collect()
 }
 
 fn estimate(cost: Option<f64>, unpriced: bool) -> String {
@@ -753,6 +766,64 @@ impl App {
         }
     }
 
+    fn count_used(&mut self, ctx: &egui::Context, id: &str) -> Used {
+        let (now, busy) = {
+            let st = self.core.lock();
+            let busy = st.thread(id).is_some_and(Thread::busy) || st.descendants(id).iter().any(|w| st.thread(w).is_some_and(Thread::busy));
+            (st.used_tokens(id), busy)
+        };
+        let kept = self.core.used(id);
+        let tokens = kept.filter(|_| busy).map_or(now, |kept| kept.tokens);
+        let asked = self.spend.asked.get(id);
+        if tokens != [0, 0] && (asked.is_none() || !busy && asked != Some(&tokens)) {
+            self.spend.asked.insert(id.to_string(), tokens);
+            self.spend.stale = true;
+        }
+        self.load_spend(ctx);
+        let rows = self.spend.shared.lock().unwrap().rows.clone();
+        let same = |rows: &Arc<Vec<Row>>| self.spend.counted.as_ref().is_some_and(|(of, at, seen)| of == id && *at == tokens && Arc::ptr_eq(seen, rows));
+        let mut used = kept.unwrap_or_default();
+        used.tokens = tokens;
+        if let Some(rows) = rows.filter(|rows| !busy && !same(rows)) {
+            let [own, helpers] = {
+                let st = self.core.lock();
+                let of = |ids: Vec<String>| ids.iter().filter_map(|id| st.thread(id)).flat_map(Thread::logged_sessions).collect::<Vec<_>>();
+                [of(vec![id.to_string()]), of(st.descendants(id))]
+            };
+            let loading = self.spend.loading() || self.spend.stale;
+            let fresh = [session_cost(&rows, &own, tokens[0]), session_cost(&rows, &helpers, tokens[1])];
+            if !loading || fresh.iter().zip(tokens).all(|(priced, tokens)| tokens == 0 || priced.is_some()) {
+                used.priced = fresh;
+            }
+            self.spend.counted = Some((id.to_string(), tokens, rows));
+        }
+        if kept != Some(used) {
+            self.core.keep_used(id, used);
+        }
+        used
+    }
+
+    pub(super) fn used_rows(&mut self, ui: &mut Ui) {
+        let Some(id) = self.focused.as_ref().map(|(_, t)| t.id.clone()) else { return };
+        let used = self.count_used(ui.ctx(), &id);
+        for (name, tokens, price) in used_lines(&used) {
+            let whole = price.as_ref().map_or_else(|| tokens.clone(), |price| format!("{tokens} · {price}"));
+            let row = super::widgets::row_of(ui, super::details::ROW, &format!("{name} {whole}"), false, 0.0, |ui| {
+                ui.add(egui::Label::new(super::details::small(name)).selectable(false));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let width = ui.painter().layout_no_wrap(whole.clone(), FontId::proportional(12.0), p().faint).size().x;
+                    let shown = if width <= ui.available_width() { &whole } else { &tokens };
+                    ui.add(egui::Label::new(super::details::small(shown).color(p().faint)).truncate().selectable(false));
+                });
+            });
+            self.hot.insert(if name == "Used" { "overview-used" } else { "overview-helpers" }, row.rect);
+            if row.on_hover_text(price.map_or_else(|| "Open Usage".into(), |price| format!("{price}. {PRICE_TIP}"))).clicked() {
+                self.open_usage();
+                self.usage_window = Some(super::limits::UsageTab::Tokens);
+            }
+        }
+    }
+
     pub(super) fn spend_page(&mut self, ui: &mut Ui, money_view: bool) {
         self.load_spend(ui.ctx());
         let (rows, error) = {
@@ -863,6 +934,52 @@ mod tests {
 
     fn row(provider: Provider, session: &str, at: i64, model: &str, output: u64) -> Row {
         Row { provider, session: session.into(), at, model: model.into(), tokens: Tokens { output, ..Default::default() }, pricing: Default::default() }
+    }
+
+    #[test]
+    fn the_overview_prices_a_thread_and_its_helpers_only_when_every_part_is_known() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+        let project = app.core.open_project(dir.0.to_str().unwrap());
+        let id = app.core.new_thread(&project, Provider::Claude, "claude-opus-5-6", None);
+        let ctx = egui::Context::default();
+        assert!(used_lines(&app.count_used(&ctx, &id)).is_empty(), "nothing before the first reply");
+
+        let helper = app.core.new_thread(&project, Provider::Codex, "default", Some(&id));
+        app.core.edit(&id, |t| {
+            t.hold_session("first".into(), 105);
+            t.hold_session("second".into(), 205);
+            t.usage.output = 2_000_000;
+        });
+        app.core.edit(&helper, |t| {
+            t.hold_session("helper".into(), 105);
+            t.usage.output = 1000;
+        });
+        let mut rows = vec![
+            row(Provider::Claude, "first", 50, "claude-opus-5-6", 7_000_000),
+            row(Provider::Claude, "first", 100, "claude-opus-5-6", 1_000_000),
+            row(Provider::Claude, "other", 150, "claude-opus-5-6", 9_000_000),
+        ];
+        app.spend.set_rows(rows.clone());
+        let used = app.count_used(&ctx, &id);
+        assert_eq!((used.tokens, used.priced), ([2_000_000, 1000], [None, None]), "half of the work is missing from the logs");
+
+        rows.push(row(Provider::Claude, "second", 200, "claude-opus-5-6", 1_000_000));
+        rows.push(row(Provider::Codex, "helper", 200, "no-such-model", 1000));
+        app.spend.stale = false;
+        app.spend.set_rows(rows.clone());
+        let used = app.count_used(&ctx, &id);
+        let each = rows[1].cost().unwrap().output;
+        assert_eq!(used.priced, [Some((2_000_000, each * 2.0)), None]);
+        let lines = used_lines(&used);
+        assert_eq!(lines[0], ("Used", "2.0M tokens".into(), Some(format!("about {}", money(each * 2.0)))));
+        assert_eq!(lines[1], ("Helpers", "1.0k tokens".into(), None));
+
+        app.core.edit(&id, |t| (t.status, t.usage.output) = (Status::Running, 2_500_000));
+        assert_eq!(app.count_used(&ctx, &id), used, "the figures wait for the turn to end");
+        assert_eq!(used_lines(&Used { tokens: [10, 0], priced: [Some((10, 0.001)), None] })[0].2.as_deref(), Some("under $0.01"));
     }
 
     #[test]

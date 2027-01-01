@@ -459,6 +459,8 @@ pub fn branch_prefix(raw: &str) -> Result<Option<String>, &'static str> {
     Ok(Some(format!("{body}/")).filter(|prefix| prefix != BRANCH_PREFIX))
 }
 
+const SESSIONS_KEPT: usize = 50;
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Usage {
     /// Input tokens excluding cache reads.
@@ -474,6 +476,10 @@ pub struct Usage {
 }
 
 impl Usage {
+    pub fn tokens(&self) -> u64 {
+        self.input.saturating_add(self.cached).saturating_add(self.output)
+    }
+
     /// Fold in a cumulative Codex report: only the growth since the last one is added, so a replaced
     /// session (totals start over) or a Claude stretch on the same thread is neither lost nor counted twice.
     pub fn add_cumulative(&mut self, now: [u64; 3]) {
@@ -826,6 +832,10 @@ pub struct Thread {
     pub captain: Option<Captain>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ask_push: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approvals: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sessions: Vec<(String, i64)>,
     /// Why this worker moved to another provider, shown on its card.
     #[serde(default)]
     pub routed_note: Option<String>,
@@ -1042,6 +1052,27 @@ impl Thread {
         !self.is_worker() && (self.walled || self.fixing() || self.captain.is_some())
     }
 
+    pub fn hold_session(&mut self, id: String, now: i64) {
+        if !self.sessions.iter().any(|(known, _)| *known == id) {
+            let since = if self.session.as_ref() == Some(&id) && self.imported.is_none() { 0 } else { now - 5 };
+            self.sessions.push((id.clone(), since));
+            let extra = self.sessions.len().saturating_sub(SESSIONS_KEPT);
+            self.sessions.drain(..extra);
+        }
+        self.session = Some(id);
+    }
+
+    pub fn logged_sessions(&self) -> Vec<(String, i64)> {
+        match &self.session {
+            Some(id) if self.sessions.is_empty() && self.imported.is_none() => vec![(id.clone(), 0)],
+            _ => self.sessions.clone(),
+        }
+    }
+
+    pub fn on_fork(&self) -> bool {
+        self.harness.from.as_ref().is_some_and(|from| from.fork) || self.cwd.as_deref().is_some_and(|cwd| cwd.contains("/.leo/worktrees/pr-"))
+    }
+
     pub fn is_worker(&self) -> bool {
         self.parent.is_some()
     }
@@ -1153,6 +1184,8 @@ impl Thread {
             walled: self.walled,
             captain: self.captain.clone(),
             ask_push: self.ask_push,
+            approvals: self.approvals,
+            sessions: self.sessions.clone(),
             routed_note: self.routed_note.clone(),
             tried_providers: Vec::new(),
             overload: self.overload.clone(),
@@ -1450,6 +1483,8 @@ pub struct Settings {
     /// Named worker presets for `leo.delegate({profile})`.
     pub profiles: Vec<Profile>,
     pub favorite_models: Vec<String>,
+    pub hidden_models: Vec<(Provider, String)>,
+    pub limits_used: bool,
     pub shortcuts: std::collections::BTreeMap<String, String>,
     pub diff_split: bool,
     pub diff_wrap: bool,
@@ -1593,6 +1628,8 @@ impl Default for Settings {
             max_procs: 10,
             autonomous: true,
             favorite_models: Vec::new(),
+            hidden_models: Vec::new(),
+            limits_used: false,
             shortcuts: Default::default(),
             diff_split: false,
             diff_wrap: false,
@@ -1664,6 +1701,20 @@ impl Settings {
         }
         self.normalized_order().into_iter().find(|&p| self.prefs(p).enabled).unwrap_or(inferred)
     }
+    pub fn hidden(&self, provider: Provider, model: &str) -> bool {
+        self.hidden_models.iter().any(|(by, id)| *by == provider && id == model)
+    }
+    pub fn hide_model(&mut self, provider: Provider, model: &str, hide: bool) {
+        self.hidden_models.retain(|(by, id)| *by != provider || id != model);
+        if hide {
+            self.hidden_models.push((provider, model.to_string()));
+            self.favorite_models.retain(|id| id != model);
+        }
+    }
+    pub fn left_out(&self, provider: Provider, model: &str) -> bool {
+        let default = self.model == model && self.model_provider() == provider || self.prefs(provider).model == model;
+        self.hidden(provider, model) && !default
+    }
     pub fn prefs(&self, provider: Provider) -> &ProviderPrefs {
         match provider {
             Provider::Claude => &self.claude,
@@ -1699,6 +1750,24 @@ pub fn system_hints(terse: bool, worker: bool) -> Option<String> {
 
 pub fn remaining_percent(used: f64) -> f64 {
     100.0 - used.clamp(0.0, 100.0)
+}
+
+pub fn limit_figure(left: f64, used: bool) -> (f64, &'static str) {
+    let left = left.clamp(0.0, 100.0).round();
+    if used { (100.0 - left, "used") } else { (left, "left") }
+}
+
+pub fn limit_words(left: f64, used: bool) -> String {
+    let (figure, word) = limit_figure(left, used);
+    format!("{figure:.0}% {word}")
+}
+
+pub fn limit_says(left: f64, used: bool) -> String {
+    format!("{} {}", if used { "is" } else { "has" }, limit_words(left, used))
+}
+
+pub fn limit_fill(left: f64, used: bool) -> f64 {
+    if used { 100.0 - left } else { left }
 }
 
 /// Longest `final_text` kept in memory and in `state.json`.
@@ -1763,7 +1832,42 @@ impl State {
     }
 
     pub fn autonomous(&self, t: &Thread) -> bool {
-        !t.walled && self.project(&t.project).is_some() && !self.asks_first(&t.project)
+        !t.walled && self.project(&t.project).is_some() && !self.told_to_ask(t) && (!self.asks_first(&t.project) || self.freed(t))
+    }
+
+    pub fn told_to_ask(&self, t: &Thread) -> bool {
+        let lead = |t: &&Thread| self.thread(t.parent.as_deref()?);
+        std::iter::successors(Some(t), lead).take(self.threads.len() + 1).any(|t| t.approvals == Some(false))
+    }
+
+    pub fn freed(&self, t: &Thread) -> bool {
+        t.approvals == Some(true) && !self.project_asks(&t.project) && self.own_rules(t).is_none()
+    }
+
+    pub fn project_asks(&self, project: &str) -> bool {
+        self.over(project, |o| o.autonomous) == Some(false)
+    }
+
+    pub fn own_rules(&self, t: &Thread) -> Option<&'static str> {
+        let above = |t: &&Thread| self.thread(t.parent.as_deref().or(t.side_of.as_deref())?);
+        let any = |is: fn(&Thread) -> bool| std::iter::successors(Some(t), above).take(self.threads.len() + 1).any(is);
+        let rules: [(fn(&Thread) -> bool, &str); 6] = [
+            (|t| t.walled, "This thread always asks"),
+            (|t| t.captain.is_some(), "Not for a captain"),
+            (Thread::fixing, "Not while it fixes a pull request"),
+            (Thread::on_fork, "Not for code from a fork"),
+            (|t| t.scout, "Not for a read-only thread"),
+            (Thread::is_worker, "A worker keeps its own rules"),
+        ];
+        rules.into_iter().find(|(is, _)| any(*is)).map(|(_, why)| why)
+    }
+
+    pub fn approval_word(&self, t: &Thread) -> Option<&'static str> {
+        match t.approvals {
+            Some(false) if !t.walled => Some("Asks first"),
+            Some(true) if self.freed(t) => Some("Runs freely"),
+            _ => None,
+        }
     }
 
     pub fn asks_first(&self, project: &str) -> bool {
@@ -1798,6 +1902,12 @@ impl State {
     pub fn works_on(&self, t: &Thread, branch: &str) -> bool {
         !t.worktree_pending && !t.is_side_chat()
             && t.cwd.as_deref().is_some_and(|cwd| (cwd.contains("/.leo/worktrees/") || self.worktree_branches.contains_key(cwd)) && self.branch_of(cwd) == branch)
+    }
+
+    pub fn used_tokens(&self, thread: &str) -> [u64; 2] {
+        let all = self.usage_with_workers(thread).tokens();
+        let own = self.thread(thread).map_or(0, |t| t.usage.tokens());
+        [own, all.saturating_sub(own)]
     }
 
     /// A thread's usage plus every worker below it.
@@ -2274,6 +2384,81 @@ mod tests {
     }
 
     #[test]
+    fn a_thread_may_ask_more_than_the_default_but_only_an_ordinary_one_may_ask_less() {
+        use super::{Overrides, State, Thread};
+        let project = |id: &str| serde_json::from_value(serde_json::json!({"id": id, "name": id, "path": "/tmp"})).unwrap();
+        let thread = |id: &str, parent: Option<&str>| -> Thread {
+            serde_json::from_value(serde_json::json!({"id": id, "project": "p", "parent": parent, "title": id, "provider": "claude", "model": "default", "status": "Idle"})).unwrap()
+        };
+        let mut st = State { projects: vec![project("p"), project("asks")], ..Default::default() };
+        st.threads = vec![thread("own", None), thread("worker", Some("own")), thread("below", Some("worker"))];
+        let kinds: [(&str, fn(&mut Thread)); 5] = [
+            ("walled", |t| t.walled = true),
+            ("captain", |t| t.captain = Some(Default::default())),
+            ("fixing", |t| t.harness.pull.fixing = Some(Default::default())),
+            ("fork", |t| t.harness.from = Some(super::BranchFrom { name: "x".into(), pull: Some(1), fork: true, url: String::new() })),
+            ("scout", |t| t.scout = true),
+        ];
+        for (id, set) in kinds {
+            let mut t = thread(id, None);
+            set(&mut t);
+            st.threads.push(t);
+            let mut side = thread(&format!("{id}-side"), None);
+            side.side_of = Some(id.into());
+            st.threads.push(side);
+        }
+        let all: Vec<String> = st.threads.iter().map(|t| t.id.clone()).collect();
+        let runs = |st: &State, id: &str| st.autonomous(st.thread(id).unwrap());
+        for global in [true, false] {
+            st.settings.autonomous = global;
+            let before: Vec<bool> = all.iter().map(|id| runs(&st, id)).collect();
+            st.threads.iter_mut().for_each(|t| t.approvals = Some(true));
+            for (id, was) in all.iter().zip(before) {
+                assert_eq!(runs(&st, id), was || id == "own", "{id} with the default at {global}");
+            }
+            st.threads.iter_mut().for_each(|t| t.approvals = Some(false));
+            assert!(all.iter().all(|id| !runs(&st, id) && st.runs_free(id).is_none()), "every thread can be told to ask");
+            st.threads.iter_mut().for_each(|t| t.approvals = None);
+        }
+        st.settings.autonomous = true;
+        st.threads[0].approvals = Some(false);
+        assert!(!runs(&st, "worker") && !runs(&st, "below") && st.may_ask("below"), "a worker asks when its lead does");
+
+        st.settings.autonomous = false;
+        st.threads[0].approvals = Some(true);
+        assert!(runs(&st, "own") && !runs(&st, "worker"));
+        assert_eq!(st.approval_word(&st.threads[0]), Some("Runs freely"));
+        st.projects[0].overrides = Overrides { autonomous: Some(false), ..Default::default() };
+        assert!(!runs(&st, "own") && st.approval_word(&st.threads[0]).is_none(), "a project that asks first always wins");
+        st.projects[0].overrides = Overrides::default();
+        st.threads[0].parent = Some("own".into());
+        assert!(!runs(&st, "own"), "a thread that leads itself ends the search");
+
+        let saved = serde_json::to_value(thread("plain", None)).unwrap();
+        assert!(saved.get("approvals").is_none());
+        assert_eq!(serde_json::from_value::<Thread>(saved).unwrap().approvals, None);
+    }
+
+    #[test]
+    fn a_thread_remembers_each_session_it_held_and_since_when() {
+        let json = serde_json::json!({"id": "t", "project": "p", "title": "t", "provider": "claude", "model": "default", "status": "Idle", "session": "old"});
+        let mut t: super::Thread = serde_json::from_value(json).unwrap();
+        assert_eq!(t.logged_sessions(), [("old".to_string(), 0)], "a thread saved before this build");
+        t.hold_session("old".into(), 100);
+        t.session = None;
+        t.hold_session("new".into(), 200);
+        t.hold_session("new".into(), 300);
+        assert_eq!(t.logged_sessions(), [("old".to_string(), 0), ("new".to_string(), 195)]);
+        assert_eq!(t.session.as_deref(), Some("new"));
+        (t.session, t.imported, t.sessions) = (Some("chat".into()), Some("chat".into()), vec![]);
+        assert!(t.logged_sessions().is_empty(), "a terminal chat's own past is not this thread's");
+        for n in 0..60 {
+            t.hold_session(n.to_string(), n);
+        }
+        assert_eq!((t.sessions.len(), t.sessions[0].0.as_str()), (50, "10"));
+    }
+
+    #[test]
     fn a_project_override_wins_an_unset_one_inherits_and_walled_threads_ignore_it() {
         use super::{Overrides, Provider, State, Thread};
         let thread = |id: &str, project: &str, parent: Option<&str>, walled: bool| -> Thread {
@@ -2447,6 +2632,8 @@ mod tests {
             walled: false,
             captain: None,
             ask_push: false,
+            approvals: None,
+            sessions: vec![],
             routed_note: None,
             tried_providers: Vec::new(),
             overload: Default::default(),
@@ -2581,6 +2768,8 @@ mod tests {
                 walled: false,
                 captain: None,
                 ask_push: false,
+                approvals: None,
+                sessions: vec![],
                 routed_note: None,
                 tried_providers: Vec::new(),
                 overload: Default::default(),

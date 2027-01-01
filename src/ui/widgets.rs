@@ -793,21 +793,26 @@ pub(super) fn choice<T: PartialEq + Clone>(ui: &mut Ui, value: &mut T, options: 
 }
 
 pub(super) fn segmented<T: PartialEq + Clone>(ui: &mut Ui, value: &mut T, options: &[(T, &str)], tooltip: Option<&str>) -> bool {
-    segments(ui, value, options, &[], tooltip, false)
+    segments(ui, value, options, &[], tooltip, false, None)
 }
 
 pub(super) fn icon_segmented<T: PartialEq + Clone>(ui: &mut Ui, value: &mut T, options: &[(T, &str)], names: &[&str]) -> bool {
-    segments(ui, value, options, names, None, false)
+    segments(ui, value, options, names, None, false, None)
+}
+
+pub(super) fn segmented_without<T: PartialEq + Clone>(ui: &mut Ui, value: &mut T, options: &[(T, &str)], tooltip: &str, off: Option<(T, &str)>) -> bool {
+    segments(ui, value, options, &[], Some(tooltip), false, off)
 }
 
 pub(super) fn full_choice<T: PartialEq + Clone>(ui: &mut Ui, value: &mut T, options: &[(T, &str)]) -> bool {
-    segments(ui, value, options, &[], None, true)
+    segments(ui, value, options, &[], None, true, None)
 }
 
-fn segments<T: PartialEq + Clone>(ui: &mut Ui, value: &mut T, options: &[(T, &str)], names: &[&str], tooltip: Option<&str>, full: bool) -> bool {
+fn segments<T: PartialEq + Clone>(ui: &mut Ui, value: &mut T, options: &[(T, &str)], names: &[&str], tooltip: Option<&str>, full: bool, off: Option<(T, &str)>) -> bool {
     if options.is_empty() {
         return false;
     }
+    let why_off = |v: &T| off.as_ref().filter(|(o, _)| o == v).map(|(_, why)| *why);
     let compact = tooltip.is_some() || !names.is_empty();
     let height = if compact { ui.spacing().interact_size.y } else if full { 38.0 } else { 32.0 };
     let padding = if !names.is_empty() { 20.0 } else if compact { 16.0 } else { 24.0 };
@@ -828,7 +833,10 @@ fn segments<T: PartialEq + Clone>(ui: &mut Ui, value: &mut T, options: &[(T, &st
             .show_ui(ui, |ui| {
                 menu_list(ui);
                 for (v, label) in options {
-                    changed |= menu_pick(ui, value, v.clone(), label);
+                    let why = why_off(v);
+                    let pick = ui.add_enabled_ui(why.is_none(), |ui| menu_pick(ui, value, v.clone(), label));
+                    changed |= pick.inner;
+                    pick.response.on_disabled_hover_text(why.unwrap_or_default());
                 }
             });
         return changed;
@@ -836,9 +844,6 @@ fn segments<T: PartialEq + Clone>(ui: &mut Ui, value: &mut T, options: &[(T, &st
     let rows = options.len().div_ceil(columns);
     let line = height - 6.0;
     let (track, resp) = ui.allocate_exact_size(egui::vec2(total, rows as f32 * line + 6.0), Sense::hover());
-    if let Some(tooltip) = tooltip {
-        resp.clone().on_hover_text(tooltip).on_disabled_hover_text(tooltip);
-    }
     ui.painter().rect_filled(track, 10, p().tint);
     let mut changed = false;
     let mut at = track.min + egui::vec2(3.0, 3.0);
@@ -851,11 +856,15 @@ fn segments<T: PartialEq + Clone>(ui: &mut Ui, value: &mut T, options: &[(T, &st
         segs.push(egui::Rect::from_min_size(at, egui::vec2(*w, line)));
         at.x += w;
         let hit = segs[i].expand2(egui::vec2(0.0, if rows == 1 { 3.0 } else { 0.0 }));
-        hits.push(ui.interact(hit, resp.id.with(i), Sense::click()));
+        hits.push(ui.interact(hit, resp.id.with(i), if why_off(&options[i].0).is_some() { Sense::hover() } else { Sense::click() }));
         if hits[i].clicked() && *value != options[i].0 {
             *value = options[i].0.clone();
             changed = true;
         }
+    }
+    let refused = options.iter().zip(&hits).find_map(|((v, _), hit)| why_off(v).filter(|_| hit.contains_pointer()));
+    if let Some(tooltip) = refused.or(tooltip) {
+        resp.clone().on_hover_text(tooltip).on_disabled_hover_text(tooltip);
     }
     if let Some(sel) = options.iter().position(|(v, _)| *v == *value) {
         let pill = glide(ui, resp.id.with("seg-pill"), sel, segs[sel]);
@@ -864,13 +873,14 @@ fn segments<T: PartialEq + Clone>(ui: &mut Ui, value: &mut T, options: &[(T, &st
     for (i, (v, label)) in options.iter().enumerate() {
         let name = names.get(i).copied();
         let active = *v == *value;
-        hits[i].widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, hits[i].enabled(), active, name.unwrap_or(label)));
+        let refused = why_off(v).is_some();
+        hits[i].widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, hits[i].enabled() && !refused, active, name.unwrap_or(label)));
         if let Some(name) = name {
             hits[i].clone().on_hover_text(name);
         }
         let on_t = motion_linear(ui.ctx(), hits[i].id.with("on"), active, BASE);
-        let hov_t = motion_linear(ui.ctx(), hits[i].id.with("hov"), hits[i].hovered(), FAST);
-        let color = p().muted.lerp_to_gamma(p().text, (hov_t * 0.55).max(on_t));
+        let hov_t = motion_linear(ui.ctx(), hits[i].id.with("hov"), hits[i].hovered() && !refused, FAST);
+        let color = if refused { p().faint } else { p().muted.lerp_to_gamma(p().text, (hov_t * 0.55).max(on_t)) };
         ui.painter().text(segs[i].center(), egui::Align2::CENTER_CENTER, *label, medium(13.0), color);
         if hits[i].has_focus() {
             ui.painter().rect_stroke(segs[i], 8, Stroke::new(2.0, p().text), egui::StrokeKind::Inside);
@@ -1255,8 +1265,8 @@ pub(super) fn area_menu(ui: &mut Ui, id: egui::Id, area: egui::Rect, contents: i
 }
 pub(super) const LOW_PLAN_PERCENT: f64 = 10.0;
 
-pub(super) fn plan_bar(ui: &Ui, rect: egui::Rect, remaining: f64) {
-    meter(ui, rect, remaining, if remaining <= LOW_PLAN_PERCENT { p().bad } else { p().muted });
+pub(super) fn plan_bar(ui: &Ui, rect: egui::Rect, remaining: f64, used: bool) {
+    meter(ui, rect, limit_fill(remaining, used), if remaining <= LOW_PLAN_PERCENT { p().bad } else { p().muted });
 }
 
 fn meter(ui: &Ui, rect: egui::Rect, percent: f64, color: Color32) {

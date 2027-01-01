@@ -1736,7 +1736,7 @@ impl App {
     fn footer_controls(&mut self, ui: &mut Ui, t: Option<&Thread>) {
         if let Some(t) = t {
             let mut choice = shown_choice(&self.core.lock(), t);
-            ui.add_enabled_ui(!t.busy(), |ui| self.pick_for(ui, &mut choice, true)).response.on_disabled_hover_text("Change the model after this turn");
+            self.pick_for(ui, &mut choice, Approve::Thread(&t.id));
             self.apply_choice(t, &choice);
             self.checks_chip(ui, t);
             if ui.available_width() >= 48.0 && let Some(cwd) = t.cwd.as_deref().filter(|c| c.contains("/.leo/worktrees/")) {
@@ -1745,7 +1745,7 @@ impl App {
                 ui.add(egui::Label::new(tag(&branch)).truncate());
             }
         } else {
-            self.model_picker(ui);
+            self.model_menu(ui, Approve::Draft, &Provider::ALL);
             if !self.can_copy() {
                 self.second = None;
                 self.project_pills(ui, false);
@@ -1832,18 +1832,18 @@ impl App {
     }
 
     /// The picker edits the draft's choice, so it borrows those fields and gives them back.
-    pub(super) fn pick_for(&mut self, ui: &mut Ui, choice: &mut Choice, approvals: bool) {
-        self.pick_from(ui, choice, approvals, &Provider::ALL);
+    pub(super) fn pick_for(&mut self, ui: &mut Ui, choice: &mut Choice, approve: Approve) {
+        self.pick_from(ui, choice, approve, &Provider::ALL);
     }
 
-    pub(super) fn pick_from(&mut self, ui: &mut Ui, choice: &mut Choice, approvals: bool, allowed: &[Provider]) {
+    pub(super) fn pick_from(&mut self, ui: &mut Ui, choice: &mut Choice, approve: Approve, allowed: &[Provider]) {
         let swap = |app: &mut Self, choice: &mut Choice| {
             std::mem::swap(&mut app.provider, &mut choice.0);
             std::mem::swap(&mut app.model, &mut choice.1);
             std::mem::swap(&mut app.effort, &mut choice.2);
         };
         swap(self, choice);
-        self.model_menu(ui, approvals, allowed);
+        self.model_menu(ui, approve, allowed);
         swap(self, choice);
     }
 
@@ -1886,7 +1886,7 @@ impl App {
                 std::mem::swap(&mut app.effort, &mut second.2);
             };
             swap(self);
-            ui.push_id("second-model", |ui| self.model_picker(ui));
+            ui.push_id("second-model", |ui| self.model_menu(ui, Approve::Draft, &Provider::ALL));
             swap(self);
         });
         self.second = Some(second);
@@ -2136,10 +2136,67 @@ impl App {
         });
     }
 
-    fn failure_banner(&self, ui: &mut Ui, t: &Thread, height: f32) {
+    fn mend(&self, t: &Thread, notice: &Item) -> Option<Mend> {
+        let missing = crate::core::provider_missing(&notice.text);
+        let moved = t.items.iter().rev().take_while(|i| !std::ptr::eq(*i, notice)).any(|i| super::thread::model_switch_notice(&i.text));
+        if moved || !missing && !crate::core::signed_out(&notice.text) {
+            return None;
+        }
+        if self.sign_in.back.contains(&(t.id.clone(), t.turn)) {
+            return Some(Mend::In { waits: t.provider == Provider::Codex && self.core.codex_stale() });
+        }
+        let open = self.terminal_cmd.is_some() || !self.auth_shells.is_empty();
+        if let Some((_, install)) = self.sign_in.job.filter(|(provider, _)| *provider == t.provider) {
+            return Some(if open { Mend::Running { install } } else { Mend::Checking });
+        }
+        if missing && !self.provider_found(t.provider).is_some_and(|info| info.installed) {
+            return Some(Mend::Missing { other: open });
+        }
+        Some(Mend::Out { other: open, half: self.sign_in.half == Some(t.provider) })
+    }
+
+    fn start_mending(&mut self, provider: Provider, install: bool) {
+        if install {
+            self.start_provider_install(provider);
+        } else {
+            let path = self.core.lock().settings.prefs(provider).path.clone();
+            let binary = self.provider_found(provider).and_then(|info| info.binary);
+            self.start_provider_sign_in(provider, binary.as_deref(), &path);
+        }
+        if let Some(command) = &mut self.terminal_cmd {
+            command.push_str(if install { " && exit 0" } else { "; exit 0" });
+            (self.sign_in.job, self.sign_in.seen, self.sign_in.half) = (Some((provider, install)), false, None);
+        }
+    }
+
+    pub(super) fn follow_sign_in(&mut self) {
+        let Some((provider, install)) = self.sign_in.job.filter(|_| self.terminal_cmd.is_none()) else { return };
+        if !self.auth_shells.is_empty() {
+            self.sign_in.seen = true;
+            return;
+        }
+        if !self.sign_in.seen {
+            self.sign_in.job = None;
+            return;
+        }
+        let Some(info) = self.provider_found(provider) else { return };
+        self.sign_in.job = None;
+        if info.signed_in {
+            let st = self.core.lock();
+            self.sign_in.back.extend(st.threads.iter().filter(|t| t.provider == provider && t.status == Status::Failed).map(|t| (t.id.clone(), t.turn)));
+            drop(st);
+            self.core.signed_back_in(provider);
+        } else if !install {
+            self.sign_in.half = Some(provider);
+        }
+    }
+
+    fn failure_banner(&mut self, ui: &mut Ui, t: &Thread, height: f32) {
         let Some(notice) = shown_failure(ui, t) else { return };
         let dismiss = dismissed_failure(t);
         let spent = crate::core::usage_spent(&notice.text);
+        let mend = if spent { None } else { self.mend(t, notice) };
+        let mut act = None;
         let (title, detail) = if spent {
             let detail = t.resume_at.map_or_else(|| notice.text.clone(), |at| {
                 let wait = at.saturating_sub(crate::core::unix_now());
@@ -2151,6 +2208,16 @@ impl App {
                 }
             });
             (format!("{} is out of usage", super::limits::plan_name(t.provider)), detail)
+        } else if let Some(mend) = mend {
+            let name = t.provider.spoken();
+            match mend {
+                Mend::Out { half, .. } => (format!("{name} is signed out"), if half { "Sign-in did not finish" } else { "" }.into()),
+                Mend::Missing { .. } => (format!("{name} is not installed"), String::new()),
+                Mend::Running { install: true } => (format!("Installing {name}"), String::new()),
+                Mend::Running { install: false } => (format!("{name} is signed out"), "Finish signing in below".into()),
+                Mend::Checking => ("Checking…".into(), String::new()),
+                Mend::In { .. } => (format!("{name} is signed in"), String::new()),
+            }
         } else {
             let (title, detail) = failure_copy(&notice.text);
             (title.into(), detail.into())
@@ -2158,8 +2225,16 @@ impl App {
         card(p().raised).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal_top(|ui| {
-                let (glyph, color) = if spent { (icon::CLOCK, p().warn) } else { (icon::WARNING_CIRCLE, p().bad) };
-                ui.label(ico(glyph).color(color));
+                let (glyph, color) = match mend {
+                    Some(Mend::In { .. }) => (icon::CHECK_CIRCLE, p().good),
+                    _ if spent => (icon::CLOCK, p().warn),
+                    _ => (icon::WARNING_CIRCLE, p().bad),
+                };
+                if mend.is_some_and(|m| !matches!(m, Mend::In { .. })) {
+                    ui.add(provider_logo(t.provider, 16.0));
+                } else {
+                    ui.label(ico(glyph).color(color));
+                }
                 egui::ScrollArea::vertical().id_salt(("failure-text", &t.id, t.turn)).max_height(height).min_scrolled_height(0.0).show(
                     ui,
                     |ui| {
@@ -2214,13 +2289,15 @@ impl App {
                             let effort = if effort.is_empty() { fallback_effort } else { Some(effort.as_str()) };
                             self.core.switch_provider(&t.id, provider, model, effort);
                         }
-                        if !switches && request.is_some() && ui.add(primary_button("Retry")).clicked() {
+                        if let Some(mend) = mend {
+                            act = mend_buttons(ui, mend, t.provider, request.is_some());
+                        } else if !switches && request.is_some() && ui.add(primary_button("Retry")).clicked() {
                             retry();
                         }
                         if t.resume_at.is_some() && ui.button("Cancel resume").on_hover_text("Do not send again after the reset").clicked() {
                             self.core.cancel_resume(&t.id);
                         }
-                        if ui.add(egui::Button::new("Dismiss").frame_when_inactive(false)).clicked() {
+                        if !matches!(mend, Some(Mend::Checking)) && ui.add(egui::Button::new("Dismiss").frame_when_inactive(false)).clicked() {
                             ui.data_mut(|d| d.insert_temp(dismiss, t.turn));
                             ui.ctx().request_repaint();
                         }
@@ -2228,7 +2305,90 @@ impl App {
                 });
             });
         });
+        match act {
+            Some(MendAct::Start { install }) => self.start_mending(t.provider, install),
+            Some(MendAct::Stop) => {
+                self.sign_in.job = None;
+                self.stop_sign_in();
+            }
+            Some(MendAct::Retry) => {
+                self.sign_in.half = None;
+                if let Some((text, attached)) = crate::core::unfinished_request(t) {
+                    self.core.send_with(&t.id, &text, attached.iter().map(PathBuf::from).collect());
+                }
+            }
+            None => {}
+        }
     }
+}
+
+#[derive(Default)]
+pub(super) struct SignIn {
+    job: Option<(Provider, bool)>,
+    seen: bool,
+    half: Option<Provider>,
+    back: HashSet<(String, u64)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Mend {
+    Out { other: bool, half: bool },
+    Missing { other: bool },
+    Running { install: bool },
+    Checking,
+    In { waits: bool },
+}
+
+enum MendAct {
+    Start { install: bool },
+    Stop,
+    Retry,
+}
+
+fn mend_buttons(ui: &mut Ui, mend: Mend, provider: Provider, can_retry: bool) -> Option<MendAct> {
+    let mut act = None;
+    let mut retry = |ui: &mut Ui, primary: bool, enabled: bool| {
+        if !can_retry {
+            return;
+        }
+        let button = if primary { primary_button("Retry") } else { secondary_button("Retry") };
+        if ui.add_enabled(enabled, button).on_disabled_hover_text("Waits until Codex is idle").clicked() {
+            act = Some(MendAct::Retry);
+        }
+    };
+    match mend {
+        Mend::Out { other, .. } => {
+            let sign = ui.add_enabled(!other, primary_button("Sign in"))
+                .on_hover_text("Runs its own sign-in in the terminal")
+                .on_disabled_hover_text("Finish the one in the terminal first");
+            retry(ui, false, true);
+            if sign.clicked() {
+                act = Some(MendAct::Start { install: false });
+            }
+        }
+        Mend::Missing { other } => {
+            let install = ui.add_enabled(!other, primary_button("Install"))
+                .on_hover_text(format!("Runs in the terminal: {}", super::settings::install_command(provider)))
+                .on_disabled_hover_text("Finish the one in the terminal first");
+            retry(ui, false, true);
+            if install.clicked() {
+                act = Some(MendAct::Start { install: true });
+            }
+        }
+        Mend::Running { .. } => {
+            if ui.add(secondary_button("Stop")).on_hover_text("Stop and close the terminal").clicked() {
+                act = Some(MendAct::Stop);
+            }
+        }
+        Mend::Checking => {
+            ui.add_enabled(false, secondary_button("Sign in"));
+            if can_retry {
+                ui.add_enabled(false, secondary_button("Retry"));
+            }
+        }
+        Mend::In { waits } => retry(ui, true, !waits),
+    }
+    act
 }
 
 fn image_preview(ui: &mut Ui, id: egui::Id, name: &str, path: &Path, texture: Option<egui::load::SizedTexture>, loading: bool) {
@@ -2293,7 +2453,7 @@ mod tests {
         let dir = crate::core::tests::TestDir::new();
         let store = crate::store::Store::open(dir.0.clone());
         let lock = store.lock().unwrap();
-        let app = App::new(Core::new(store, || {}), lock, Default::default());
+        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
         let project = app.core.open_project(dir.0.to_str().unwrap());
         let id = app.core.new_thread(&project, Provider::Claude, "claude-opus-5-6", None);
         app.core.edit(&id, |t| {
@@ -2316,6 +2476,68 @@ mod tests {
             }
             assert!((30.0..180.0).contains(&height), "{width}: {height}");
         }
+    }
+
+    #[test]
+    fn a_signed_out_agent_is_fixed_from_the_failed_thread() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+        let project = app.core.open_project(dir.0.to_str().unwrap());
+        let failed = |app: &App, provider: Provider, why: &str| {
+            let id = app.core.new_thread(&project, provider, "default", None);
+            app.core.edit(&id, |t| {
+                t.items.extend([Item::new(Kind::User, "Add the tests."), Item::new(Kind::Notice, why)]);
+                (t.status, t.turn) = (Status::Failed, 1);
+            });
+            id
+        };
+        let mend = |app: &App, id: &str| {
+            let t = app.core.lock().thread(id).unwrap().clone();
+            app.mend(&t, t.items.last().unwrap())
+        };
+        for (provider, why) in [
+            (Provider::Claude, "Claude is signed out. Sign in from Settings, then send again: API Error: 401"),
+            (Provider::Codex, "unexpected status 401 Unauthorized"),
+            (Provider::Agy, "Antigravity is not signed in. Run `agy` in a terminal and sign in, then send again"),
+            (Provider::Copilot, "Copilot is signed out. Run copilot login on this Mac."),
+        ] {
+            let id = failed(&app, provider, why);
+            assert_eq!(mend(&app, &id), Some(Mend::Out { other: false, half: false }), "{why}");
+        }
+        for why in ["API Error: 500 broke", "connection failed: login page", "You've hit your usage limit"] {
+            let id = failed(&app, Provider::Claude, why);
+            assert_eq!(mend(&app, &id), None, "{why}");
+        }
+        let gone = failed(&app, Provider::Claude, "`claude` was not found on your PATH. Install it and sign in, then send again");
+        assert_eq!(mend(&app, &gone), Some(Mend::Missing { other: false }));
+
+        let [one, two] = [(); 2].map(|()| failed(&app, Provider::Claude, "Claude is signed out."));
+        let found = |signed_in| {
+            let mut info = ProviderInfo::default();
+            (info.installed, info.signed_in) = (true, signed_in);
+            Some(Arc::new(Mutex::new(Some(Provider::ALL.map(|_| info.clone())))))
+        };
+        let finish = |app: &mut App, signed_in| {
+            app.start_mending(Provider::Claude, false);
+            assert_eq!(app.terminal_cmd.take().as_deref(), Some("'claude' auth login; exit 0"));
+            app.auth_shells.insert(7);
+            app.follow_sign_in();
+            assert_eq!(mend(app, &one), Some(Mend::Running { install: false }));
+            app.auth_shells.clear();
+            app.providers = Some(Default::default());
+            app.follow_sign_in();
+            assert_eq!(mend(app, &one), Some(Mend::Checking));
+            app.providers = found(signed_in);
+            app.follow_sign_in();
+        };
+        finish(&mut app, false);
+        assert_eq!(mend(&app, &one), Some(Mend::Out { other: false, half: true }));
+        finish(&mut app, true);
+        assert!([&one, &two].iter().all(|id| mend(&app, id) == Some(Mend::In { waits: false })));
+        app.core.edit(&one, |t| t.turn = 2);
+        assert_eq!(mend(&app, &one), Some(Mend::Out { other: false, half: false }), "a new failure asks again");
     }
 
     #[test]

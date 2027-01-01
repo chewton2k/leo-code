@@ -45,7 +45,7 @@ impl Core {
             return;
         }
         for (provider, requested) in Provider::ALL.into_iter().zip(requested) {
-            if requested {
+            if requested && !self.program_held(provider) {
                 let read = match provider {
                     Provider::Claude => claude::read_usage,
                     Provider::Codex => codex::read_usage,

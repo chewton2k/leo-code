@@ -74,7 +74,7 @@ impl App {
         let parts: &[Part] = match section {
             Section::Workspace => &[Part::Folder, Part::Terminal, Part::Servers, Part::Schedules],
             Section::Git => &[Part::Branch, Part::Changes],
-            Section::Agent => &[Part::Agent, Part::Limits, Part::SideChats],
+            Section::Agent => &[Part::Agent, Part::Limits, Part::SideChats, Part::Cost],
             Section::Resources => &[Part::Machine],
             Section::Task => &[Part::Task],
         };

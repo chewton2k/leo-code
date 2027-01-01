@@ -827,6 +827,13 @@ impl App {
         self.drawer_shells.discard(&shells);
     }
 
+    pub(super) fn stop_sign_in(&mut self) {
+        self.terminal_cmd = None;
+        self.recheck_on_terminal_exit = false;
+        self.close_sign_in();
+        self.hide_terminal_drawer();
+    }
+
     fn run_first_run(&mut self, ctx: &egui::Context, effect: FirstRunEffect) {
         if effect.uses_terminal() {
             self.close_sign_in();
@@ -847,10 +854,7 @@ impl App {
             FirstRunEffect::GitHubInstall => ctx.open_url(egui::OpenUrl::new_tab("https://cli.github.com")),
             FirstRunEffect::Stop => {
                 self.first_run.waiting = None;
-                self.terminal_cmd = None;
-                self.recheck_on_terminal_exit = false;
-                self.close_sign_in();
-                self.hide_terminal_drawer();
+                self.stop_sign_in();
             }
             FirstRunEffect::Settings => self.open_providers(),
             FirstRunEffect::OpenProject => self.open_project(),
@@ -1735,7 +1739,8 @@ impl App {
                 for o in &self.overlaps {
                     ui.label(tag(&format!("{} and {}: {}", o.a.1, o.b.1, o.paths.join(", "))).color(p().bad));
                 }
-                plan_rows(ui, limits);
+                let used = self.core.lock().settings.limits_used;
+                plan_rows(ui, limits, used);
                 if t.effective_context_window() > 0 {
                     ui.separator();
                     let (bar, _) = usage_row(ui, "Context", &format!("{} / {}", compact(t.context_tokens), compact(t.effective_context_window())));
@@ -4334,15 +4339,15 @@ pub(super) fn usage_row(ui: &mut Ui, name: &str, value: &str) -> (egui::Rect, eg
     (bar, response)
 }
 
-pub(super) fn plan_rows(ui: &mut Ui, limits: Vec<(String, Option<f64>, Option<i64>)>) {
+pub(super) fn plan_rows(ui: &mut Ui, limits: Vec<(String, Option<f64>, Option<i64>)>, used: bool) {
     let now = crate::core::unix_now();
     for (window, remaining, reset) in limits {
-        let value = remaining.map_or_else(|| "Unknown".to_string(), |n| format!("{n:.0}% left"));
+        let value = remaining.map_or_else(|| "Unknown".to_string(), |n| limit_words(n, used));
         let (bar, response) = usage_row(ui, plan_label(&window), &value);
         if let Some(remaining) = remaining {
-            plan_bar(ui, bar, remaining);
+            plan_bar(ui, bar, remaining, used);
             if let Some(even) = even_pace_left(&window, reset, now) {
-                let x = bar.left() + bar.width() * (even / 100.0) as f32;
+                let x = bar.left() + bar.width() * (limit_fill(even, used) / 100.0) as f32;
                 ui.painter().vline(x, bar.center().y - 5.0..=bar.center().y + 5.0, Stroke::new(1.0, p().text));
             }
         }

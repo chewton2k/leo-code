@@ -488,7 +488,7 @@ fn open(core: &Arc<Core>, id: &str, number: u64) -> Result<Option<Session>, Stri
         if t.session.as_deref() != Some(codex_id.as_str()) {
             t.usage.seen = srv.restored_usage.lock().unwrap().remove(&codex_id).unwrap_or_default();
         }
-        t.session = Some(codex_id.clone());
+        t.hold_session(codex_id.clone(), crate::core::unix_now());
     }) {
         return Ok(None);
     }
@@ -863,7 +863,8 @@ fn runs_shells(srv: &Server) -> bool {
 /// it and resumes each thread from its saved id.
 pub fn reap_idle(core: &Arc<Core>, idle: Duration) {
     let quiet = core.codex.lock().unwrap().clone().filter(|s| s.last_used.lock().unwrap().elapsed() >= idle);
-    let busy = |st: &State| st.threads.iter().any(|t| t.provider == Provider::Codex && t.busy());
+    let held = core.program_held(Provider::Codex);
+    let busy = |st: &State| !held && st.threads.iter().any(|t| t.provider == Provider::Codex && t.busy());
     let Some(quiet) = quiet.filter(|_| !busy(&core.lock())).filter(|s| !runs_shells(s)) else { return };
     let mut slot = core.codex.lock().unwrap();
     let state = core.lock();
@@ -1440,7 +1441,7 @@ fn turn_error(e: &Value) -> Option<String> {
         "internalServerError" => "internal server error",
         "httpConnectionFailed" | "responseStreamConnectionFailed" | "responseStreamDisconnected" => "connection failed",
         "usageLimitExceeded" => "usage limit",
-        "unauthorized" => "unauthorized",
+        "unauthorized" => return Some(format!("Codex is signed out. Sign in, then send again: {msg}")),
         _ => return Some(msg.to_string()),
     };
     Some(if msg.to_lowercase().contains(label) { msg.to_string() } else { format!("{msg} ({label})") })
@@ -2155,7 +2156,7 @@ mod tests {
         assert_eq!(crate::ui::plan_limits(&core.lock(), Provider::Codex).iter().map(|(label, remaining, _)| (label.as_str(), *remaining)).collect::<Vec<_>>(), [("5h", Some(10.0)), ("7d", Some(3.0))]);
         let warnings = core.take_usage_warnings();
         assert_eq!(warnings.len(), 2);
-        assert!(warnings[0].starts_with("Codex plan has 10% left") && warnings[1].starts_with("Codex plan has 3% left"));
+        assert!(warnings[0].0.starts_with("Codex plan has 10% left") && warnings[1].0.starts_with("Codex plan has 3% left"));
         dispatch(&core, &srv, &notice(primary, Value::Null));
         assert_eq!(core.lock().codex_limits, Some(Limits { used_percent: 90.0, window_mins: Some(300), resets_at: Some(now + 3600) }));
         assert!(core.take_usage_warnings().is_empty());
@@ -2291,6 +2292,8 @@ mod tests {
         assert!(crate::core::transient(&turn_error(&dropped).unwrap(), None));
         let limit = json!({"message": "You've hit your usage limit", "codexErrorInfo": "usageLimitExceeded"});
         assert_eq!(turn_error(&limit).as_deref(), Some("You've hit your usage limit"));
+        let refused = turn_error(&json!({"message": "Your session has ended", "codexErrorInfo": "unauthorized"})).unwrap();
+        assert!(crate::core::signed_out(&refused) && !crate::core::transient(&refused, None), "{refused}");
         assert_eq!(turn_error(&json!(null)), None);
         assert_eq!(events(&fatal), vec![Ev::Error("dead".into())]);
         let resolved = json!({"method": "serverRequest/resolved", "params": {"threadId": "c", "requestId": 7}});
@@ -2397,6 +2400,8 @@ mod tests {
             walled: false,
             captain: None,
             ask_push: false,
+            approvals: None,
+            sessions: vec![],
             routed_note: None,
             tried_providers: Vec::new(),
             overload: Default::default(),

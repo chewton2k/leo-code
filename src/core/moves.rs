@@ -105,6 +105,7 @@ impl Core {
                 let (provider, model, effort) = (t.provider, t.model.clone(), t.effort.clone());
                 move_to(t, provider, &model, effort.as_deref(), None);
                 t.project = project.to_string();
+                t.approvals = t.approvals.filter(|free| !free);
                 t.name = fresh.unwrap_or_else(|| t.name.clone());
                 (t.cwd, t.worktree_base, t.imported, t.recall) = (None, None, None, None);
                 (t.harness, t.merged, t.settled, t.settled_pull, t.place) = (Harness::default(), false, false, 0, 0);
@@ -134,7 +135,8 @@ impl Core {
             for old in &moved.before {
                 let Some(t) = st.thread_mut(&old.id) else { continue };
                 let rev = t.rev;
-                *t = Thread { rev, touched: t.touched, title: t.title.clone(), pinned: t.pinned, ..old.clone() };
+                let approvals = if t.approvals == Some(false) { t.approvals } else { old.approvals };
+                *t = Thread { rev, touched: t.touched, title: t.title.clone(), pinned: t.pinned, approvals, ..old.clone() };
                 self.settle_move(t);
             }
             self.store.save_meta(st);
@@ -255,7 +257,18 @@ mod tests {
         stay(&core, "its agent works");
         core.edit(&worker, |t| t.status = Status::Idle);
         assert!(core.move_thread(&worker, &to).is_err() && core.move_thread(&id, &from).is_err() && core.move_thread(&id, "gone").is_err());
+        core.edit(&id, |t| t.approvals = Some(true));
         let moved = core.move_thread(&id, &to).unwrap();
+        let approvals = || core.lock().thread(&id).unwrap().approvals;
+        assert_eq!(approvals(), None, "running freely was meant for the old project");
+        core.undo_move(&moved).unwrap();
+        assert_eq!(approvals(), Some(true));
+        let moved = core.move_thread(&id, &to).unwrap();
+        core.edit(&id, |t| t.approvals = Some(false));
+        core.undo_move(&moved).unwrap();
+        assert_eq!(approvals(), Some(false), "undo never loosens what was tightened since");
+        let moved = core.move_thread(&id, &to).unwrap();
+        assert_eq!(approvals(), Some(false));
         assert_eq!(core.lock().thread(&worker).unwrap().project, from, "finished agents stay with their files");
         core.edit(&id, |t| t.turn += 1);
         assert!(core.undo_move(&moved).is_err());
