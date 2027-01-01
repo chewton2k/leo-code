@@ -7,6 +7,8 @@ const SIDE: f32 = 8192.0;
 const KEPT_BYTES: usize = 64 * 1024 * 1024;
 const KEPT: usize = 400;
 const AT_ONCE: usize = 2;
+const STUCK: usize = 4;
+const DASHES: f32 = 500_000.0;
 const PATIENCE: Duration = Duration::from_secs(10);
 const STACK: usize = 8 * 1024 * 1024;
 const FORMULA: f32 = 21.0;
@@ -86,17 +88,17 @@ fn look(ctx: &egui::Context, subject: Subject, source: &str) -> Look {
     let drawings = ctx.data_mut(|data| data.get_temp_mut_or_default::<Drawings>(Id::new("drawings")).clone());
     let mut all = drawings.lock().unwrap_or_else(|e| e.into_inner());
     let frame = ctx.cumulative_frame_nr();
-    let busy = all.values().filter(|entry| matches!(entry.state, State::Working(..))).count();
+    let busy = all.values().filter(|entry| matches!(&entry.state, State::Working(_, since) if since.elapsed() < PATIENCE)).count();
     let stuck = all.values().filter(|entry| matches!(&entry.state, State::Working(_, since) if since.elapsed() >= PATIENCE)).count();
     let entry = all.entry((subject, source.to_owned(), is_light())).or_insert(Entry { state: State::Idle, size: None, seen: frame });
     entry.seen = frame;
-    if matches!(entry.state, State::Idle) && busy < AT_ONCE {
+    if matches!(entry.state, State::Idle) && busy < AT_ONCE && stuck < STUCK {
         entry.state = start(subject, source.to_owned(), Inks::new(is_light()));
         ctx.request_repaint();
     }
     let look = match &entry.state {
         State::Working(_, since) if since.elapsed() >= PATIENCE => Look::No(FAILED),
-        State::Idle if stuck >= AT_ONCE => Look::No(FAILED),
+        State::Idle if stuck >= STUCK => Look::No(FAILED),
         State::Idle | State::Working(..) => Look::Wait(entry.size),
         State::Ready(drawn) => {
             entry.size = Some(drawn.size);
@@ -248,10 +250,26 @@ pub(super) fn letters(wide_letters: bool) -> resvg::usvg::Options<'static> {
     options
 }
 
+fn dashes(group: &resvg::usvg::Group) -> f32 {
+    use resvg::usvg::Node;
+    group.children().iter().map(|node| match node {
+        Node::Group(group) => dashes(group),
+        Node::Text(text) => dashes(text.flattened()),
+        Node::Path(path) => path.stroke().and_then(|stroke| stroke.dasharray()).map_or(0.0, |dash| {
+            let length: f32 = path.data().points().windows(2).map(|pair| pair[0].distance(pair[1])).sum();
+            length / dash.iter().sum::<f32>() * dash.len() as f32
+        }),
+        Node::Image(_) => 0.0,
+    }).sum()
+}
+
 fn raster(svg: &str, scale: f32, wide_letters: bool) -> Outcome {
     use resvg::{tiny_skia, usvg};
     let options = letters(wide_letters);
     let tree = usvg::Tree::from_str(svg, &options).map_err(|_| FAILED)?;
+    if dashes(tree.root()) > DASHES {
+        return Err(TOO_BIG);
+    }
     let (width, height) = (tree.size().width(), tree.size().height());
     let scale = scale.min((PIXELS / (width * height)).sqrt()).min(SIDE / width.max(height));
     let side = |length: f32| (length * scale).floor().clamp(1.0, SIDE) as u32;
@@ -543,35 +561,58 @@ mod tests {
     ];
 
     #[test]
-    fn timed_out_drawings_keep_their_slots_and_offscreen_results_are_counted() {
+    fn timed_out_drawings_give_their_slots_back_and_offscreen_results_are_counted() {
         let ctx = egui::Context::default();
         let drawings = Drawings::default();
         ctx.data_mut(|data| data.insert_temp(Id::new("drawings"), drawings.clone()));
         let key = |name: &str| (Subject::Diagram, name.to_owned(), is_light());
-        let (release, wait) = std::sync::mpsc::channel();
-        let slow = std::thread::spawn(move || {
-            let _ = wait.recv();
-            Err(FAILED)
-        });
-        let image = std::thread::spawn(|| Ok((ColorImage::from_rgba_unmultiplied([1, 1], &[0; 4]), Vec2::splat(1.0))));
         let entry = |state| Entry { state, size: None, seen: 0 };
-        drawings.lock().unwrap().insert(key("slow"), entry(State::Working(slow, Instant::now() - PATIENCE)));
-        drawings.lock().unwrap().insert(key("away"), entry(State::Working(image, Instant::now())));
-        assert!(matches!(look(&ctx, Subject::Diagram, "slow"), Look::No(FAILED)));
-        assert!(matches!(look(&ctx, Subject::Diagram, "next"), Look::Wait(None)));
-        assert!(matches!(drawings.lock().unwrap()[&key("next")].state, State::Idle));
-        release.send(()).unwrap();
-        let until = Instant::now() + Duration::from_secs(5);
-        loop {
-            collect(&ctx);
-            let all = drawings.lock().unwrap();
-            if !all.values().any(|entry| matches!(entry.state, State::Working(..))) {
-                assert_eq!(all[&key("away")].bytes(), 4);
-                break;
+        let release = Arc::new(std::sync::Barrier::new(STUCK + 1));
+        let hang = |name: &str| {
+            let release = release.clone();
+            let slow = std::thread::spawn(move || {
+                release.wait();
+                Err(FAILED)
+            });
+            drawings.lock().unwrap().insert(key(name), entry(State::Working(slow, Instant::now() - PATIENCE)));
+        };
+        let settle = || {
+            let until = Instant::now() + Duration::from_secs(30);
+            while drawings.lock().unwrap().values().any(|entry| matches!(entry.state, State::Working(..))) {
+                assert!(Instant::now() < until);
+                std::thread::sleep(Duration::from_millis(5));
+                collect(&ctx);
             }
-            assert!(Instant::now() < until);
-            std::thread::yield_now();
+        };
+        let image = std::thread::spawn(|| Ok((ColorImage::from_rgba_unmultiplied([1, 1], &[0; 4]), Vec2::splat(1.0))));
+        drawings.lock().unwrap().insert(key("away"), entry(State::Working(image, Instant::now())));
+        for at in 0..AT_ONCE {
+            hang(&format!("slow {at}"));
         }
+        assert!(matches!(look(&ctx, Subject::Diagram, "slow 0"), Look::No(FAILED)));
+        assert!(matches!(look(&ctx, Subject::Diagram, "next"), Look::Wait(None)));
+        assert!(matches!(drawings.lock().unwrap()[&key("next")].state, State::Working(..)), "two that hang leave room for the next");
+        for at in AT_ONCE..STUCK {
+            hang(&format!("slow {at}"));
+        }
+        assert!(matches!(look(&ctx, Subject::Diagram, "one more"), Look::No(FAILED)));
+        assert!(matches!(drawings.lock().unwrap()[&key("one more")].state, State::Idle), "hung drawings cannot pile up");
+        release.wait();
+        settle();
+        assert_eq!(drawings.lock().unwrap()[&key("away")].bytes(), 4);
+        assert!(matches!(look(&ctx, Subject::Diagram, "one more"), Look::Wait(None)));
+        settle();
+    }
+
+    #[test]
+    fn lines_of_endless_tiny_dashes_are_refused() {
+        let svg = diagram("graph LR\n A --> B\n linkStyle 0 stroke-dasharray:0.001\n", &Inks::new(false)).unwrap();
+        assert!(!svg.contains("0.001"), "{svg}");
+        let svg = diagram("graph LR\n A --> B\n linkStyle 0 stroke-dasharray:7 3\n", &Inks::new(false)).unwrap();
+        assert!(svg.contains("stroke-dasharray=\"7 3\""), "{svg}");
+        let line = |dash: &str| format!(r##"<svg xmlns="http://www.w3.org/2000/svg" width="2000" height="20"><path d="M0 9L2000 9" stroke="#fff" stroke-dasharray="{dash}"/></svg>"##);
+        assert_eq!(raster(&line("0.003"), 1.0, false).err(), Some(TOO_BIG));
+        assert!(raster(&line("7 3"), 1.0, false).is_ok());
     }
 
     #[test]
