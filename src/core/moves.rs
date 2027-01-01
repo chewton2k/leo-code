@@ -31,10 +31,6 @@ impl Moved {
 }
 
 impl Core {
-    pub fn move_block(&self, thread: &str, project: &str) -> Option<String> {
-        self.can_move(&self.lock(), thread, project).err()
-    }
-
     fn can_move(&self, st: &State, thread: &str, project: &str) -> Result<(String, String), String> {
         let t = st.thread(thread).ok_or("The thread is gone")?;
         if !st.movable(t) || !st.takes_threads(t, project) {

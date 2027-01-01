@@ -218,20 +218,12 @@ impl App {
         if let Held::Thread(id) = &*held
             && (bar || clip.contains(at))
             && let Some(target) = over(slots, at, bar)
-            && let Some(to) = project(target.held.id())
-            && { let st = self.core.lock(); st.thread(id).is_some_and(|t| st.movable(t) && st.takes_threads(t, &to.id)) }
+            && list.threads.iter().any(|t| t.id == *id && t.project != target.held.id())
         {
-            let block = self.core.move_block(id, &to.id);
-            let hint = block.clone().unwrap_or_else(|| format!("Move to {}", to.name));
-            if block.is_none() {
-                ui.painter().with_clip_rect(clip).rect_stroke(target.rect, 8, Stroke::new(1.5, p().text), egui::StrokeKind::Inside);
-            }
-            self.held_card(ui.ctx(), &held, list, at, Some(hint));
+            self.held_card(ui.ctx(), &held, list, at, Some("Threads stay in their project".into()));
             if ui.input(|i| i.pointer.any_released()) {
                 DragAndDrop::clear_payload(ui.ctx());
-                if block.is_none() {
-                    self.ask_move(ui.ctx(), id, &to.id, at);
-                }
+                self.toast("Threads stay in their project. Right-click to move one.");
             }
             return;
         }
@@ -545,7 +537,7 @@ mod tests {
     }
 
     #[test]
-    fn dropping_a_thread_on_another_project_asks_then_moves_it_and_undo_brings_it_back() {
+    fn a_thread_dropped_on_another_project_stays_and_the_menu_moves_it_with_undo() {
         let dir = crate::core::tests::TestDir::new();
         let store = crate::store::Store::open(dir.0.clone());
         let lock = store.lock().unwrap();
@@ -583,6 +575,12 @@ mod tests {
             frame(&mut app, vec![egui::Event::PointerMoved(from.lerp(onto, step as f32 / 8.0))]);
         }
         frame(&mut app, vec![button(onto, false)]);
+        frame(&mut app, vec![]);
+        assert!(app.move_ask.is_none() && app.move_job.is_none());
+        assert_eq!(app.toasts.remove(0).text, "Threads stay in their project. Right-click to move one.");
+        assert_eq!(app.core.lock().thread(&id).unwrap().project, campus);
+
+        app.ask_move(&ctx, &id, &notes, onto);
         frame(&mut app, vec![]);
         frame(&mut app, vec![]);
         assert!(app.move_ask.is_some());
