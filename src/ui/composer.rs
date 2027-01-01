@@ -1417,6 +1417,7 @@ impl App {
                 } else {
                     self.picked_row(ui);
                 }
+                let suggestion = t.filter(|_| !secret && !linked && !preview).and_then(|t| self.next_message(ui, t, edit_id, composing));
                 let skills = self.draft.contains('/').then(|| {
                     let ctx = ui.ctx().clone();
                     skills::known(&root, provider, move || ctx.request_repaint())
@@ -1445,7 +1446,7 @@ impl App {
                 };
                 let edit = egui::TextEdit::multiline(&mut self.draft)
                     .id(edit_id)
-                    .hint_text(RichText::new(if linked { "Or say what you want done" } else { "Describe the task, / for skills, @ for files" }).font(writing(14.0)).color(p().faint))
+                    .hint_text(RichText::new(if suggestion.is_some() { "" } else if linked { "Or say what you want done" } else { "Describe the task, / for skills, @ for files" }).font(writing(14.0)).color(p().faint))
                     .font(writing(14.0))
                     .layouter(&mut layouter)
                     .desired_rows(2)
@@ -1470,6 +1471,9 @@ impl App {
                     let edited = egui::ScrollArea::vertical().max_height(edit_height).min_scrolled_height(0.0).show(ui, |ui| edit.show(ui)).inner;
                     if self.spell.menu(ui, edit_id, &edited, &mut self.draft, &self.pastes) {
                         self.focus_composer = true;
+                    }
+                    if let Some(text) = suggestion.filter(|_| self.draft.is_empty()) {
+                        super::suggest::show(ui, edit_id, &edited, &text);
                     }
                     self.spell.check(ui.ctx(), edit_id, &self.draft, &self.pastes, composing);
                     if edited.response.response.changed() {
@@ -2899,6 +2903,49 @@ mod tests {
         assert_eq!(d.cursor(), 3);
         d.press(Key::Z, egui::Modifiers::COMMAND);
         assert_eq!(d.app.draft, "teh button");
+    }
+
+    #[test]
+    fn tab_takes_the_suggestion_without_sending_and_escape_only_hides_it() {
+        let mut d = Draft::new(&[]);
+        let id = d.threads[0].clone();
+        d.app.core.update(|st| st.settings.suggest_next = true);
+        let reply = |d: &mut Draft, turn: u64| {
+            d.app.core.edit(&id, |t| {
+                t.status = Status::Idle;
+                t.turn = turn;
+                t.items.push(Item::new(Kind::Assistant, "Done."));
+            });
+            d.app.draft.clear();
+            d.app.core.suggested(&id, turn, "Now add a test for it");
+            d.typed("");
+        };
+        let items = |d: &Draft| d.app.core.lock().thread(&id).unwrap().items.len();
+        reply(&mut d, 1);
+        d.key(Key::Tab);
+        assert_eq!((d.app.draft.as_str(), d.cursor(), d.focused()), ("Now add a test for it", 21, true));
+        assert!(d.queue().is_empty() && items(&d) == 1);
+        d.press(Key::Z, egui::Modifiers::COMMAND);
+        assert_eq!(d.app.draft, "");
+        d.key(Key::Tab);
+        assert_eq!(d.app.draft, "");
+
+        reply(&mut d, 2);
+        d.key(Key::Escape);
+        d.frame(vec![]);
+        assert!(d.focused());
+        d.key(Key::Tab);
+        assert_eq!(d.app.draft, "");
+
+        reply(&mut d, 3);
+        d.press(Key::Tab, egui::Modifiers::SHIFT);
+        d.frame(vec![]);
+        assert!(!d.focused() && d.app.draft.is_empty());
+
+        reply(&mut d, 4);
+        d.frame(vec![egui::Event::Text("x".into())]);
+        d.key(Key::Tab);
+        assert_eq!(d.app.draft.trim_end(), "x");
     }
 
     #[test]

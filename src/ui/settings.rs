@@ -2813,7 +2813,8 @@ impl App {
                         (true, false) => "⌘↵ sends into the running turn; ↵ queues",
                     };
                     choice_setting(ui, false, "While agent is working", note, &mut next.steer_mid_turn, &DEFAULTS.steer_mid_turn, &[(false, "Queue"), (true, "Steer")]);
-                    switch_setting(ui, false, "Check spelling", "Underlines typos in your message; right-click one to fix it", &mut next.check_spelling, DEFAULTS.check_spelling);
+                    switch_setting(ui, false, "Check spelling", "", &mut next.check_spelling, DEFAULTS.check_spelling);
+                    switch_setting(ui, false, "Suggest my next message", "Uses a little of your plan after each reply", &mut next.suggest_next, DEFAULTS.suggest_next);
                 });
                 section(ui, "Threads", |ui| {
                     let first = (&DEFAULTS.model, &DEFAULTS.effort);
@@ -2855,6 +2856,7 @@ impl App {
                         send_on_enter: next.send_on_enter,
                         steer_mid_turn: next.steer_mid_turn,
                         check_spelling: next.check_spelling,
+                        suggest_next: next.suggest_next,
                         separate_copy: next.separate_copy,
                         terse_replies: next.terse_replies,
                         auto_continue: next.auto_continue,

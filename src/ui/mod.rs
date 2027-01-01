@@ -62,6 +62,7 @@ mod sidebar;
 mod overview;
 mod sky;
 mod spelling;
+mod suggest;
 pub(crate) use sky::{render as sky_render, scene as sky_scene};
 mod sprites;
 pub(crate) use sprites::web_art;

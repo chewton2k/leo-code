@@ -23,6 +23,7 @@ pub struct Proc {
     fixing: bool,
     foreign: bool,
     backup: Option<(String, String)>,
+    suggests: bool,
 }
 
 #[derive(Default)]
@@ -277,13 +278,40 @@ fn fix_denials(cwd: &str) -> Vec<std::path::PathBuf> {
     crate::git::guarded(cwd).into_iter().chain(anywhere).collect()
 }
 
+fn knows_suggestions(path: &str) -> bool {
+    static KNOWN: Mutex<Option<(String, bool)>> = Mutex::new(None);
+    let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, knows)) = known.as_ref().filter(|(seen, _)| seen == path) {
+        return *knows;
+    }
+    let Some(program) = crate::env::resolve("claude", path) else { return false };
+    let mut help = std::process::Command::new(program);
+    help.arg("--help").env("PATH", crate::env::login_path());
+    let Ok((status, out, _)) = crate::env::run_capped(&mut help, Duration::from_secs(10), 256 << 10) else { return false };
+    let knows = String::from_utf8_lossy(&out).contains("--prompt-suggestions");
+    if status.success() {
+        *known = Some((path.to_owned(), knows));
+    }
+    knows
+}
+
+fn wants_suggestions(core: &Core, id: &str) -> bool {
+    let path = {
+        let st = core.lock();
+        let wanted = st.settings.suggest_next && st.thread(id).is_some_and(crate::core::suggest::may_suggest);
+        wanted.then(|| st.settings.claude.path.clone())
+    };
+    path.is_some_and(|path| knows_suggestions(&path)) && !core.runs_foreign_code(id)
+}
+
 fn ensure(core: &Arc<Core>, id: &str, turn: u64) -> Result<Option<Arc<Proc>>, String> {
     let reach = core.reach(id);
+    let suggests = wants_suggestions(core, id);
     let (t, cwd, prefs, walls) = {
         let st = core.lock();
         let Some(t) = st.thread(id).filter(|t| t.active_turn(turn)) else { return Ok(None) };
         let walls = st.walls(t, core.store.dir());
-        if let Some(p) = core.claude.lock().unwrap().get(id).filter(|p| p.walls == walls && p.reach == reach && p.fixing == t.fixing() && p.backup == t.overload.backup) {
+        if let Some(p) = core.claude.lock().unwrap().get(id).filter(|p| p.walls == walls && p.reach == reach && p.fixing == t.fixing() && p.backup == t.overload.backup && (p.suggests == suggests || p.has_background())) {
             *p.turn.lock().unwrap() = ProcTurn { number: turn, ..ProcTurn::default() };
             return Ok(Some(p.clone()));
         }
@@ -303,7 +331,10 @@ fn ensure(core: &Arc<Core>, id: &str, turn: u64) -> Result<Option<Arc<Proc>>, St
     };
     let git = if t.fixing() { fix_denials(&cwd) } else { vec![] };
     let fence = Fence { walls: walls.clone(), reach: reach.clone(), git, foreign: core.runs_foreign_code(id) };
-    let a = args(&t, &prefs, cfg.as_deref(), core.mcp.get().map(|m| m.dir()), &fence, crate::env::resolve("rtk", "").is_some());
+    let mut a = args(&t, &prefs, cfg.as_deref(), core.mcp.get().map(|m| m.dir()), &fence, crate::env::resolve("rtk", "").is_some());
+    if suggests {
+        a.push("--prompt-suggestions=true".into());
+    }
     let (mut child, stderr) = match spawn(core, "claude", &a, &cwd, &[("MCP_TOOL_TIMEOUT", "1800000".into()), ("CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS", "0".into())]) {
         Ok(pair) => pair,
         Err(e) => {
@@ -327,6 +358,7 @@ fn ensure(core: &Arc<Core>, id: &str, turn: u64) -> Result<Option<Arc<Proc>>, St
         foreign: fence.foreign,
         fixing: t.fixing(),
         backup,
+        suggests,
     });
     let registered = {
         let st = core.lock();
@@ -583,6 +615,13 @@ fn record_window(core: &Core, window: String, percent: f64, resets_at: Option<i6
 fn handle(core: &Arc<Core>, id: &str, proc: &Proc, v: &Value) {
     for (window, percent, resets_at) in rate_windows(v) {
         record_window(core, window, percent, resets_at);
+    }
+    if v["type"] == "prompt_suggestion" {
+        let turn = proc.turn.lock().unwrap().number;
+        if let Some(text) = v["suggestion"].as_str().filter(|_| proc.suggests) {
+            core.suggested(id, turn, text);
+        }
+        return;
     }
     // Claude starts a turn of its own when a background task finishes after the last one ended.
     if v["type"] == "system" && v["subtype"] == "init" {
@@ -1427,6 +1466,35 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_prompt_suggestion_reaches_the_thread_after_its_turn_ended() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        let (_reader, writer) = std::io::pipe().unwrap();
+        let proc = Proc {
+            pid: u32::MAX >> 1,
+            stdin: Mutex::new(ChildStdin::from(std::os::fd::OwnedFd::from(writer))),
+            last_used: Mutex::new(Instant::now()),
+            streaming: Mutex::new(None),
+            turn: Mutex::new(ProcTurn { number: 1, answered: true, ..ProcTurn::default() }),
+            background: Mutex::default(),
+            walls: vec![], reach: Default::default(),
+            fixing: false,
+            foreign: false,
+            backup: None,
+            suggests: true,
+        };
+        core.update(|st| st.settings.suggest_next = true);
+        core.edit(&id, |t| {
+            (t.provider, t.status, t.turn) = (Provider::Claude, Status::Idle, 1);
+            t.items.push(Item::new(Kind::Assistant, "Done."));
+        });
+        handle(&core, &id, &proc, &json!({"type": "prompt_suggestion", "suggestion": "Now add a test for it", "session_id": "s"}));
+        let t = core.lock().thread(&id).cloned().unwrap();
+        assert_eq!(core.suggestion(&t).as_deref(), Some("Now add a test for it"));
+        assert_eq!(t.items.len(), 1);
+    }
+
+    #[test]
     fn a_captured_follow_up_after_a_background_task_reaches_the_thread() {
         let dir = TestDir::new();
         let (core, id) = thread(&dir);
@@ -1442,6 +1510,7 @@ pub(crate) mod tests {
             fixing: false,
             foreign: false,
             backup: None,
+            suggests: true,
         });
         core.claude.lock().unwrap().insert(id.clone(), proc.clone());
         core.edit(&id, |t| (t.provider, t.status, t.turn) = (Provider::Claude, Status::Running, 1));
@@ -1474,6 +1543,7 @@ pub(crate) mod tests {
             fixing: true,
             foreign: false,
             backup: None,
+            suggests: true,
         });
         core.claude.lock().unwrap().insert(worker.clone(), proc);
         core.lift_workers(&id);
@@ -1496,6 +1566,7 @@ pub(crate) mod tests {
             fixing: false,
             foreign: false,
             backup: None,
+            suggests: true,
         });
         core.claude.lock().unwrap().insert(id.clone(), proc.clone());
         core.edit(&id, |t| {
@@ -1685,6 +1756,7 @@ pub(crate) mod tests {
             fixing: false,
             foreign: false,
             backup: None,
+            suggests: true,
         };
         core.edit(&id, |t| {
             t.provider = Provider::Claude;
@@ -1888,6 +1960,7 @@ pub(crate) mod tests {
             fixing: false,
             foreign: false,
             backup: None,
+            suggests: true,
         });
         core.claude.lock().unwrap().insert(id.into(), proc.clone());
         core.edit(id, |t| {
