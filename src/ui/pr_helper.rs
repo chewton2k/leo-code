@@ -2095,7 +2095,7 @@ impl Detail {
                     ui.label(RichText::new(format!("−{}", file.removed)).font(mono(11.5)).color(p().removed()));
                     ui.label(RichText::new(format!("+{}", file.added)).font(mono(11.5)).color(p().added()));
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                        ui.add(egui::Label::new(RichText::new(&display).font(mono(12.0)).color(if viewed { p().faint } else { p().text })).truncate());
+                        path_label(ui, &display, mono(12.0), if viewed { p().faint } else { p().text });
                     });
                 });
             })

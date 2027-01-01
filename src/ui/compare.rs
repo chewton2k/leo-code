@@ -231,7 +231,8 @@ fn attempt_column(ui: &mut Ui, md: &mut egui_commonmark::CommonMarkCache, a: &At
                         ui.label(line_counts(file.added, file.removed));
                         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                             let ink = if picked { p().text } else { p().muted };
-                            ui.add(egui::Label::new(RichText::new(&file.path).font(mono(12.0)).color(ink)).truncate().selectable(false));
+                            ui.style_mut().interaction.selectable_labels = false;
+                            path_label(ui, &file.path, mono(12.0), ink);
                         });
                     });
                 });

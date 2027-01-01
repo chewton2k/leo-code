@@ -2770,10 +2770,7 @@ impl App {
                     ui.label(line_counts(file.added, file.removed));
                     ui.add_space(4.0);
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                        let path = ui.painter().layout_no_wrap(file.path.clone(), mono(12.0), p().text);
-                        let name = if path.size().x > ui.available_width() { file.path.rsplit('/').next().unwrap_or(&file.path) } else { &file.path };
-                        ui.add(egui::Label::new(RichText::new(name).font(mono(12.0)).color(p().text)).truncate())
-                            .on_hover_text(&file.path);
+                        path_label(ui, &file.path, mono(12.0), p().text);
                     });
                 });
             });
