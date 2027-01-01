@@ -1215,10 +1215,9 @@ impl Core {
         let busy_parents: Vec<String> = st.threads.iter().filter(|t| t.busy()).filter_map(|t| t.parent.clone()).collect();
         for t in &mut st.threads {
             let idle_long = t.touched.is_none_or(|at| at.elapsed() >= idle);
-            if t.loaded && !t.busy() && idle_long && focus.as_deref() != Some(&t.id) && !kept.contains(&t.id) && !busy_parents.contains(&t.id) && t.harness.awaiting.is_empty() {
+            if t.loaded && !t.busy() && idle_long && focus.as_deref() != Some(&t.id) && !kept.contains(&t.id) && !busy_parents.contains(&t.id) && t.harness.awaiting.is_empty() && self.store.forget(&t.id) {
                 t.items = Vec::new();
                 t.loaded = false;
-                self.store.forget(&t.id);
             }
         }
         let before = st.procs.len();
@@ -7762,6 +7761,7 @@ pub(crate) mod tests {
         }
         core.edit(&busy, |x| x.status = Status::Running);
         core.set_focus(Some(&shown));
+        core.store.flush();
         core.collect_garbage(Duration::ZERO);
         {
             let st = core.lock();
@@ -7774,6 +7774,26 @@ pub(crate) mod tests {
         core.store.flush();
         core.ensure_loaded(&idle);
         assert_eq!(core.lock().thread(&idle).unwrap().items.len(), 1);
+    }
+
+    #[test]
+    fn a_chat_whose_save_failed_stays_in_memory_until_one_lands() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        core.store.flush();
+        let folder = dir.0.join("threads");
+        std::fs::create_dir_all(&folder).unwrap();
+        for (mode, loaded) in [(0o555, true), (0o755, false)] {
+            std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(mode)).unwrap();
+            core.edit(&id, |t| t.items.push(Item::new(Kind::User, "hello")));
+            core.turn_done(&id, None);
+            core.store.flush();
+            core.collect_garbage(Duration::ZERO);
+            assert_eq!(core.lock().thread(&id).unwrap().loaded, loaded, "{mode:o}");
+        }
+        core.ensure_loaded(&id);
+        assert_eq!(core.lock().thread(&id).unwrap().items.len(), 2);
     }
 
     #[test]

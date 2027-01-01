@@ -279,7 +279,7 @@ pub struct Item {
     pub peer: Option<Peer>,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Hash, Serialize, Deserialize)]
 pub struct Peer {
     pub thread: String,
     pub art: String,
@@ -287,14 +287,14 @@ pub struct Peer {
     pub what: PeerNote,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Hash, Serialize, Deserialize)]
 pub enum PeerNote {
     Changed { files: Vec<String>, folder: PeerFolder, live: bool },
     Said(String),
     Told(String),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Hash, Serialize, Deserialize)]
 pub enum PeerFolder {
     Shared,
     TheirCopy,
