@@ -1736,7 +1736,7 @@ impl App {
     fn footer_controls(&mut self, ui: &mut Ui, t: Option<&Thread>) {
         if let Some(t) = t {
             let mut choice = shown_choice(&self.core.lock(), t);
-            ui.add_enabled_ui(!t.busy(), |ui| self.pick_for(ui, &mut choice, true)).response.on_disabled_hover_text("Change the model after this turn");
+            self.pick_for(ui, &mut choice, Approve::Thread(&t.id));
             self.apply_choice(t, &choice);
             self.checks_chip(ui, t);
             if ui.available_width() >= 48.0 && let Some(cwd) = t.cwd.as_deref().filter(|c| c.contains("/.leo/worktrees/")) {
@@ -1745,7 +1745,7 @@ impl App {
                 ui.add(egui::Label::new(tag(&branch)).truncate());
             }
         } else {
-            self.model_picker(ui);
+            self.model_menu(ui, Approve::Draft, &Provider::ALL);
             if !self.can_copy() {
                 self.second = None;
                 self.project_pills(ui, false);
@@ -1832,18 +1832,18 @@ impl App {
     }
 
     /// The picker edits the draft's choice, so it borrows those fields and gives them back.
-    pub(super) fn pick_for(&mut self, ui: &mut Ui, choice: &mut Choice, approvals: bool) {
-        self.pick_from(ui, choice, approvals, &Provider::ALL);
+    pub(super) fn pick_for(&mut self, ui: &mut Ui, choice: &mut Choice, approve: Approve) {
+        self.pick_from(ui, choice, approve, &Provider::ALL);
     }
 
-    pub(super) fn pick_from(&mut self, ui: &mut Ui, choice: &mut Choice, approvals: bool, allowed: &[Provider]) {
+    pub(super) fn pick_from(&mut self, ui: &mut Ui, choice: &mut Choice, approve: Approve, allowed: &[Provider]) {
         let swap = |app: &mut Self, choice: &mut Choice| {
             std::mem::swap(&mut app.provider, &mut choice.0);
             std::mem::swap(&mut app.model, &mut choice.1);
             std::mem::swap(&mut app.effort, &mut choice.2);
         };
         swap(self, choice);
-        self.model_menu(ui, approvals, allowed);
+        self.model_menu(ui, approve, allowed);
         swap(self, choice);
     }
 
@@ -1886,7 +1886,7 @@ impl App {
                 std::mem::swap(&mut app.effort, &mut second.2);
             };
             swap(self);
-            ui.push_id("second-model", |ui| self.model_picker(ui));
+            ui.push_id("second-model", |ui| self.model_menu(ui, Approve::Draft, &Provider::ALL));
             swap(self);
         });
         self.second = Some(second);

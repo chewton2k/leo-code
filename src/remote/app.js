@@ -6839,6 +6839,7 @@ function threadHeaderCapabilities(thread) {
     showRun: !remote && !locked && mayOn("approve", macId),
     showNew: canSendHere && !thread.closed,
     showModel: canSendHere && !locked,
+    showAsk: !remote && !locked && Boolean(thread.canAsk) && mayOn("approve", macId),
   };
 }
 
@@ -6935,6 +6936,22 @@ function openThreadActionsSheet() {
       el("span", "meta meta-clip", busy ? (modelSummary ? `Available after this turn · ${modelSummary}` : "Available after this turn") : modelSummary),
     );
     row.append(ico, label, icon("chevron", "row-chevron"));
+    card.append(row);
+  }
+
+  if (caps.showAsk) {
+    const asks = thread.approvals === "Asks first";
+    const row = button("", "row", () => {
+      closeActionSheet(false);
+      act(current, "approvals", { mode: "ask" }, "approvals" + current, {});
+    });
+    row.disabled = asks || sending.has("approvals" + current);
+    const label = el("span", "label");
+    label.append(
+      el("span", "name", asks ? "Asks first" : "Ask first in this thread"),
+      el("span", "meta", asks ? "Change it on your Mac" : thread.approvals === "Runs freely" ? "Runs freely now" : "Risky commands wait for you"),
+    );
+    row.append(icon("shield", "glyph"), label);
     card.append(row);
   }
 

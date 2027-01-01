@@ -5,6 +5,7 @@ const WIDTH: f32 = 616.0;
 const LEVELS: f32 = 156.0;
 const BESIDE: f32 = 470.0;
 const GUTTER: f32 = 24.0;
+const ONE_LINE: f32 = 580.0;
 const HEIGHT: f32 = 264.0;
 const RAIL: f32 = 36.0;
 const KEYS: [Key; 9] = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8, Key::Num9];
@@ -74,29 +75,47 @@ fn text(value: &str, color: Color32) -> Label {
     Label::new(RichText::new(value).color(color)).selectable(false)
 }
 
-impl App {
-    pub(super) fn model_picker(&mut self, ui: &mut Ui) {
-        self.model_menu(ui, true, &Provider::ALL);
-    }
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Approve<'a> {
+    Hidden,
+    Everywhere,
+    Draft,
+    Thread(&'a str),
+}
 
-    pub(super) fn model_menu(&mut self, ui: &mut Ui, approvals: bool, allowed: &[Provider]) {
-        let (label, codex_enabled, agy_enabled) = {
+impl App {
+    pub(super) fn model_menu(&mut self, ui: &mut Ui, approve: Approve, allowed: &[Provider]) {
+        let (label, codex_enabled, agy_enabled, word, busy) = {
             let st = self.core.lock();
             self.effort = st.fit_effort(self.provider, &self.model, &self.effort);
-            (model_label(&st, &self.model), st.settings.codex.enabled, st.settings.agy.enabled)
+            let thread = if let Approve::Thread(id) = approve { st.thread(id) } else { None };
+            let word = match self.drafted(approve) {
+                Some(false) => Some("Asks first"),
+                Some(true) if self.project.as_deref().is_some_and(|id| !st.project_asks(id)) => Some("Runs freely"),
+                _ => thread.and_then(|t| st.approval_word(t)),
+            };
+            (model_label(&st, &self.model), st.settings.codex.enabled, st.settings.agy.enabled, word, thread.is_some_and(Thread::busy))
         };
         if self.model == AUTO && agy_enabled && !self.draft.is_empty() {
             crate::agy::refresh_for_auto(&self.core);
         }
         let name = RichText::new(&label).color(p().text).atom_shrink(true);
         let caret = ico(icon::CARET_DOWN).color(p().muted);
-        let button = if self.model == AUTO {
-            Button::new((ico(icon::SHUFFLE).color(p().muted), name, caret))
+        let mut parts = egui::Atoms::default();
+        if self.model == AUTO {
+            parts.push_right(ico(icon::SHUFFLE).color(p().muted));
+            parts.push_right(name);
         } else {
-            Button::new((provider_logo(self.provider, 14.0), name, RichText::new(effort_label(&self.effort)).color(p().muted), caret))
-        };
-        let chip = ui.add(button.truncate().frame_when_inactive(false).corner_radius(8));
-        chip.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, chip.enabled(), format!("Choose model · {label}")));
+            parts.push_right(provider_logo(self.provider, 14.0));
+            parts.push_right(name);
+            parts.push_right(RichText::new(effort_label(&self.effort)).color(p().muted));
+        }
+        if let Some(word) = word {
+            parts.push_right(RichText::new(word).color(p().faint));
+        }
+        parts.push_right(caret);
+        let chip = ui.add(Button::new(parts).truncate().frame_when_inactive(false).corner_radius(8));
+        chip.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, chip.enabled(), format!("Choose model · {label}{}", word.map(|w| format!(" · {w}")).unwrap_or_default())));
         self.hot.insert("model-chip", chip.rect);
         if chip.clicked() {
             let view = View { auto: self.model == AUTO, tab: Some(self.provider), focus: true, ..Default::default() };
@@ -114,18 +133,18 @@ impl App {
         let open = egui::Popup::menu(&chip)
             .frame(Frame::popup(ui.style()).inner_margin(12))
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-            .show(|ui| self.picker_panel(ui, chip.id, approvals, allowed))
+            .show(|ui| self.picker_panel(ui, chip.id, approve, busy, allowed))
             .is_some();
         if !open {
             chip.on_hover_text(label);
         }
     }
 
-    fn picker_panel(&mut self, ui: &mut Ui, id: egui::Id, approvals: bool, allowed: &[Provider]) {
-        let (mut models, mut settings, walled, own) = {
+    fn picker_panel(&mut self, ui: &mut Ui, id: egui::Id, approve: Approve, busy: bool, allowed: &[Provider]) {
+        let (mut models, mut settings, own) = {
             let st = self.core.lock();
             let thread = self.thread.as_ref().filter(|_| !self.show_settings).and_then(|id| st.thread(id));
-            (catalog(&st), st.settings.clone(), thread.is_some_and(|t| t.walled), thread.map(|t| (t.provider, t.model.clone())))
+            (catalog(&st), st.settings.clone(), thread.map(|t| (t.provider, t.model.clone())))
         };
         for by in Provider::ALL {
             if !allowed.contains(&by) {
@@ -141,62 +160,156 @@ impl App {
         ui.set_width(width);
         let beside = width >= BESIDE && self.levels_for(&models, &settings, &view).is_some();
         let side = if beside { LEVELS + GUTTER } else { 0.0 };
-        ui.horizontal_top(|ui| {
-            ui.set_height(HEIGHT);
-            ui.vertical(|ui| {
-                ui.set_width(RAIL);
-                self.picker_rail(ui, &settings, &mut view);
-            });
-            ui.separator();
-            ui.vertical(|ui| {
-                ui.set_width(width - RAIL - GUTTER - side);
-                self.picker_list(ui, &models, &hidden, &settings, &mut view);
-            });
-            if beside {
+        let choose = ui.add_enabled_ui(!busy, |ui| {
+            ui.horizontal_top(|ui| {
+                ui.set_height(HEIGHT);
+                ui.vertical(|ui| {
+                    ui.set_width(RAIL);
+                    self.picker_rail(ui, &settings, &mut view);
+                });
                 ui.separator();
                 ui.vertical(|ui| {
-                    ui.set_width(LEVELS);
-                    if let Some(provider) = self.levels_for(&models, &settings, &view) {
-                        self.picker_levels(ui, &models, &settings, provider);
-                    }
+                    ui.set_width(width - RAIL - GUTTER - side);
+                    self.picker_list(ui, &models, &hidden, &settings, &mut view);
                 });
+                if beside {
+                    ui.separator();
+                    ui.vertical(|ui| {
+                        ui.set_width(LEVELS);
+                        if let Some(provider) = self.levels_for(&models, &settings, &view) {
+                            self.picker_levels(ui, &models, &settings, provider);
+                        }
+                    });
+                }
+            });
+            if let Some(provider) = self.levels_for(&models, &settings, &view).filter(|_| !beside) {
+                ui.separator();
+                ui.add_space(2.0);
+                ui.horizontal(|ui| self.picker_efforts(ui, &models, &settings, provider));
             }
         });
-        if let Some(provider) = self.levels_for(&models, &settings, &view).filter(|_| !beside) {
+        choose.response.on_disabled_hover_text("Change the model after this turn");
+        if approve != Approve::Hidden {
             ui.separator();
             ui.add_space(2.0);
-            ui.horizontal(|ui| self.picker_efforts(ui, &models, &settings, provider));
+            self.picker_approvals(ui, approve, settings.autonomous, width);
         }
-        if approvals {
-            ui.separator();
-            ui.add_space(2.0);
-            let mut autonomous = settings.autonomous;
-            let project = self.project.as_ref().filter(|_| !self.show_settings && !walled).and_then(|id| self.core.lock().over(id, |o| o.autonomous));
-            let note = match project {
-                Some(true) => "This project runs freely",
-                Some(false) => "This project asks first",
-                None if autonomous && !walled => "Asks before a command that could lose work",
-                None => "Risky commands wait for you",
+        ui.data_mut(|d| d.insert_temp(id, view));
+    }
+
+    fn drafted(&self, approve: Approve) -> Option<bool> {
+        self.project.as_ref().filter(|_| approve == Approve::Draft).and_then(|id| self.approval_picks.get(id).copied())
+    }
+
+    fn picker_approvals(&mut self, ui: &mut Ui, approve: Approve, everywhere: bool, width: f32) {
+        let (own, off, walled, project) = {
+            let st = self.core.lock();
+            let thread = match approve {
+                Approve::Thread(id) => Some(id),
+                _ => self.thread.as_deref().filter(|_| !self.show_settings),
+            }
+            .and_then(|id| st.thread(id));
+            let project = match approve {
+                Approve::Thread(_) => thread.map(|t| t.project.as_str()),
+                _ => self.project.as_deref().filter(|_| !self.show_settings),
             };
+            let walled = thread.is_some_and(|t| t.walled);
+            let own = match approve {
+                Approve::Thread(_) => thread.filter(|t| !t.is_worker()).map(|t| t.approvals),
+                Approve::Draft => Some(self.drafted(approve)),
+                _ => None,
+            };
+            let asks = project.filter(|id| st.project_asks(id)).map(|_| "This project asks first");
+            let off = thread.and_then(|t| st.own_rules(t)).or(asks);
+            (own, off, walled, project.filter(|_| !walled).and_then(|id| st.over(id, |o| o.autonomous)))
+        };
+        let note = match project {
+            Some(true) => "This project runs freely",
+            Some(false) => "This project asks first",
+            None if everywhere && !walled => "Asks before a command that could lose work",
+            None => "Risky commands wait for you",
+        };
+        let Some(own) = own else {
             ui.horizontal(|ui| {
                 ui.add_space(8.0);
                 ui.add(text("Approvals, all threads", p().muted));
                 if project.is_none() {
                     info(ui, note);
                 }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let area = ui.scope(|ui| segmented(ui, &mut autonomous, &[(false, "Ask first"), (true, "Run freely")], Some("Approvals for all threads")));
-                    self.hot.insert("picker-approvals", area.response.rect);
-                    if area.inner {
-                        self.change_settings(|s| s.autonomous = autonomous);
-                    }
-                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| self.approvals_everywhere(ui, everywhere));
             });
             if project.is_some() {
                 ui.label(tag(note));
             }
+            return;
+        };
+        let mut mode = own.filter(|free| !free || off.is_none());
+        ui.horizontal(|ui| {
+            ui.add_space(8.0);
+            ui.add(text("Approvals", p().faint));
+            info(ui, "Ask first waits for risky commands, not for every one");
+        });
+        let mut this_thread = |app: &mut Self, ui: &mut Ui| {
+            if walled {
+                ui.add(text("Always asks", p().text));
+                return;
+            }
+            let options = [(None, "Same"), (Some(false), "Ask first"), (Some(true), "Run freely")];
+            let area = ui.scope(|ui| segmented_without(ui, &mut mode, &options, "Approvals for this thread", off.map(|why| (Some(true), why))));
+            app.hot.insert("picker-thread-approvals", area.response.rect);
+            if !area.inner {
+                return;
+            }
+            match (approve, mode, app.project.clone()) {
+                (Approve::Thread(id), ..) => {
+                    app.core.set_approvals(id, mode);
+                }
+                (_, Some(free), Some(project)) => {
+                    app.approval_picks.insert(project, free);
+                }
+                (_, None, Some(project)) => {
+                    app.approval_picks.remove(&project);
+                }
+                _ => {}
+            }
+        };
+        let all_threads = |app: &mut Self, ui: &mut Ui| {
+            if project.is_some() {
+                ui.add(text(note, p().faint).truncate());
+            } else {
+                app.approvals_everywhere(ui, everywhere);
+            }
+        };
+        if width >= ONE_LINE {
+            ui.horizontal(|ui| {
+                ui.add_space(8.0);
+                ui.add(text("This thread", p().muted));
+                this_thread(self, ui);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    all_threads(self, ui);
+                    ui.add(text("All threads", p().muted));
+                });
+            });
+            return;
         }
-        ui.data_mut(|d| d.insert_temp(id, view));
+        ui.horizontal(|ui| {
+            ui.add_space(8.0);
+            ui.add(text("This thread", p().muted));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| this_thread(self, ui));
+        });
+        ui.horizontal(|ui| {
+            ui.add_space(8.0);
+            ui.add(text("All threads", p().muted));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| all_threads(self, ui));
+        });
+    }
+
+    fn approvals_everywhere(&mut self, ui: &mut Ui, mut autonomous: bool) {
+        let area = ui.scope(|ui| segmented(ui, &mut autonomous, &[(false, "Ask first"), (true, "Run freely")], Some("Approvals for all threads")));
+        self.hot.insert("picker-approvals", area.response.rect);
+        if area.inner {
+            self.change_settings(|s| s.autonomous = autonomous);
+        }
     }
 
     fn levels_for(&self, models: &[Model], settings: &crate::state::Settings, view: &View) -> Option<Provider> {
@@ -279,7 +392,7 @@ impl App {
             ui.add(egui::TextEdit::singleline(&mut view.query).frame(Frame::NONE).hint_text("Search models").desired_width(f32::INFINITY))
         }).inner;
         ui.separator();
-        if std::mem::take(&mut view.focus) {
+        if std::mem::take(&mut view.focus) && ui.is_enabled() {
             search.request_focus();
         }
         if view.auto && view.query.trim().is_empty() {
@@ -287,7 +400,7 @@ impl App {
             return;
         }
         let shown = visible(models, view, &settings.favorite_models);
-        let numbered = KEYS.iter().take(shown.len()).position(|&key| ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, key)));
+        let numbered = KEYS.iter().take(if ui.is_enabled() { shown.len() } else { 0 }).position(|&key| ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, key)));
         if let Some(index) = numbered {
             self.pick_model(shown[index]);
             ui.close();
@@ -577,7 +690,10 @@ mod tests {
         }
 
         fn click(&mut self, name: &str) {
-            let pos = self.app.hot.get(name).unwrap_or_else(|| panic!("{name} is not on screen")).center();
+            self.click_at(self.app.hot.get(name).unwrap_or_else(|| panic!("{name} is not on screen")).center());
+        }
+
+        fn click_at(&mut self, pos: egui::Pos2) {
             let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
             self.frame(vec![egui::Event::PointerMoved(pos)]);
             self.frame(vec![button(true)]);
@@ -615,6 +731,25 @@ mod tests {
         if let Some(levels) = picker.app.hot.get("picker-efforts") {
             assert!(levels.top() > picker.app.hot["picker-model"].bottom() && levels.right() <= 430.0, "{levels:?}");
         }
+    }
+
+    #[test]
+    fn a_new_thread_starts_with_the_approvals_picked_for_it() {
+        let mut picker = Picker::new();
+        picker.app.core.update(|st| st.settings.autonomous = false);
+        picker.settle();
+        picker.click("model-chip");
+        let all = picker.app.hot["picker-thread-approvals"];
+        let free = egui::Rect::from_min_max(egui::pos2(all.right() - 24.0, all.top()), all.max);
+        picker.click_at(free.center());
+        let project = picker.app.project.clone().unwrap();
+        assert_eq!(picker.app.approval_picks.get(&project), Some(&true));
+        assert!(!picker.app.core.lock().settings.autonomous, "the choice for every thread stays");
+        picker.app.core.update(|st| st.projects.iter_mut().for_each(|p| p.overrides.autonomous = Some(false)));
+        picker.app.approval_picks.clear();
+        picker.settle();
+        picker.click_at(free.center());
+        assert!(picker.app.approval_picks.is_empty(), "a project that asks first cannot be loosened");
     }
 
     #[test]

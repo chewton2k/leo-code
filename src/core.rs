@@ -1849,8 +1849,28 @@ impl Core {
     }
 
     pub(crate) fn runs_free(&self, thread: &str) -> Option<bool> {
-        let attended = self.lock().runs_free(thread)?;
-        Some(attended && !self.runs_foreign_code(thread))
+        let (attended, freed) = {
+            let st = self.lock();
+            let t = st.thread(thread)?;
+            (st.runs_free(thread)?, st.asks_first(&t.project) && st.freed(t))
+        };
+        let foreign = self.runs_foreign_code(thread);
+        (!(foreign && freed)).then_some(attended && !foreign)
+    }
+
+    pub fn set_approvals(&self, thread: &str, approvals: Option<bool>) -> bool {
+        self.update(|st| {
+            let Some(t) = st.thread(thread) else { return false };
+            if t.is_worker() || approvals == Some(true) && st.own_rules(t).is_some() {
+                return false;
+            }
+            if let Some(t) = st.thread_mut(thread) {
+                t.approvals = approvals;
+            }
+            self.store.save_meta(st);
+            self.log_event("approvals", thread, serde_json::json!({"mode": match approvals { Some(true) => "free", Some(false) => "ask", None => "same" }}));
+            true
+        })
     }
 
     /// Whether this thread, or one it works for, is in a worktree of a pull request from a fork.
@@ -2834,7 +2854,7 @@ impl Core {
     /// its conversation before item `upto`, or all of it; `setup` adjusts it before it is saved.
     fn branch(&self, thread: &str, upto: Option<&str>, taken: impl FnOnce(&State) -> Option<String>, setup: impl FnOnce(&mut Thread)) -> Option<String> {
         self.ensure_loaded(thread);
-        let (project, provider, model, effort, cwd, walled, auto, carried) = {
+        let (project, provider, model, effort, cwd, walled, auto, asks, carried) = {
             let st = self.lock();
             let t = st.thread(thread)?;
             if t.worktree_pending || t.project.is_empty() {
@@ -2849,7 +2869,7 @@ impl Core {
                 (before.queue, before.touched_paths) = (vec![], vec![]);
             }
             before.items.drain(..floor.min(before.items.len()));
-            (t.project.clone(), t.provider, t.model.clone(), t.effort.clone(), t.cwd.clone(), t.walled, t.auto, handoff_body(&before, None))
+            (t.project.clone(), t.provider, t.model.clone(), t.effort.clone(), t.cwd.clone(), t.walled, t.auto, st.told_to_ask(t), handoff_body(&before, None))
         };
         Some(self.update(|st| {
             if let Some(id) = taken(st) {
@@ -2858,6 +2878,7 @@ impl Core {
             let t = blank_thread(st, &project, provider, &model, None);
             (t.effort, t.cwd, t.handoff) = (effort, cwd, Some(wrap_handoff(provider, &carried)));
             (t.walled, t.auto, t.last_active) = (walled, auto, unix_now());
+            t.approvals = asks.then_some(false);
             t.inherited = (!carried.is_empty()).then_some(carried);
             setup(t);
             let id = t.id.clone();
@@ -2939,7 +2960,7 @@ impl Core {
     }
 
     pub fn open_side_chat(&self, source: &str) -> Option<String> {
-        let (source_title, (provider, model, effort, auto)) = {
+        let (source_title, freed, (provider, model, effort, auto)) = {
             let st = self.lock();
             let t = st.thread(source)?;
             if t.worktree_pending || t.project.is_empty() {
@@ -2953,12 +2974,15 @@ impl Core {
             }
             let (provider, model, effort) = st.model_override(&t.project).cloned().unwrap_or_else(|| side_chat_defaults(&st.settings));
             let (provider, model, auto) = resolve_auto(&st, provider, &model);
-            (t.title.clone(), (provider, model, effort, auto))
+            (t.title.clone(), t.approvals == Some(true) && st.own_rules(t).is_none(), (provider, model, effort, auto))
         };
         self.branch(source, None, |st| st.side_chat(source).map(|t| t.id.clone()), |t| {
             let carried = t.inherited.clone().unwrap_or_default();
             t.side_of = Some(source.to_string());
             t.scout = false;
+            if freed {
+                t.approvals = Some(true);
+            }
             (t.provider, t.model, t.auto) = (provider, model, auto);
             t.effort = Some(effort);
             t.handoff = Some(wrap_handoff(provider, &carried));
@@ -3882,6 +3906,7 @@ pub(crate) fn blank_thread<'a>(st: &'a mut State, project: &str, provider: Provi
         walled,
         captain: None,
         ask_push: false,
+        approvals: None,
         routed_note: None,
         tried_providers: Vec::new(),
         overload: Default::default(),
@@ -4187,9 +4212,7 @@ fn leads<'a>(st: &'a State, thread: &str) -> impl Iterator<Item = &'a Thread> {
 }
 
 pub(crate) fn from_fork(st: &State, thread: &str) -> bool {
-    leads(st, thread).any(|t| {
-        t.harness.from.as_ref().is_some_and(|from| from.fork) || t.cwd.as_deref().is_some_and(|cwd| cwd.contains("/.leo/worktrees/pr-"))
-    })
+    leads(st, thread).any(Thread::on_fork)
 }
 
 fn foreign_folders(st: &State, thread: &str) -> Vec<(String, String)> {
@@ -5149,6 +5172,24 @@ pub(crate) mod tests {
         let fork = new(&|t| t.cwd = Some(format!("{repo}/.leo/worktrees/pr-42")));
         assert_eq!([&own, &fixing, &fork].map(|id| core.runs_free(id)), [Some(true), Some(false), Some(false)]);
         assert!(core.reach(&fork).open.is_empty());
+        core.update(|st| st.settings.autonomous = false);
+        assert!(core.set_approvals(&own, Some(true)));
+        assert!([&fixing, &fork].iter().all(|id| !core.set_approvals(id, Some(true))));
+        for id in [&own, &fixing, &fork] {
+            core.edit(id, |t| t.approvals = Some(true));
+        }
+        assert_eq!([&own, &fixing, &fork].map(|id| core.runs_free(id)), [Some(true), None, None], "a saved choice never loosens strangers' code");
+        assert!(core.reach(&own).open.is_empty(), "a freed thread stays out of a repo that asks");
+        let side = core.open_side_chat(&own).unwrap();
+        let worker = core.new_thread(&api, Provider::Claude, "default", Some(&own));
+        assert_eq!([&side, &worker].map(|id| core.runs_free(id).is_some()), [true, false]);
+        assert!(core.set_approvals(&own, Some(false)) && !core.set_approvals(&worker, Some(false)));
+        let copy = core.branch(&worker, None, |_| None, |_| {}).unwrap();
+        assert_eq!(core.lock().thread(&copy).unwrap().approvals, Some(false), "a copy of a worker keeps what its lead was told");
+        core.edit(&own, |t| t.approvals = Some(true));
+        let copy = core.branch(&own, None, |_| None, |_| {}).unwrap();
+        assert_eq!(core.lock().thread(&copy).unwrap().approvals, None, "a copy never starts out free");
+        core.update(|st| st.settings.autonomous = true);
         let noted = |id: &str| {
             core.edit(id, |t| t.turn = 1);
             core.update(|st| {

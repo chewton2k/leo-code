@@ -822,6 +822,8 @@ pub struct Thread {
     pub captain: Option<Captain>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ask_push: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approvals: Option<bool>,
     /// Why this worker moved to another provider, shown on its card.
     #[serde(default)]
     pub routed_note: Option<String>,
@@ -1038,6 +1040,10 @@ impl Thread {
         !self.is_worker() && (self.walled || self.fixing() || self.captain.is_some())
     }
 
+    pub fn on_fork(&self) -> bool {
+        self.harness.from.as_ref().is_some_and(|from| from.fork) || self.cwd.as_deref().is_some_and(|cwd| cwd.contains("/.leo/worktrees/pr-"))
+    }
+
     pub fn is_worker(&self) -> bool {
         self.parent.is_some()
     }
@@ -1147,6 +1153,7 @@ impl Thread {
             walled: self.walled,
             captain: self.captain.clone(),
             ask_push: self.ask_push,
+            approvals: self.approvals,
             routed_note: self.routed_note.clone(),
             tried_providers: Vec::new(),
             overload: self.overload.clone(),
@@ -1785,7 +1792,42 @@ impl State {
     }
 
     pub fn autonomous(&self, t: &Thread) -> bool {
-        !t.walled && self.project(&t.project).is_some() && !self.asks_first(&t.project)
+        !t.walled && self.project(&t.project).is_some() && !self.told_to_ask(t) && (!self.asks_first(&t.project) || self.freed(t))
+    }
+
+    pub fn told_to_ask(&self, t: &Thread) -> bool {
+        let lead = |t: &&Thread| self.thread(t.parent.as_deref()?);
+        std::iter::successors(Some(t), lead).take(self.threads.len() + 1).any(|t| t.approvals == Some(false))
+    }
+
+    pub fn freed(&self, t: &Thread) -> bool {
+        t.approvals == Some(true) && !self.project_asks(&t.project) && self.own_rules(t).is_none()
+    }
+
+    pub fn project_asks(&self, project: &str) -> bool {
+        self.over(project, |o| o.autonomous) == Some(false)
+    }
+
+    pub fn own_rules(&self, t: &Thread) -> Option<&'static str> {
+        let above = |t: &&Thread| self.thread(t.parent.as_deref().or(t.side_of.as_deref())?);
+        let any = |is: fn(&Thread) -> bool| std::iter::successors(Some(t), above).take(self.threads.len() + 1).any(is);
+        let rules: [(fn(&Thread) -> bool, &str); 6] = [
+            (|t| t.walled, "This thread always asks"),
+            (|t| t.captain.is_some(), "Not for a captain"),
+            (Thread::fixing, "Not while it fixes a pull request"),
+            (Thread::on_fork, "Not for code from a fork"),
+            (|t| t.scout, "Not for a read-only thread"),
+            (Thread::is_worker, "A worker keeps its own rules"),
+        ];
+        rules.into_iter().find(|(is, _)| any(*is)).map(|(_, why)| why)
+    }
+
+    pub fn approval_word(&self, t: &Thread) -> Option<&'static str> {
+        match t.approvals {
+            Some(false) if !t.walled => Some("Asks first"),
+            Some(true) if self.freed(t) => Some("Runs freely"),
+            _ => None,
+        }
     }
 
     pub fn asks_first(&self, project: &str) -> bool {
@@ -2296,6 +2338,62 @@ mod tests {
     }
 
     #[test]
+    fn a_thread_may_ask_more_than_the_default_but_only_an_ordinary_one_may_ask_less() {
+        use super::{Overrides, State, Thread};
+        let project = |id: &str| serde_json::from_value(serde_json::json!({"id": id, "name": id, "path": "/tmp"})).unwrap();
+        let thread = |id: &str, parent: Option<&str>| -> Thread {
+            serde_json::from_value(serde_json::json!({"id": id, "project": "p", "parent": parent, "title": id, "provider": "claude", "model": "default", "status": "Idle"})).unwrap()
+        };
+        let mut st = State { projects: vec![project("p"), project("asks")], ..Default::default() };
+        st.threads = vec![thread("own", None), thread("worker", Some("own")), thread("below", Some("worker"))];
+        let kinds: [(&str, fn(&mut Thread)); 5] = [
+            ("walled", |t| t.walled = true),
+            ("captain", |t| t.captain = Some(Default::default())),
+            ("fixing", |t| t.harness.pull.fixing = Some(Default::default())),
+            ("fork", |t| t.harness.from = Some(super::BranchFrom { name: "x".into(), pull: Some(1), fork: true, url: String::new() })),
+            ("scout", |t| t.scout = true),
+        ];
+        for (id, set) in kinds {
+            let mut t = thread(id, None);
+            set(&mut t);
+            st.threads.push(t);
+            let mut side = thread(&format!("{id}-side"), None);
+            side.side_of = Some(id.into());
+            st.threads.push(side);
+        }
+        let all: Vec<String> = st.threads.iter().map(|t| t.id.clone()).collect();
+        let runs = |st: &State, id: &str| st.autonomous(st.thread(id).unwrap());
+        for global in [true, false] {
+            st.settings.autonomous = global;
+            let before: Vec<bool> = all.iter().map(|id| runs(&st, id)).collect();
+            st.threads.iter_mut().for_each(|t| t.approvals = Some(true));
+            for (id, was) in all.iter().zip(before) {
+                assert_eq!(runs(&st, id), was || id == "own", "{id} with the default at {global}");
+            }
+            st.threads.iter_mut().for_each(|t| t.approvals = Some(false));
+            assert!(all.iter().all(|id| !runs(&st, id) && st.runs_free(id).is_none()), "every thread can be told to ask");
+            st.threads.iter_mut().for_each(|t| t.approvals = None);
+        }
+        st.settings.autonomous = true;
+        st.threads[0].approvals = Some(false);
+        assert!(!runs(&st, "worker") && !runs(&st, "below") && st.may_ask("below"), "a worker asks when its lead does");
+
+        st.settings.autonomous = false;
+        st.threads[0].approvals = Some(true);
+        assert!(runs(&st, "own") && !runs(&st, "worker"));
+        assert_eq!(st.approval_word(&st.threads[0]), Some("Runs freely"));
+        st.projects[0].overrides = Overrides { autonomous: Some(false), ..Default::default() };
+        assert!(!runs(&st, "own") && st.approval_word(&st.threads[0]).is_none(), "a project that asks first always wins");
+        st.projects[0].overrides = Overrides::default();
+        st.threads[0].parent = Some("own".into());
+        assert!(!runs(&st, "own"), "a thread that leads itself ends the search");
+
+        let saved = serde_json::to_value(thread("plain", None)).unwrap();
+        assert!(saved.get("approvals").is_none());
+        assert_eq!(serde_json::from_value::<Thread>(saved).unwrap().approvals, None);
+    }
+
+    #[test]
     fn a_project_override_wins_an_unset_one_inherits_and_walled_threads_ignore_it() {
         use super::{Overrides, Provider, State, Thread};
         let thread = |id: &str, project: &str, parent: Option<&str>, walled: bool| -> Thread {
@@ -2467,6 +2565,7 @@ mod tests {
             walled: false,
             captain: None,
             ask_push: false,
+            approvals: None,
             routed_note: None,
             tried_providers: Vec::new(),
             overload: Default::default(),
@@ -2599,6 +2698,7 @@ mod tests {
                 walled: false,
                 captain: None,
                 ask_push: false,
+                approvals: None,
                 routed_note: None,
                 tried_providers: Vec::new(),
                 overload: Default::default(),

@@ -2395,6 +2395,7 @@ mod tests {
             walled: false,
             captain: None,
             ask_push: false,
+            approvals: None,
             routed_note: None,
             tried_providers: Vec::new(),
             overload: Default::default(),

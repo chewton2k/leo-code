@@ -73,6 +73,7 @@ mod widgets;
 
 use agents::Overview;
 use keys::{Action, Bound, Keys, SHORTCUTS};
+use picker::Approve;
 use settings::*;
 use toast::{Toast, ToastAction, Tone};
 pub(crate) use widgets::tilde;
@@ -144,6 +145,7 @@ pub struct App {
     seeded_choice: Option<(String, Option<composer::Choice>)>,
     seeded_worktree: Option<(String, bool)>,
     copy_picks: HashMap<String, bool>,
+    approval_picks: HashMap<String, bool>,
     own_choice: Option<composer::Choice>,
     /// ⌃O: thinking rows and expanded tool output. Per session, not a setting.
     details: bool,
@@ -435,6 +437,7 @@ impl App {
             seeded_choice: None,
             seeded_worktree: None,
             copy_picks: HashMap::new(),
+            approval_picks: HashMap::new(),
             own_choice: None,
             details: false,
             draft: String::new(),
@@ -758,6 +761,7 @@ impl App {
         }
         drop(st);
         self.copy_picks.remove(self.project.as_deref().unwrap_or_default());
+        self.approval_picks.remove(self.project.as_deref().unwrap_or_default());
         self.unseed();
         self.show_agents = false;
         self.show_settings = false;
@@ -953,6 +957,9 @@ impl App {
                         x.harness.from = (x.worktree_pending || picked.here).then_some(picked.from);
                     }
                 });
+                if let Some(free) = self.approval_picks.remove(&project) {
+                    self.core.set_approvals(&t, Some(free));
+                }
                 self.thread = Some(t.clone());
                 t
             }

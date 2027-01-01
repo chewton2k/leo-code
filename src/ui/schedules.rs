@@ -784,7 +784,8 @@ impl App {
             let mut threads: Vec<&Thread> = eligible(&st, &form.project).collect();
             threads.sort_by_key(|t| std::cmp::Reverse(t.last_active));
             let threads = threads.iter().map(|t| (t.id.clone(), t.title.clone(), shown_choice(&st, t))).collect();
-            let autonomous = st.over(&form.project, |o| o.autonomous).unwrap_or(st.settings.autonomous);
+            let target = form.target.as_deref().and_then(|id| st.thread(id));
+            let autonomous = target.map_or_else(|| !st.asks_first(&form.project), |t| st.autonomous(t));
             (Lists { projects, threads, branches }, autonomous)
         };
         if form.target.as_ref().is_some_and(|id| lists.threads.iter().all(|(t, ..)| t != id)) {
@@ -954,7 +955,7 @@ impl App {
             });
         });
         let note = if form.same_thread { "If that thread has moved to another provider, it keeps its own model." } else { "" };
-        form_row(ui, false, "Model", note, |ui| self.pick_for(ui, &mut form.choice, false));
+        form_row(ui, false, "Model", note, |ui| self.pick_for(ui, &mut form.choice, Approve::Hidden));
         form_row(ui, false, "Stop after", "A run still working after this long is stopped.", |ui| {
             let chosen = LIMITS.iter().find(|(most, _)| *most == form.max_minutes).map_or("Custom", |(_, label)| label);
             dropdown(ui, "Stop after", chosen, |ui| {

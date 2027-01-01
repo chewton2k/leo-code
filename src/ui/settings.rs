@@ -1904,7 +1904,7 @@ impl App {
                     let mut shown = over_model.clone().unwrap_or_else(|| global.clone());
                     shown.2 = self.core.lock().fit_effort(shown.0, &shown.1, &shown.2);
                     let mut choice = shown.clone();
-                    self.pick_for(ui, &mut choice, false);
+                    self.pick_for(ui, &mut choice, Approve::Hidden);
                     if let Some(&chip) = self.hot.get("model-chip") {
                         self.hot.insert("project-model-chip", chip);
                     }
@@ -2887,7 +2887,7 @@ impl App {
                         true,
                         |ui| reset = reset_label(ui, "Default model & effort", "Each thread keeps its own; new ones start here", changed),
                         |ui| {
-                            self.model_picker(ui);
+                            self.model_menu(ui, Approve::Everywhere, &Provider::ALL);
                             if let Some(&chip) = self.hot.get("model-chip") {
                                 self.hot.insert("settings-model-chip", chip);
                             }

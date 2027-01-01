@@ -145,14 +145,17 @@ fn groups(state: &State, facts: &Facts) -> Value {
     ];
 
     let freed = state.projects.iter().filter(|p| p.overrides.autonomous == Some(true)).count();
+    let freed_threads = state.threads.iter().filter(|t| t.approvals == Some(true)).count();
     let runs = match (settings.autonomous, freed) {
         (true, _) => "Run freely".to_string(),
+        (false, 0) if freed_threads == 1 => "Run freely in 1 thread".to_string(),
+        (false, 0) if freed_threads > 1 => format!("Run freely in {freed_threads} threads"),
         (false, 0) => "Ask first".to_string(),
         (false, 1) => "Run freely in 1 project".to_string(),
         (false, n) => format!("Run freely in {n} projects"),
     };
-    let approvals = if settings.autonomous || freed > 0 {
-        let mut row = choice("autonomous", "Command approvals", "Ask first covers every project. Only your Mac can turn Run freely back on.", vec![(json!(false), "Ask first"), (json!(true), "Run freely")]);
+    let approvals = if settings.autonomous || freed + freed_threads > 0 {
+        let mut row = choice("autonomous", "Command approvals", "Ask first covers every project and thread. Only your Mac can turn Run freely back on.", vec![(json!(false), "Ask first"), (json!(true), "Run freely")]);
         row["value"] = json!(true);
         row
     } else {
@@ -332,6 +335,9 @@ fn apply(state: &mut State, field: &str, value: &Value, was: Option<&Value>) -> 
     if field == "autonomous" {
         for project in &mut state.projects {
             project.overrides.autonomous = project.overrides.autonomous.filter(|&freely| !freely);
+        }
+        for thread in &mut state.threads {
+            thread.approvals = thread.approvals.filter(|&freely| !freely);
         }
     }
     Ok(allowed.clone())

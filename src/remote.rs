@@ -1472,6 +1472,8 @@ fn summary(state: &State, t: &Thread) -> Value {
         "effort": t.effort,
         "effortLabel": t.effort.as_deref().map(effort_label),
         "walled": t.walled,
+        "approvals": state.approval_word(t),
+        "canAsk": !t.walled && !t.is_worker(),
         "auto": t.auto,
         "archived": t.archived,
         "settled": t.settled,
@@ -4711,6 +4713,15 @@ fn act(core: &Arc<Core>, remote: &Remote, id: &str, action: &[&str], body: &Valu
             core.log_event("remote", id, json!({"action": "model", "provider": provider.name(), "model": model, "effort": effort, "peer": peer.to_string()}));
             return Ok(());
         }
+        ["approvals"] => {
+            if body["mode"] != "ask" {
+                return Err(400);
+            }
+            if walled || !core.set_approvals(id, Some(false)) {
+                return Err(403);
+            }
+            "approvals"
+        }
         ["stop"] => {
             core.stop(id);
             "stop"
@@ -5501,6 +5512,7 @@ mod tests {
                 ("PATCH", "/api/push/prefs".into(), json!({"endpoint": endpoint, "prefs": {"failed": false}}), Look, 200),
                 ("POST", "/api/push/unsubscribe".into(), json!({"endpoint": endpoint}), Look, 200),
                 ("POST", at(&format!("approvals/{item}")), json!({"allow": false}), Approve, 202),
+                ("POST", at("approvals"), json!({"mode": "ask"}), Approve, 202),
                 ("POST", "/api/attachments".into(), json!("a file"), Send, 200),
                 ("POST", "/api/keep-working".into(), json!({"mode": "off"}), Send, 200),
                 ("POST", at("messages"), json!({"text": "hi"}), Send, 202),
@@ -6763,6 +6775,26 @@ mod tests {
         assert_eq!(r.request("PATCH", "/api/settings", &r.token, "nonsense").0, 400);
         assert_eq!(r.request("POST", "/api/settings", &r.token, r#"{"field":"notify","value":false}"#).0, 404);
         assert_eq!(r.core.lock().settings, before);
+    }
+
+    #[test]
+    fn a_phone_can_tighten_one_thread_but_never_loosen_it() {
+        let r = Running::new();
+        let saved = || r.core.lock().thread(&r.id).unwrap().approvals;
+        for mode in [json!("free"), json!("same"), json!(true), Value::Null] {
+            assert_eq!(r.post("approvals", json!({"mode": mode})), 400);
+        }
+        r.core.update(|st| st.settings.autonomous = false);
+        assert!(r.core.set_approvals(&r.id, Some(true)));
+        assert_eq!(r.get("/api/threads").1["threads"][0]["approvals"], "Runs freely");
+        assert_eq!(settings_row(&r.get("/api/settings").1, "autonomous")["value"], true);
+        assert_eq!(patch(&r, json!({"field": "autonomous", "value": false})).0, 200);
+        assert_eq!(saved(), None, "asking everywhere reaches threads that ran freely");
+        assert_eq!(r.post("approvals", json!({"mode": "ask"})), 202);
+        assert_eq!(saved(), Some(false));
+        assert_eq!(r.get("/api/threads").1["threads"][0]["approvals"], "Asks first");
+        r.core.edit(&r.id, |t| (t.walled, t.approvals) = (true, None));
+        assert_eq!(r.post("approvals", json!({"mode": "ask"})), 403);
     }
 
     #[test]
