@@ -253,6 +253,8 @@ impl App {
                 viewer.preview = ImagePreview::Ready(image.map(|image| ctx.load_texture("media-viewer", image, egui::TextureOptions::LINEAR)));
             }
         }
+        let may_draw = self.may_draw();
+        let mut draw = None;
         let mut step = 0isize;
         let mut close = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft)) { step = -1; }
@@ -274,6 +276,11 @@ impl App {
                         let action = if is_page(path) == Some(true) { "Open in browser" } else { "Open in Preview" };
                         if matches!(source, Source::File(_)) && ui.add(secondary_button(action)).clicked() {
                             open_file(path.to_owned());
+                        }
+                        if may_draw && is_page(path) == Some(false) && matches!(source, Source::File(_)) && matches!(viewer.preview, ImagePreview::Ready(Some(_)))
+                            && ui.add(secondary_button("Draw")).clicked()
+                        {
+                            draw = Some(path.to_owned());
                         }
                         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                             ui.add(egui::Label::new(RichText::new(name).font(medium(15.0)).color(p().text)).truncate());
@@ -314,6 +321,9 @@ impl App {
                 let hint = if viewer.files.len() > 1 { "← → to move between pictures · Esc to close" } else { "Esc to close" };
                 ui.vertical_centered(|ui| ui.label(RichText::new(hint).size(12.0).color(p().faint)));
             });
+        if let Some(path) = draw {
+            return self.draw_copy(ctx, path);
+        }
         close |= modal.backdrop_response.clicked();
         if !close {
             let next = (viewer.index as isize + step).clamp(0, viewer.files.len() as isize - 1) as usize;
