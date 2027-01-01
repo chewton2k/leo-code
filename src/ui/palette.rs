@@ -173,6 +173,9 @@ fn file_entry(found: Entry) -> Entry {
 }
 
 fn short_ask(item: &Item) -> Option<String> {
+    if !item.diff.is_empty() {
+        return None;
+    }
     let ask = match (item.text.as_str(), item.detail.as_str()) {
         ("Run a command", command) if !command.is_empty() => format!("Run {command}"),
         (text, "") => text.to_string(),

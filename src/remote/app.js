@@ -6123,6 +6123,32 @@ function splitApprovalDetail(detail) {
   return { reason: "", command: raw };
 }
 
+function diffLines(lines, className = "") {
+  const box = el("pre", `tinted ${className}`.trim());
+  for (const line of lines) {
+    const sign = line[0];
+    box.append(el("span", sign === "+" ? "is-add" : sign === "-" ? "is-del" : "", line || " "));
+  }
+  return box;
+}
+
+function askedEdit(card, edit) {
+  const reason = el("p", "approval-reason", edit.reason);
+  if (edit.folder) reason.append(" ", el("span", "approval-folder", `Also allows more edits in ${edit.folder}`));
+  card.append(reason);
+  for (const file of edit.files) {
+    const head = el("div", "asked-file");
+    const counts = el("span", "diff-counts");
+    if (file.added) counts.append(el("span", "add", `+${file.added.toLocaleString("en-US")}`));
+    if (file.removed) counts.append(el("span", "del", `−${file.removed.toLocaleString("en-US")}`));
+    head.append(el("span", "asked-path", file.path), counts);
+    card.append(head);
+    if (file.note) card.append(el("p", "approval-reason", file.note));
+    if (file.lines.length) card.append(diffLines(file.lines));
+  }
+  if (edit.more) card.append(el("p", "approval-folder", `${edit.more.toLocaleString("en-US")} more line${edit.more === 1 ? "" : "s"} not shown`));
+}
+
 function approval(item, thread = current, macId = activeMac(), compact = false) {
   const card = el("section", item.waiting ? "card approval open" : "card approval");
   if (compact) card.classList.add("inline-approval");
@@ -6146,12 +6172,13 @@ function approval(item, thread = current, macId = activeMac(), compact = false) 
     head.append(icoWrap, el("span", "", approvalTitle(item.text, who)));
     card.append(head);
   }
-  if (item.detail) {
+  if (item.edit) {
+    askedEdit(card, item.edit);
+  } else if (item.detail) {
     const { reason, command } = splitApprovalDetail(item.detail);
     if (reason) card.append(el("p", "approval-reason", reason));
     if (command) card.append(el("pre", "", command));
   }
-  if (item.diff) card.append(el("pre", "", item.diff));
   if (item.locked) {
     const where = isRemoteMac(macId) ? macInfo(macId)?.name || "that Mac" : "your Mac";
     card.append(el("p", "meta", `Answer this on ${where}`));
@@ -6289,7 +6316,7 @@ function toolNode(item, insideGroup) {
     head.append(el("span", "tool-label", firstLine), icon("chevronDown", "tool-chevron"));
     const body = el("div", "tool-collapse");
     const inner = el("div", "tool-collapse-inner");
-    inner.append(el("pre", "", item.diff || item.detail));
+    inner.append(item.diff ? diffLines(item.diff.split("\n")) : el("pre", "", item.detail));
     body.append(inner);
     const startOpen = unfolded.has(item.id) || (look().tools === "open" && !foldedTools.has(item.id));
     bindDisclosure(fold, head, item.id, body, startOpen);

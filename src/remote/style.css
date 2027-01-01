@@ -2294,6 +2294,34 @@ pre code {
   background: var(--page);
 }
 
+.approval-folder {
+  color: var(--warn);
+  font-size: 13px;
+  line-height: 1.4;
+}
+
+.asked-file {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  min-width: 0;
+}
+
+.asked-path {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font: 13px/1.4 var(--mono);
+}
+
+.tinted > span {
+  display: block;
+  min-height: 1.5em;
+}
+
+.tinted > .is-add { background: var(--add-bg); }
+.tinted > .is-del { background: var(--del-bg); }
+
 .actions {
   display: flex;
   flex-wrap: wrap;

@@ -2997,16 +2997,18 @@ impl App {
         }
         let waiting = answer.is_none();
         let frame = approval_frame(waiting);
-        let max_height = (ui.available_height() * 0.28).clamp(52.0, 166.0);
+        let edit = asked_edit(ui.ctx(), item);
+        let max_height = (ui.available_height() * 0.28).clamp(52.0, if edit.is_some() { 212.0 } else { 166.0 });
         let mut whole = true;
         frame.show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 8.0;
-            let (reason, command) = split_reason(&item.detail);
+            let (reason, command) = if edit.is_some() { (None, "") } else { split_reason(&item.detail) };
+            let asks = edit.as_ref().map_or_else(|| item.text.clone(), |edit| edit.title());
             ui.horizontal_wrapped(|ui| {
                 ui.label(ico(if waiting { icon::WARNING } else { icon::SHIELD_CHECK }).color(if waiting { p().warn } else { p().muted }));
                 let who = if t.is_worker() { format!("{} ({})", face(t).1, t.provider.short_label()) } else { t.provider.short_label().to_string() };
-                let title = match (waiting, item.text.as_str()) {
+                let title = match (waiting, asks.as_str()) {
                     (true, "Run a command") => format!("{who} wants to run a command"),
                     (true, text) if t.is_worker() => format!("{who}: {text}"),
                     (true, text) if !text.ends_with('?') => format!("{text}?"),
@@ -3014,7 +3016,13 @@ impl App {
                 };
                 ui.add(egui::Label::new(RichText::new(title).font(medium(14.0)).color(p().text)).wrap());
             });
+            if let Some(edit) = &edit {
+                edit_reason(ui, edit);
+            }
             let body = |ui: &mut Ui| {
+                if let Some(edit) = &edit {
+                    edit_lines(ui, &item.id, edit);
+                }
                 if let Some(reason) = reason {
                     ui.add(egui::Label::new(RichText::new(reason).size(12.5).color(p().muted)).wrap());
                 }
@@ -3029,7 +3037,17 @@ impl App {
             if waiting {
                 let shown = egui::ScrollArea::vertical().id_salt(&item.id).max_height(max_height).min_scrolled_height(0.0).show(ui, body);
                 whole = shown.state.offset.y + shown.inner_rect.height() >= shown.content_size.y - 1.0;
-                if !whole {
+                if let Some(edit) = &edit {
+                    let read = egui::Id::new(("asked-read", &item.id));
+                    if whole {
+                        ui.data_mut(|d| d.insert_temp(read, true));
+                    }
+                    whole = ui.data(|d| d.get_temp::<bool>(read)).unwrap_or(false);
+                    if !whole {
+                        ui.label(tag("Scroll to read it all"));
+                    }
+                    whole &= edit.more == 0;
+                } else if !whole {
                     ui.label(tag("Scroll to read it all"));
                 }
             } else {
@@ -3084,10 +3102,10 @@ impl App {
         whole
     }
 
-    pub(super) fn pending_approval(&mut self, ctx: &egui::Context, thread: &str) -> Option<(String, String, String)> {
+    pub(super) fn pending_approval(&mut self, ctx: &egui::Context, thread: &str) -> Option<(String, String, String, Option<Arc<crate::asked::Edit>>)> {
         self.load_transcript(ctx, thread);
         self.core.lock().thread(thread).and_then(|w| {
-            w.items.iter().rev().find(|i| matches!(i.kind, Kind::Approval { answer: None, .. }) && i.text != QUESTION).map(|i| (i.id.clone(), i.text.clone(), i.detail.clone()))
+            w.items.iter().rev().find(|i| matches!(i.kind, Kind::Approval { answer: None, .. }) && i.text != QUESTION).map(|i| (i.id.clone(), i.text.clone(), i.detail.clone(), asked_edit(ctx, i)))
         })
     }
 
@@ -4200,6 +4218,96 @@ fn home_summary(running: usize, needs: usize) -> String {
         line += &format!(" {} {} you.", cap(word(needs)), if needs == 1 { "needs" } else { "need" });
     }
     line
+}
+
+pub(super) fn asked_edit(ctx: &egui::Context, item: &Item) -> Option<Arc<crate::asked::Edit>> {
+    if item.diff.is_empty() {
+        return None;
+    }
+    let (id, size) = (egui::Id::new(("asked-edit", &item.id)), item.diff.len());
+    let known = ctx.data(|d| d.get_temp::<(usize, Option<Arc<crate::asked::Edit>>)>(id)).filter(|(of, _)| *of == size);
+    known.map_or_else(|| {
+        let edit = crate::asked::Edit::on(item).map(Arc::new);
+        ctx.data_mut(|d| d.insert_temp(id, (size, edit.clone())));
+        edit
+    }, |(_, edit)| edit)
+}
+
+pub(super) fn edit_reason(ui: &mut Ui, edit: &crate::asked::Edit) {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        ui.label(RichText::new(&edit.reason).size(12.5).color(p().muted));
+        if !edit.folder.is_empty() {
+            ui.label(RichText::new(format!("Also allows more edits in {}", edit.folder)).size(12.5).color(p().warn));
+        }
+    });
+}
+
+pub(super) fn edit_lines(ui: &mut Ui, item: &str, edit: &crate::asked::Edit) {
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.y = 4.0;
+        for (at, file) in edit.files.iter().enumerate() {
+            if at > 0 {
+                ui.add_space(10.0);
+            }
+            ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 24.0), Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                if file.removed > 0 {
+                    ui.label(RichText::new(format!("−{}", super::spend::grouped(file.removed as u64))).font(mono(12.5)).color(p().removed()));
+                }
+                if file.added > 0 {
+                    ui.label(RichText::new(format!("+{}", super::spend::grouped(file.added as u64))).font(mono(12.5)).color(p().added()));
+                }
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    ui.add(egui::Label::new(RichText::new(&file.path).font(mono(12.5)).color(p().text)).truncate()).on_hover_text(&file.path);
+                });
+            });
+            if !file.note.is_empty() {
+                ui.add(egui::Label::new(RichText::new(&file.note).size(12.5).color(p().muted)).wrap());
+            }
+            if !file.lines.is_empty() {
+                Frame::new().fill(p().code_bg).corner_radius(8).inner_margin(Margin::symmetric(0, 5)).show(ui, |ui| changed_rows(ui, egui::Id::new(("asked-rows", item, at)), &file.lines));
+            }
+        }
+        if edit.more > 0 {
+            let (n, s) = (super::spend::grouped(edit.more as u64), if edit.more == 1 { "" } else { "s" });
+            ui.add_space(4.0);
+            ui.label(RichText::new(format!("{n} more line{s} not shown")).size(12.5).color(p().warn));
+        }
+    });
+}
+
+fn changed_rows(ui: &mut Ui, id: egui::Id, lines: &[String]) {
+    const INSET: f32 = 10.0;
+    let (width, font) = (ui.available_width(), code_mono(13.0));
+    let lay = |ui: &Ui, line: &str| {
+        let text = line.get(1..).filter(|_| !line.starts_with('@')).map_or_else(|| line.to_string(), |rest| format!("{} {rest}", &line[..1]));
+        let job = egui::text::LayoutJob::simple(text, font.clone(), super::changes::diff_colors(line).0, width - INSET * 2.0);
+        ui.fonts_mut(|f| f.layout_job(job))
+    };
+    let key = (width.to_bits(), font.size.to_bits(), lines.len());
+    let known = ui.data(|d| d.get_temp::<((u32, u32, usize), Arc<Vec<f32>>)>(id)).filter(|(of, _)| *of == key);
+    let tops = known.map(|(_, tops)| tops).unwrap_or_else(|| {
+        let mut tops = vec![0.0];
+        for line in lines {
+            tops.push(tops[tops.len() - 1] + lay(ui, line).size().y + 2.0);
+        }
+        let tops = Arc::new(tops);
+        ui.data_mut(|d| d.insert_temp(id, (key, tops.clone())));
+        tops
+    });
+    let (area, _) = ui.allocate_exact_size(egui::vec2(width, tops[lines.len()]), Sense::hover());
+    let clip = ui.clip_rect();
+    let first = tops.partition_point(|top| area.top() + top <= clip.top()).saturating_sub(1);
+    for at in first..lines.len() {
+        let row = egui::Rect::from_min_max(egui::pos2(area.left(), area.top() + tops[at]), egui::pos2(area.right(), area.top() + tops[at + 1]));
+        if row.top() > clip.bottom() {
+            break;
+        }
+        ui.painter().rect_filled(row, 0, super::changes::diff_colors(&lines[at]).1);
+        let galley = lay(ui, &lines[at]);
+        ui.new_child(egui::UiBuilder::new().max_rect(row.shrink2(egui::vec2(INSET, 1.0))).id_salt((id, at))).add(egui::Label::new(galley));
+    }
 }
 
 /// Why an approval is needed, which leads its detail on a line of its own, and what it is for.

@@ -2186,14 +2186,17 @@ fn item(provider: Provider, i: &Item) -> Value {
         }
         _ => None,
     };
-    let (text, detail) = if open { (i.text.clone(), i.detail.clone()) } else { (truncate(&crate::github::shown(&i.text), TEXT_CAP), truncate(&i.detail, DETAIL_CAP)) };
+    let edit = crate::asked::Edit::on(i).map(crate::asked::Edit::masked);
+    let paths = tool_paths(i);
+    let (text, detail) = if open { (i.text.clone(), i.detail.clone()) } else { (truncate(&crate::github::shown(&i.text), TEXT_CAP), if i.kind == Kind::Tool { truncate(&masked(&paths, &i.detail), DETAIL_CAP) } else { truncate(&i.detail, DETAIL_CAP) }) };
     let detail = if questions.is_some() || opinion.is_some() || review.is_some() { String::new() } else { detail };
     json!({
         "id": i.id,
         "kind": i.role(),
         "text": text,
         "detail": detail,
-        "diff": truncate(&i.diff, DETAIL_CAP),
+        "diff": if approval { String::new() } else { truncate(&masked(&paths, &i.diff), DETAIL_CAP) },
+        "edit": edit,
         "dispatch": i.dispatch,
         "done": i.done,
         "attachments": i.attachments.len(),
@@ -2568,7 +2571,29 @@ fn in_walls(real: &Path, walls: &[PathBuf]) -> bool {
     walls.iter().any(|w| real.starts_with(w))
 }
 
-fn redact_secret_lines(lines: Vec<&str>) -> (Vec<String>, bool) {
+pub(crate) const HIDDEN: &str = "Values hidden. Open on your Mac to see them.";
+
+pub(crate) fn is_secret_path(path: &str) -> bool {
+    is_secret_rel_path(Path::new(path))
+}
+
+pub(crate) fn masked(paths: &[&str], text: &str) -> String {
+    if text.is_empty() {
+        return String::new();
+    }
+    if paths.iter().any(|path| is_secret_path(path)) {
+        return HIDDEN.into();
+    }
+    redact_secret_lines(text.split('\n').collect()).0.join("\n")
+}
+
+fn tool_paths(item: &Item) -> Vec<&str> {
+    let (verb, rest) = item.text.split_once(' ').unwrap_or_default();
+    let on_file = item.kind == Kind::Tool && matches!(verb, "Read" | "Write" | "Edit" | "MultiEdit" | "NotebookEdit" | "NotebookRead");
+    if on_file { rest.split(", ").collect() } else { vec![] }
+}
+
+pub(crate) fn redact_secret_lines(lines: Vec<&str>) -> (Vec<String>, bool) {
     let mut out = Vec::with_capacity(lines.len());
     let mut in_key = false;
     let mut redacted = false;
@@ -6024,6 +6049,24 @@ mod tests {
                 assert!(t.cwd.is_none());
             }
         }
+    }
+
+    #[test]
+    fn edits_reach_a_phone_without_secrets() {
+        let mut row = Item::new(Kind::Tool, "Edit /p/.env");
+        row.detail = "{\"new_string\": \"PASSWORD=hunter2\"}".into();
+        row.diff = "- PASSWORD=old\n+ PASSWORD=hunter2".into();
+        let sent = item(Provider::Claude, &row);
+        assert_eq!((sent["diff"].as_str(), sent["detail"].as_str()), (Some(HIDDEN), Some(HIDDEN)));
+        row.text = "Edit /p/mail.js, /p/keys.js".into();
+        (row.detail, row.diff) = (String::new(), "+ let a = 1;\n+ let k = 'ghp_abcdefghijklmnop';".into());
+        assert_eq!(item(Provider::Codex, &row)["diff"], "+ let a = 1;\n[redacted: looks like a secret]");
+        let mut ask = Item::new(Kind::Approval { request: "r".into(), answer: None }, "Edit a file");
+        let file = crate::asked::File { path: ".env".into(), added: 1, lines: vec!["+PASSWORD=hunter2".into()], ..Default::default() };
+        ask.diff = crate::asked::Edit { files: vec![file], ..Default::default() }.saved();
+        let sent = item(Provider::Claude, &ask);
+        assert_eq!((sent["edit"]["files"][0]["path"].as_str(), sent["edit"]["files"][0]["added"].as_u64()), (Some(".env"), Some(1)));
+        assert!(!sent.to_string().contains("hunter2"));
     }
 
     #[test]

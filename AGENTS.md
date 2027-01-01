@@ -20,6 +20,7 @@ Native desktop app (Rust, eframe/egui 0.35, wgpu) that runs and orchestrates Cla
 | `src/remote/devices.rs` | paired devices, their keys and levels, and the level each phone route needs |
 | `src/remote/push.rs` | which thread changes alert the phone, push subscriptions and keys |
 | `tailnet/` | Go helper that joins the tailnet with `tsnet`, relays phone connections to the app and sends web push |
+| `src/asked.rs` | the change shown inside an edit approval: each provider's lines, the reason, the 64 KB cut, and the masked copy a phone gets |
 | `src/state.rs` | `State`, `Thread`, `Item`, `Kind` — the UI/core contract |
 | `src/core.rs` | `Core`: state mutex + condvar, send/stop/cancel/answer, process spawn and sweep |
 | `src/core/turn.rs` | how a turn ends: stop and failure outcomes, queued messages, retries, switching provider, waking a waiting lead |

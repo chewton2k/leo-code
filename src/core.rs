@@ -3583,6 +3583,7 @@ impl Core {
                 {
                     let valid = provider != Provider::Codex || server.as_ref().is_some_and(|s| i.approval_generation == Some(s.generation));
                     *answer = Some(valid && allow);
+                    i.diff.clear();
                     logged = Some((if !valid { "expired" } else if allow { "user" } else { "deny" }, i.text.clone()));
                     if valid {
                         target = Some((provider, turn, request.clone()));
@@ -4736,6 +4737,7 @@ fn finish_thread(t: &mut Thread) {
         i.done = true;
         if let Kind::Approval { answer: answer @ None, .. } = &mut i.kind {
             *answer = Some(false);
+            i.diff.clear();
         }
     }
 }

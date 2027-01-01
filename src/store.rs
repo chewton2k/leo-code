@@ -482,6 +482,7 @@ impl Store {
                     if let Kind::Approval { answer: answer @ None, .. } = &mut item.kind {
                         waiting = true;
                         *answer = Some(false);
+                        item.diff.clear();
                     }
                     Some(item)
                 }

@@ -468,7 +468,10 @@ fn parse_item(v: &Value) -> Option<RemoteItem> {
     }
     let text = clean_multiline(v["text"].as_str().unwrap_or(""), MAX_TEXT_CHARS);
     let detail = clean_multiline(v["detail"].as_str().unwrap_or(""), MAX_DETAIL_CHARS);
-    let diff = clean_multiline(v["diff"].as_str().unwrap_or(""), MAX_DETAIL_CHARS);
+    let diff = match crate::asked::Edit::received(&v["edit"]).filter(|_| v["kind"] == "approval") {
+        Some(edit) => edit.saved(),
+        None => clean_multiline(v["diff"].as_str().unwrap_or(""), MAX_DETAIL_CHARS),
+    };
     let done = v["done"].as_bool().unwrap_or(true);
     let failed = v["failed"].as_bool().unwrap_or(false);
     let attachment_count = v["attachments"].as_u64().unwrap_or(0).min(100) as usize;
@@ -1210,8 +1213,8 @@ impl App {
         let frame = ui.ctx().cumulative_frame_nr();
         let Some(request) = tr.items.iter().find(|entry| {
             entry.waits_for_command_approval(tr.summary.status)
-                && ui.data(|d| d.get_temp::<u64>(egui::Id::new(("remote-approval", mac, thread, &entry.item.id))))
-                    .is_some_and(|visible| visible + 1 == frame)
+                && ui.data(|d| d.get_temp::<(u64, bool)>(egui::Id::new(("remote-approval", mac, thread, &entry.item.id))))
+                    .is_some_and(|(visible, whole)| visible + 1 == frame && (whole || key == Key::Escape))
                 && self.remote_ui.approvals.get(&(mac.into(), thread.into(), entry.item.id.clone()))
                     .is_none_or(|state| !state.sending && state.decided.is_none())
         }) else { return false };
@@ -2715,10 +2718,14 @@ impl App {
                     let frame = if command_approval { thread::approval_frame(true) } else if waiting { card(p().raised).shadow(lift()) } else { card(p().tint) };
                     let mut action: Option<bool> = None;
                     let mut dismiss_err = false;
+                    let edit = thread::asked_edit(ui.ctx(), item);
                     frame.show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.spacing_mut().item_spacing.y = if command_approval { 8.0 } else { 10.0 };
-                        let heading = if first.is_question {
+                        let title = edit.as_ref().map(|edit| format!("{}?", edit.title()));
+                        let heading = if let Some(title) = &title {
+                            title.as_str()
+                        } else if first.is_question {
                             "Question from the agent"
                         } else if item.text.is_empty() {
                             "Approval requested"
@@ -2742,7 +2749,11 @@ impl App {
                                 });
                             }
                         });
-                        let (reason, command) = thread::split_reason(&item.detail);
+                        let (reason, command) = if edit.is_some() { (None, "") } else { thread::split_reason(&item.detail) };
+                        if let Some(edit) = &edit {
+                            thread::edit_reason(ui, edit);
+                            thread::edit_lines(ui, &item.id, edit);
+                        }
                         if let Some(reason) = reason {
                             ui.add_space(-6.0);
                             Frame::new().inner_margin(Margin { left: 23, ..Default::default() }).show(ui, |ui| {
@@ -2788,7 +2799,8 @@ impl App {
                                     } else {
                                         ui.horizontal(|ui| {
                                             ui.with_layout(Layout::right_to_left(Align::Center).with_main_wrap(true), |ui| {
-                                                let allow = ui.add_enabled(!sending, primary_button(&format!("Allow on {mac_name}   ⌘↵")).wrap());
+                                                let keys = edit.as_ref().is_none_or(|edit| edit.more == 0);
+                                                let allow = ui.add_enabled(!sending, primary_button(&format!("Allow on {mac_name}{}", if keys { "   ⌘↵" } else { "" })).wrap());
                                                 self.hot.insert("allow", allow.rect);
                                                 if allow.clicked() {
                                                     action = Some(true);
@@ -2800,7 +2812,7 @@ impl App {
                                                 if !sending && ui.clip_rect().contains_rect(allow.rect.union(deny.rect)) {
                                                     let frame = ui.ctx().cumulative_frame_nr();
                                                     let id = egui::Id::new(("remote-approval", &snap.mac.id, &tr.summary.id, &item.id));
-                                                    ui.data_mut(|d| d.insert_temp(id, frame));
+                                                    ui.data_mut(|d| d.insert_temp(id, (frame, keys)));
                                                 }
                                             });
                                         });
