@@ -256,6 +256,8 @@ fn past_threads(st: &State, query: &str) -> Vec<Past> {
                 detail.push_str(" · Archived");
             } else if t.settled {
                 detail.push_str(" · Settled");
+            } else if let Some(snooze) = t.snooze {
+                detail.push_str(&format!(" · Snoozed until {}", crate::core::snooze::long_label(crate::core::unix_now(), snooze.until)));
             }
             let (group, status_label) = agent_classify(st, t);
             let model_label = if t.model.is_empty() || t.model == "default" { String::new() } else { model_label(st, &t.model) };

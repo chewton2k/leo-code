@@ -348,6 +348,13 @@ pub struct Project {
     pub icon: Icon,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Snooze {
+    pub until: i64,
+    pub failed: bool,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Icon {
@@ -824,6 +831,8 @@ pub struct Thread {
     pub archived: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub settled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snooze: Option<Snooze>,
     #[serde(default)]
     pub asked_at: i64,
     #[serde(default)]
@@ -1178,6 +1187,7 @@ impl Thread {
             turn: self.turn,
             archived: self.archived,
             settled: self.settled,
+            snooze: self.snooze,
             asked_at: self.asked_at,
             kept: self.kept,
             settled_pull: self.settled_pull,
@@ -2486,7 +2496,7 @@ mod tests {
             archived,
             queue: vec![],
             queue_images: vec![],
-            settled: false, asked_at: 0, kept: false, settled_pull: 0, merged: false, pinned: false, place: 0,
+            settled: false, snooze: None, asked_at: 0, kept: false, settled_pull: 0, merged: false, pinned: false, place: 0,
             muted: false,
             unread: false,
             last_active: 0,
@@ -2618,7 +2628,7 @@ mod tests {
                 archived: false,
                 queue: vec![],
                 queue_images: vec![],
-                settled: false, asked_at: 0, kept: false, settled_pull: 0, merged: false, pinned: false, place: 0,
+                settled: false, snooze: None, asked_at: 0, kept: false, settled_pull: 0, merged: false, pinned: false, place: 0,
                 muted: false,
                 unread: false,
                 last_active: 0,

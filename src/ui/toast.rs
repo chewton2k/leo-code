@@ -38,6 +38,7 @@ pub(super) enum ToastAction {
     OpenRemoteThread { mac_id: String, thread_id: String },
     Restart(PathBuf), Unarchive(String),
     Unsettle(Vec<String>),
+    Unsnooze(String, bool),
     UndoMove(Box<crate::core::moves::Moved>),
     OpenProject(String),
     ShowImport,
@@ -267,6 +268,10 @@ impl App {
                 }
                 Some((_, ToastAction::Restart(bundle))) => self.restart_into(ctx, bundle),
                 Some((_, ToastAction::Unsettle(ids))) => { for id in ids { self.core.set_settled(&id, false); } }
+                Some((_, ToastAction::Unsnooze(id, settled))) => {
+                    self.core.undo_snooze(&id, settled);
+                    self.pinned_at = Some((id, Instant::now()));
+                }
                 Some((_, ToastAction::UndoMove(moved))) => self.undo_move(&moved),
                 Some((_, ToastAction::Unarchive(id))) => self.core.set_archived(&id, false),
                 Some((_, ToastAction::OpenProject(id))) => self.select_project(id),

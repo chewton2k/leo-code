@@ -218,6 +218,7 @@ const PATHS = {
   shield: ["M12 3.2l7.5 2.6v5.7c0 4.5-3.1 7.7-7.5 9.3-4.4-1.6-7.5-4.8-7.5-9.3V5.8z", "M8.8 12l2.3 2.3 4.2-4.4"],
   disk: ["M5.5 5.5h13L21 13v4.5a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 17.5V13z", "M3 13h18", "M7 16.2h.01", "M10 16.2h.01"],
   unsettle: ["M9 14L4 9l5-5", "M4 9h10a6 6 0 010 12h-3"],
+  alarm: ["M12 6a7 7 0 1 0 0 14 7 7 0 0 0 0-14z", "M12 9.5V13l2.5 1.5", "M4.5 6.5L7 4", "M19.5 6.5L17 4"],
   archive: ["M3.5 4.5h17V9h-17z", "M5 9v9a1.8 1.8 0 0 0 1.8 1.8h10.4A1.8 1.8 0 0 0 19 18V9", "M10 13h4"],
   info: ["M12 3.5a8.5 8.5 0 1 0 0 17 8.5 8.5 0 0 0 0-17z", "M12 11v5", "M12 8h.01"],
   copy: ["M8.5 8.5h11v11h-11z", "M15.5 8.5v-2a2 2 0 0 0-2-2h-7a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2h2"],
@@ -3187,6 +3188,10 @@ async function act(thread, action, body, key, refused, macId) {
   return done;
 }
 
+function snooze(thread, when, macId = activeMac()) {
+  return act(thread, "snooze", { when }, "snooze" + thread, { 409: when ? "It needs an answer first." : "It is already awake." }, macId);
+}
+
 async function reply(item, body, control, thread = current, macId = activeMac()) {
   const controls = [...control.parentElement.children];
   for (const other of controls) other.disabled = true;
@@ -3382,6 +3387,7 @@ function threadStatusMeta(thread, statusOverride) {
   const status = statusOverride || thread.status;
   if (thread.archived) return { word: "Archived", tone: "idle" };
   if (status === "WaitingApproval") return { word: "Needs you", tone: "needs" };
+  if (thread.snoozed) return { word: "Snoozed", tone: "idle" };
   if (status === "Running" && thread.statusLabel === "Quiet") return { word: "Quiet", tone: "needs" };
   if (status === "Running") return { word: thread.statusLabel === "Checking goal" ? "Checking goal" : "Working", tone: "working" };
   if (status === "Stopping") return { word: "Stopping", tone: "working" };
@@ -3442,7 +3448,7 @@ function draw(data, nodes, customKey) {
   return true;
 }
 
-const expandedSettled = new Set();
+const expandedFolds = new Set();
 const projectFolds = new Map();
 let agentFilter = "all";
 let searchingAgents = false;
@@ -3460,6 +3466,8 @@ function homeRow(thread, depth, name, status, detailPrefix, swipeable, macId, is
     statusLine = { word: "", tone: "idle", rest: asks };
   } else if (isOff) {
     statusLine = { word: "Offline", tone: "idle", rest: [detailPrefix, shortAge(thread.lastActive)].filter(Boolean).join(" · ") };
+  } else if (thread.snoozed) {
+    statusLine = { word: "", tone: "idle", rest: `Until ${thread.snoozed}` };
   } else {
     const { word, tone } = threadStatusMeta(thread, status);
     const detail = status === "WaitingApproval" ? (thread.activity || shortAge(thread.lastActive)) : shortAge(thread.lastActive);
@@ -3477,7 +3485,8 @@ function homeRow(thread, depth, name, status, detailPrefix, swipeable, macId, is
 }
 
 function priorityThreads(list, group, projectNames, macId) {
-  const rows = sortThreadsList(list.filter((t) => t.group === group && !t.settled));
+  const asleep = new Set(list.filter((t) => t.snoozed).map((t) => t.id));
+  const rows = sortThreadsList(list.filter((t) => t.group === group && !t.settled && !asleep.has(t.id) && !asleep.has(t.parent)));
   if (!rows.length) return null;
   const section = el("section", "block");
   section.append(sectionLabel(group === "needs" ? "Needs you" : "Working", { group }));
@@ -3523,7 +3532,7 @@ function showHome(data) {
 
     function appendThreads(listEl, roots, key, mac, offline, render, children) {
       const appendRoot = (root) => {
-        const row = el("div", root.settled ? "thread-line settled" : "thread-line");
+        const row = el("div", root.settled || root.snoozed ? "thread-line settled" : "thread-line");
         row.append(render(root));
         if (!offline && !root.captain && mayOn("send", mac)) {
           const action = (glyph, label, run) => {
@@ -3534,28 +3543,30 @@ function showHome(data) {
           };
           const toggle = (mode) => act(root.id, mode, {}, mode + root.id, { 409: "This thread is still active." }, mac);
           if (root.settled) action("unsettle", "Unsettle", () => toggle("unsettle"));
+          else if (root.snoozed) action("alarm", "Wake now", () => snooze(root.id, null, mac));
           else if (root.canSettle) action("check", "Settle", async () => {
             if (await toggle("settle")) note(`Settled “${root.title}”`, "good", () => toggle("unsettle"), "Undo");
           });
           if (isRemoteMac(mac)) action("archive", "Archive", () => toggle("archive"));
-          else if (root.settled || prefs.swipe !== "archive") action("archive", "Archive", () => runSwipeAction(root, "archive"));
+          else if (root.settled || root.snoozed || prefs.swipe !== "archive") action("archive", "Archive", () => runSwipeAction(root, "archive"));
         }
-        listEl.append(row, ...children(root));
+        listEl.append(row, ...(root.snoozed ? [] : children(root)));
       };
-      roots.filter((t) => !t.settled).forEach(appendRoot);
-      const settled = roots.filter((t) => t.settled);
-      if (settled.length) {
-        const open = expandedSettled.has(key);
+      roots.filter((t) => !t.settled && !t.snoozed).forEach(appendRoot);
+      for (const [name, rows] of [["Snoozed", roots.filter((t) => t.snoozed)], ["Settled", roots.filter((t) => t.settled)]]) {
+        if (!rows.length) continue;
+        const foldKey = name + key;
+        const open = expandedFolds.has(foldKey);
         const fold = button("", "row settled-fold", () => {
-          if (open) expandedSettled.delete(key);
-          else expandedSettled.add(key);
+          if (open) expandedFolds.delete(foldKey);
+          else expandedFolds.add(foldKey);
           shown = "";
           showHome(data);
         });
         fold.setAttribute("aria-expanded", String(open));
-        fold.append(icon(open ? "chevronDown" : "chevron", "row-chevron"), el("span", "", `Settled · ${settled.length}`));
+        fold.append(icon(open ? "chevronDown" : "chevron", "row-chevron"), el("span", "", `${name} · ${rows.length}`));
         listEl.append(fold);
-        if (open) settled.forEach(appendRoot);
+        if (open) rows.forEach(appendRoot);
       }
     }
 
@@ -6857,6 +6868,22 @@ function syncThreadHeaderActions(thread) {
   headerActions.hidden = !caps.showStop && !hasMore;
 }
 
+function openSnoozeSheet(thread, macId) {
+  const card = el("div", "group flat");
+  for (const time of thread.snoozeTimes) {
+    const row = button("", "row", async () => {
+      closeActionSheet(false);
+      if (!(await snooze(thread.id, time.name, macId))) return;
+      note(`Snoozed until ${time.until}`, "good", async () => {
+        if ((await snooze(thread.id, null, macId)) && thread.settled) act(thread.id, "settle", {}, "settle" + thread.id, {}, macId);
+      }, "Undo");
+    });
+    row.append(icon("clockCircle", "glyph"), el("span", "name", time.name), el("span", "row-status", time.at));
+    card.append(row);
+  }
+  openActionSheet("Snooze", [card]);
+}
+
 function openThreadActionsSheet() {
   const thread = activeThread;
   if (!thread || view.name !== "thread") return;
@@ -6940,6 +6967,20 @@ function openThreadActionsSheet() {
       el("span", "meta meta-clip", busy ? (modelSummary ? `Available after this turn · ${modelSummary}` : "Available after this turn") : modelSummary),
     );
     row.append(ico, label, icon("chevron", "row-chevron"));
+    card.append(row);
+  }
+
+  if (caps.showModel && thread.snoozed) {
+    const row = button("", "row", () => {
+      closeActionSheet(false);
+      snooze(thread.id, null, caps.macId);
+    });
+    row.append(icon("alarm", "glyph"), el("span", "name", "Wake now"));
+    card.append(row);
+  } else if (caps.showModel && thread.snoozeTimes?.length) {
+    const row = button("", "row", () => openSnoozeSheet(thread, caps.macId));
+    row.disabled = Boolean(thread.snoozeWaits);
+    row.append(icon("clockCircle", "glyph"), el("span", "name", "Snooze"), thread.snoozeWaits ? el("span", "row-status", "Answer it first") : chevron());
     card.append(row);
   }
 
@@ -9485,11 +9526,11 @@ async function runPrFix(pr) {
   }
 }
 
-function settledCard(id, macId, canSend) {
+function settledCard(id, macId, canSend, until) {
   const card = el("div", "job-card is-compact");
   const top = el("div", "job-top");
-  top.append(el("span", "job-title", "Settled"));
-  if (canSend) top.append(button("Unsettle", "job-btn is-small", () => act(id, "unsettle", {}, "unsettle" + id, {}, macId)));
+  top.append(el("span", "job-title", until ? `Snoozed until ${until}` : "Settled"));
+  if (canSend) top.append(button(until ? "Wake" : "Unsettle", "job-btn is-small", () => (until ? snooze(id, null, macId) : act(id, "unsettle", {}, "unsettle" + id, {}, macId))));
   card.append(top);
   return card;
 }
@@ -9527,7 +9568,7 @@ function showThread(data) {
   const jobs = thread.jobs || null;
   const openReports = [...openJobReports];
   const jobStops = [...sending].filter((k) => k.startsWith("jobstop"));
-  const key = macId + ":" + current + JSON.stringify([level, canSendHere, canApproveHere, locked, items, ran, planOffer, planBy, thread.engine, thread.status, thread.queue, thread.crew, jobs, openReports, jobStops, thread.model, thread.effort, thread.settled, thread.changes, thread.hasRepo, outbound, ruleKey]);
+  const key = macId + ":" + current + JSON.stringify([level, canSendHere, canApproveHere, locked, items, ran, planOffer, planBy, thread.engine, thread.status, thread.queue, thread.crew, jobs, openReports, jobStops, thread.model, thread.effort, thread.settled, thread.snoozedUntil, thread.changes, thread.hasRepo, outbound, ruleKey]);
   if (key === shown) return;
   const isInitial = seededThread !== `${macId}:${current}`;
   const atEnd = isInitial || pinnedToBottom;
@@ -9605,8 +9646,9 @@ function showThread(data) {
   for (const text of thread.queue) nodes.push(cached("queue:" + text, text, () => el("div", "user queued", "Queued: " + text), false));
   for (const out of keptOutbound) nodes.push(cached("out:" + out.id, out, () => pendingBubble(out), true));
   if (offer && ruleState) nodes.push(cached("rule:" + offer.id, ruleKey, () => renderRuleCard(thread.id, offer, ruleState), false));
-  if (thread.settled && !locked) {
-    nodes.push(cached("settled:" + current, { canSendHere }, () => settledCard(thread.id, macId, canSendHere), false));
+  if ((thread.settled || thread.snoozed) && !locked) {
+    const until = thread.settled ? "" : thread.snoozedUntil;
+    nodes.push(cached("settled:" + current, { canSendHere, until }, () => settledCard(thread.id, macId, canSendHere, until), false));
   }
   if (!remote && thread.hasRepo && (thread.changes?.added || thread.changes?.removed)) {
     const { added, removed } = thread.changes;

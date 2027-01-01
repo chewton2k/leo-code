@@ -1343,6 +1343,7 @@ pub(crate) fn approval_title(name: &str) -> String {
 }
 
 pub fn start_reaper(core: &Arc<Core>) {
+    core.wake_due(crate::core::unix_now(), true);
     let weak = Arc::downgrade(core);
     std::thread::spawn(move || {
         let mut swept = Instant::now();
@@ -1351,6 +1352,7 @@ pub fn start_reaper(core: &Arc<Core>) {
             std::thread::sleep(Duration::from_secs(5));
             let Some(core) = weak.upgrade() else { return };
             core.resume_due(crate::core::unix_now());
+            core.wake_due(crate::core::unix_now(), false);
             let limit = Duration::from_secs(core.lock().settings.idle_minutes.max(1) * 60);
             core.reap_claude(limit);
             if swept.elapsed() < Duration::from_secs(60) {
@@ -1730,7 +1732,7 @@ pub(crate) mod tests {
             archived: false,
             queue: vec![],
             queue_images: vec![],
-            settled: false, asked_at: 0, kept: false, settled_pull: 0, merged: false, pinned: false, place: 0,
+            settled: false, snooze: None, asked_at: 0, kept: false, settled_pull: 0, merged: false, pinned: false, place: 0,
             muted: false,
             unread: false,
             last_active: 0,

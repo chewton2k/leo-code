@@ -103,7 +103,7 @@ struct Card {
     busy: bool,
 }
 
-fn parse_time(text: &str) -> Option<(u8, u8)> {
+pub(super) fn parse_time(text: &str) -> Option<(u8, u8)> {
     let text = text.trim().to_lowercase();
     let (body, half) = match (text.strip_suffix("am"), text.strip_suffix("pm")) {
         (Some(body), _) => (body, Some(0)),

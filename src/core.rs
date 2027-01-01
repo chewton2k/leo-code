@@ -19,6 +19,7 @@ pub(crate) mod pr_helper;
 mod review;
 mod run;
 mod settle;
+pub(crate) mod snooze;
 pub(crate) mod schedule;
 mod turn;
 pub(crate) use review::{Finding, REVIEW_FIX, ReviewData, ReviewFile, Severity, count_words, model_maker, off_limits, reviewer_for, severity_counts};
@@ -650,6 +651,7 @@ pub struct Core {
     pulls: Mutex<HashMap<String, pulls::PullRun>>,
     /// (thread, pull request) merged and settled that the UI has not shown yet.
     settled_pulls: Mutex<Vec<(String, u64)>>,
+    woken: Mutex<Vec<String>>,
     /// Async steer failures waiting for the UI to toast on the matching open thread. Not persisted.
     steer_notes: Mutex<Vec<(String, String)>>,
     reviews: Mutex<HashSet<String>>,
@@ -792,6 +794,7 @@ impl Core {
             usage_warned: Mutex::default(),
             pulls: Mutex::default(),
             settled_pulls: Mutex::default(),
+            woken: Mutex::default(),
             steer_notes: Mutex::default(),
             reviews: Mutex::default(),
             checking: Mutex::default(),
@@ -1491,6 +1494,11 @@ impl Core {
 
     /// `send` with image files attached; they ride the turn to the provider and show on the transcript item.
     pub fn send_with(self: &Arc<Self>, thread: &str, text: &str, images: Vec<std::path::PathBuf>) {
+        self.wake(thread);
+        self.send_asleep(thread, text, images);
+    }
+
+    fn send_asleep(self: &Arc<Self>, thread: &str, text: &str, images: Vec<std::path::PathBuf>) {
         let images = images.iter().map(|p| p.to_string_lossy().into_owned()).collect();
         if let Some(start) = self.prepare_send(thread, text, images) {
             self.launch_asked(thread, start);
@@ -1960,7 +1968,7 @@ impl Core {
         }
         self.ensure_loaded(thread);
         let Some((provider, turn, item)) = self.begin_steer(thread, text)? else {
-            self.send(thread, text);
+            self.send_asleep(thread, text, vec![]);
             return Ok(());
         };
         self.spawn_steer(thread, (provider, turn, item), text.to_string(), usize::MAX);
@@ -2020,7 +2028,7 @@ impl Core {
                 self.steer_notes.lock().unwrap_or_else(|e| e.into_inner()).push((thread.to_string(), format!("Could not send now: {why}")));
                 self.update(|st| self.store.save_meta(st));
             } else {
-                self.send(thread, text);
+                self.send_asleep(thread, text, vec![]);
             }
         }
     }
@@ -3428,7 +3436,7 @@ impl Core {
             for id in st.family_ids(thread) {
                 if let Some(t) = st.thread_mut(&id) {
                     t.archived = archived;
-                    t.settled = false;
+                    (t.settled, t.snooze) = (false, None);
                 }
             }
             self.store.save_meta(st);
@@ -3895,7 +3903,7 @@ pub(crate) fn blank_thread<'a>(st: &'a mut State, project: &str, provider: Provi
         archived: false,
         queue: vec![],
         queue_images: vec![],
-        settled: false, asked_at: 0, kept: false, settled_pull: 0, merged: false, pinned: false, place: 0,
+        settled: false, snooze: None, asked_at: 0, kept: false, settled_pull: 0, merged: false, pinned: false, place: 0,
         muted: false,
         unread: false,
         last_active: 0,
@@ -4557,6 +4565,9 @@ fn start_turn(t: &mut Thread, text: String) -> TurnStart {
     t.merged = false;
     t.status = Status::Running;
     t.final_text = None;
+    if let Some(snooze) = &mut t.snooze {
+        snooze.failed = false;
+    }
     (t.resume_at, t.resume_text) = (None, None);
     t.turn += 1;
     t.interactive_turn = None;

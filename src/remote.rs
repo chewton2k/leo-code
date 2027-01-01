@@ -4,7 +4,7 @@ mod preview;
 mod push;
 mod settings;
 
-use crate::core::Core;
+use crate::core::{Core, snooze};
 use crate::state::*;
 pub use devices::Level;
 #[cfg(test)]
@@ -1459,6 +1459,7 @@ fn summary(state: &State, t: &Thread) -> Value {
     let (art, who) = State::persona(t).map_or_else(|| (t.name.clone(), call_sign(&t.name)), |c| (c.sprite.clone(), c.name.clone()));
     let (group, status_label) = crate::ui::agent_classify(state, t);
     let progress = t.harness.progress();
+    let (now, until) = (crate::core::unix_now(), t.snooze.map(|s| s.until));
     json!({
         "id": t.id,
         "parent": t.parent,
@@ -1477,11 +1478,18 @@ fn summary(state: &State, t: &Thread) -> Value {
         "archived": t.archived,
         "settled": t.settled,
         "canSettle": t.can_fold(),
+        "snoozed": until.map(|at| snooze::short_label(now, at)),
+        "snoozedUntil": until.map(|at| snooze::long_label(now, at)),
         "closed": state.place(t).is_some_and(|(_, closed)| closed),
         "status": t.status,
         "group": group.key(),
         "groupLabel": group.heading(),
-        "statusLabel": if t.settled && !t.archived && !t.busy() { "Settled" } else { status_label },
+        "statusLabel": match t.snooze {
+            _ if t.archived || t.busy() => status_label,
+            _ if t.settled => "Settled",
+            Some(_) => "Snoozed",
+            None => status_label,
+        },
         "activity": crate::ui::agent_activity(t),
         "lastActive": t.last_active,
         "branch": t.cwd.as_deref().filter(|cwd| cwd.contains("/.leo/worktrees/")).map(|cwd| state.branch_of(cwd)),
@@ -1832,6 +1840,11 @@ fn opened(core: &Arc<Core>, remote: &Remote, state: &State, signed: [bool; Provi
     out["folder"] = json!(folder);
     out["contextTokens"] = json!(t.context_tokens);
     out["contextWindow"] = json!(t.effective_context_window());
+    if state.snoozable(t) && t.snooze.is_none() {
+        let now = crate::core::unix_now();
+        out["snoozeWaits"] = json!(state.needs_answer(&t.id));
+        out["snoozeTimes"] = snooze::times(now).into_iter().map(|(name, at)| json!({"name": name, "at": snooze::clock(at), "until": snooze::long_label(now, at)})).collect();
+    }
     out["scriptRunning"] = json!(core.script_run(&t.id).is_some_and(|r| r.running()));
     out["changes"] = totals.map_or(Value::Null, |(added, removed)| json!({"added": added, "removed": removed}));
     out["planOffer"] = plan_offer_json(state, signed, t);
@@ -4685,6 +4698,7 @@ fn act(core: &Arc<Core>, remote: &Remote, id: &str, action: &[&str], body: &Valu
             }
             mark_uploads_sent(remote, body);
             if steer && images.is_empty() {
+                core.wake(id);
                 core.steer(id, &text).map_err(|_| {
                     remote.forget(id, body);
                     409u16
@@ -4719,6 +4733,17 @@ fn act(core: &Arc<Core>, remote: &Remote, id: &str, action: &[&str], body: &Valu
         [action @ ("settle" | "unsettle")] => {
             if !core.set_settled(id, *action == "settle") { return Err(409); }
             *action
+        }
+        ["snooze"] => {
+            let done = match &body["when"] {
+                Value::Null => core.wake(id),
+                when => {
+                    let at = snooze::times(crate::core::unix_now()).into_iter().find(|(name, _)| when == name).ok_or(409u16)?.1;
+                    core.snooze(id, at)
+                }
+            };
+            if !done { return Err(409); }
+            "snooze"
         }
         ["archive"] => {
             let modes = {
@@ -5511,6 +5536,7 @@ mod tests {
                 ("POST", at("model"), json!({"provider": "claude", "model": model}), Send, 202),
                 ("POST", at("settle"), Value::Null, Send, 202),
                 ("POST", at("unsettle"), Value::Null, Send, 202),
+                ("POST", at("snooze"), json!({"when": "Tomorrow morning"}), Send, 202),
                 ("POST", at("archive"), Value::Null, Send, 202),
                 ("POST", at("unarchive"), Value::Null, Send, 202),
                 ("POST", at("pr/fix"), json!({}), Send, 409),
@@ -5722,6 +5748,14 @@ mod tests {
         assert_eq!(r.read()["thread"]["statusLabel"], "Settled");
         assert_eq!(r.post("unsettle", Value::Null), 202);
         assert_eq!(r.read()["thread"]["settled"], false);
+        let time = r.read()["thread"]["snoozeTimes"].as_array().unwrap().last().unwrap().clone();
+        assert_eq!(r.post("snooze", json!({"when": "Next year"})), 409);
+        assert_eq!(r.post("snooze", json!({"when": time["name"]})), 202);
+        let away = r.read()["thread"].clone();
+        assert_eq!((&away["snoozedUntil"], &away["statusLabel"], &away["snoozeTimes"]), (&time["until"], &json!("Snoozed"), &Value::Null));
+        assert_eq!(r.post("snooze", Value::Null), 202);
+        assert_eq!(r.read()["thread"]["snoozed"], Value::Null);
+        assert_eq!(r.post("snooze", Value::Null), 409);
         assert_eq!(ids(json!({"shelf": "settled"})), (0, 0));
         assert_eq!(r.request("POST", &format!("/api/threads/{}/archive", r.id), "wrong", "").0, 401);
         r.core.edit(&r.id, |t| t.harness.until = Some(crate::state::Until { at: i64::MAX, started: 0, mission: String::new(), idle: 0 }));

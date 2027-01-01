@@ -32,6 +32,7 @@ mod schedules;
 mod keys;
 mod import;
 mod issues;
+mod later;
 mod limits;
 mod lists;
 mod spend;
@@ -207,6 +208,7 @@ pub struct App {
     icon_job: Option<Job<Result<(), String>>>,
     folder_drag: carry::FolderDrag,
     move_ask: Option<carry::MoveAsk>,
+    snoozing: later::Snoozing,
     move_job: Option<Job<Result<crate::core::moves::Moved, String>>>,
     /// Turn last viewed per thread this session; a finished turn beyond it is unread.
     seen_turn: std::collections::HashMap<String, u64>,
@@ -413,7 +415,7 @@ impl App {
         let settings = st.settings.clone();
         let folds = st.folds.clone();
         let thread = st.threads.iter().rev().find(|t| {
-            t.parent.is_none() && !t.is_side_chat() && !t.archived && !t.settled && st.project(&t.project).is_some_and(|p| !p.archived)
+            t.parent.is_none() && !t.is_side_chat() && !t.archived && !t.settled && t.snooze.is_none() && st.project(&t.project).is_some_and(|p| !p.archived)
         });
         let project = thread.map(|t| t.project.clone()).or_else(|| st.projects.iter().find(|p| !p.archived).map(|p| p.id.clone()));
         let thread = thread.map(|t| t.id.clone());
@@ -490,6 +492,7 @@ impl App {
             icon_job: None,
             folder_drag: Default::default(),
             move_ask: None,
+            snoozing: Default::default(),
             move_job: None,
             seen_turn,
             zoom: 1.0,
@@ -1034,6 +1037,7 @@ impl App {
         if !self.provider_enabled() {
             return;
         }
+        self.core.wake(&id);
         match self.core.steer(&id, &text) {
             Ok(()) => {
                 self.record_rule_offer(&id, &text);
@@ -1283,6 +1287,7 @@ impl App {
         if query.is_empty() && ui.data(|d| d.get_temp::<bool>(egui::Id::new(sidebar::SETTLED))).unwrap_or(false) {
             threads.extend(list.settled().filter(|t| t.project == project));
         }
+        threads.retain(|t| t.snooze.is_none());
         let len = threads.len();
         if len == 0 {
             return;
@@ -2047,6 +2052,7 @@ impl App {
                     self.toast_usage(text);
                 }
                 self.show_settled_pulls();
+                self.show_woken(focused, notify_enabled);
                 for (thread, text) in self.core.take_steer_notices() {
                     if self.thread.as_deref() == Some(thread.as_str()) {
                         self.toast_as(Tone::Warn, text);
@@ -2124,6 +2130,7 @@ impl App {
             self.toast_usage(text);
         }
         self.show_settled_pulls();
+        self.show_woken(focused, notify_enabled);
         for (thread, text) in self.core.take_steer_notices() {
             if self.thread.as_deref() == Some(thread.as_str()) {
                 self.toast_as(Tone::Warn, text);
