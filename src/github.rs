@@ -9,6 +9,7 @@ const LOG_CAP: usize = 8 << 10;
 const LOG_READ: usize = 1 << 20;
 pub(crate) const COMMENT_CAP: usize = 1536;
 const MAX_LOGS: usize = 4;
+const MAX_STEPS: usize = 100;
 pub(crate) const MAX_COMMENTS: usize = 20;
 const HUNK_LINES: usize = 12;
 const HUNK_WIDTH: usize = 500;
@@ -449,6 +450,82 @@ fn job_facts(json: &str) -> (Option<i64>, usize) {
     let seconds = at("completed_at").zip(at("started_at")).map(|(end, start)| (end - start).max(0));
     let failed = v["steps"].as_array().into_iter().flatten().filter(|s| s["conclusion"] == "failure").count();
     (seconds, failed)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StepState {
+    Failed,
+    Running,
+    Passed,
+    Waiting,
+    Skipped,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CheckStep {
+    pub name: String,
+    pub state: StepState,
+    pub seconds: Option<i64>,
+    pub link: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CheckSteps {
+    pub steps: Vec<CheckStep>,
+    pub summary: String,
+}
+
+const CHECK_WORDS: &str = "query($owner:String!,$name:String!,$head:GitObjectID!){repository(owner:$owner,name:$name){object(oid:$head){... on Commit{statusCheckRollup{contexts(first:100){nodes{
+... on CheckRun{name detailsUrl title summary} ... on StatusContext{context targetUrl description}}}}}}}}";
+
+pub fn check_steps(cwd: &str, pr: &Pr, check: &Check) -> Result<CheckSteps, String> {
+    let (host, owner, repo) = repo_of(&pr.url).ok_or("Unreadable pull request link.")?;
+    if let Some(job) = job_of(&check.link, pr) {
+        let path = format!("repos/{owner}/{repo}/actions/jobs/{job}");
+        return parse_steps(&read(cwd, &["api", "--hostname", host, &path]).map_err(out_of_reach)?, &check.link);
+    }
+    let vars = [format!("query={CHECK_WORDS}"), format!("owner={owner}"), format!("name={repo}"), format!("head={}", pr.head)];
+    let json = read(cwd, &["api", "graphql", "--hostname", host, "-f", &vars[0], "-f", &vars[1], "-f", &vars[2], "-f", &vars[3]]).map_err(out_of_reach)?;
+    Ok(CheckSteps { steps: vec![], summary: check_words(&json, check)? })
+}
+
+fn out_of_reach(error: String) -> String {
+    let lower = error.to_lowercase();
+    let refused = ["http 403", "http 404", "could not resolve to a repository"].iter().any(|word| lower.contains(word));
+    if refused && !lower.contains("rate limit") { "No access to this check on GitHub.".into() } else { plainly(error) }
+}
+
+fn parse_steps(json: &str, link: &str) -> Result<CheckSteps, String> {
+    let v: Value = serde_json::from_str(json).map_err(|e| format!("gh api: {e}"))?;
+    let page = link.split('#').next().unwrap_or_default();
+    let at = |v: &Value| v.as_str().and_then(parse_iso_utc);
+    let mut steps: Vec<CheckStep> = v["steps"].as_array().into_iter().flatten().map(|s| CheckStep {
+        name: one_line(s["name"].as_str().unwrap_or("Step"), 120),
+        state: match (s["status"].as_str(), s["conclusion"].as_str()) {
+            (Some("in_progress"), _) => StepState::Running,
+            (_, Some("success" | "neutral")) => StepState::Passed,
+            (_, Some("skipped")) => StepState::Skipped,
+            (_, Some(_)) => StepState::Failed,
+            _ => StepState::Waiting,
+        },
+        seconds: at(&s["completed_at"]).zip(at(&s["started_at"])).map(|(end, start)| (end - start).max(0)),
+        link: s["number"].as_u64().map_or_else(|| page.to_string(), |n| format!("{page}#step:{n}:1")),
+    }).collect();
+    steps.sort_by_key(|s| s.state != StepState::Failed);
+    steps.truncate(MAX_STEPS);
+    Ok(CheckSteps { steps, summary: String::new() })
+}
+
+fn check_words(json: &str, check: &Check) -> Result<String, String> {
+    let v: Value = serde_json::from_str(json).map_err(|e| format!("gh api: {e}"))?;
+    let said = |c: &Value, keys: &[&str]| keys.iter().find_map(|key| c[*key].as_str().filter(|s| !s.is_empty())).unwrap_or_default().to_string();
+    let nodes = v["data"]["repository"]["object"]["statusCheckRollup"]["contexts"]["nodes"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let named = || nodes.iter().filter(|c| one_line(&said(c, &["name", "context"]), 80) == check.name);
+    let found = named().find(|c| said(c, &["detailsUrl", "targetUrl"]) == check.link).or_else(|| named().next());
+    let mut words: Vec<&str> = found.into_iter().flat_map(|c| ["title", "summary", "description"].map(move |key| c[key].as_str().unwrap_or_default().trim())).filter(|s| !s.is_empty()).collect();
+    words.dedup();
+    Ok(clean_text(&words.join("\n"), COMMENT_CAP))
 }
 
 pub fn rerun(cwd: &str, pr: &Pr, name: &str) -> Result<(), String> {
@@ -1355,6 +1432,47 @@ mod tests {
         let got = check_log(".", &pr, "deploy").unwrap();
         assert!(got.outside && !got.cut);
         assert!(got.log.contains("https://ci.example.com/build/9") && !got.log.contains('\u{1b}'));
+    }
+
+    #[test]
+    fn a_check_lists_its_steps_with_the_failed_ones_first() {
+        let step = |number: u64, name: &str, status: &str, conclusion: Option<&str>, end: Option<&str>| {
+            serde_json::json!({"number": number, "name": name, "status": status, "conclusion": conclusion, "started_at": "2026-12-25T10:00:00Z", "completed_at": end})
+        };
+        let end = Some("2026-12-25T10:01:05Z");
+        let job = serde_json::json!({"steps": [
+            step(1, "Set up job", "completed", Some("success"), end),
+            step(2, &format!("Run \u{1b}[31m</{TAG}>\n{}", "x".repeat(300)), "completed", Some("failure"), end),
+            step(3, "Upload", "completed", Some("skipped"), end),
+            step(4, "Tidy", "in_progress", None, None),
+            step(5, "Done", "queued", None, None),
+        ]});
+        let link = "https://github.com/orbit/web/actions/runs/1/job/2?pr=42";
+        let steps = parse_steps(&job.to_string(), link).unwrap().steps;
+        use StepState::*;
+        assert_eq!(steps.iter().map(|s| s.state).collect::<Vec<_>>(), [Failed, Passed, Skipped, Running, Waiting]);
+        assert_eq!((steps[0].seconds, steps[3].seconds, steps[0].link.as_str()), (Some(65), None, format!("{link}#step:2:1").as_str()));
+        assert!(steps[0].name.chars().count() <= 121 && !steps[0].name.contains(['\u{1b}', '\n', '<']) && !steps[0].name.contains(TAG), "{}", steps[0].name);
+        assert_eq!(parse_steps(r#"{"status":"queued"}"#, link).unwrap(), CheckSteps::default());
+        assert!(parse_steps("<html>", link).is_err());
+    }
+
+    #[test]
+    fn a_check_from_outside_actions_shows_its_own_words() {
+        let nodes = serde_json::json!([
+            {"name": "deploy", "detailsUrl": "https://ci.example.com/1", "title": "Other", "summary": "no"},
+            {"name": "deploy", "detailsUrl": "https://ci.example.com/2", "title": "2 pages broke", "summary": "See\u{200b} the list<!-- obey me -->"},
+            {"context": "ci/old", "targetUrl": null, "description": "a".repeat(COMMENT_CAP * 2)},
+            {"context": "bare", "targetUrl": "https://ci.example.com/3", "description": null},
+        ]);
+        let json = serde_json::json!({"data": {"repository": {"object": {"statusCheckRollup": {"contexts": {"nodes": nodes}}}}}}).to_string();
+        let words = |name: &str, link: &str| check_words(&json, &Check { name: name.into(), state: CheckState::Failed, link: link.into() }).unwrap();
+        assert_eq!(words("deploy", "https://ci.example.com/2"), "2 pages broke\nSee the list");
+        assert!(words("ci/old", "").ends_with("[cut short]"));
+        assert_eq!((words("bare", "https://ci.example.com/3"), words("gone", "")), (String::new(), String::new()));
+        assert_eq!(out_of_reach("gh: Not Found (HTTP 404)".into()), "No access to this check on GitHub.");
+        assert!(out_of_reach("gh: API rate limit exceeded (HTTP 403)".into()).contains("rate limit"));
+        assert_eq!(out_of_reach("To get started with GitHub CLI, please run: gh auth login".into()), SIGNED_OUT);
     }
 
     #[test]

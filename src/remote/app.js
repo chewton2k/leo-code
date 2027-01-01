@@ -342,6 +342,9 @@ const changesOpenFiles = new Map();
 const changesSpacing = new Set();
 const changesOpenLogs = new Set();
 const changesCheckLogs = new Map();
+const checkStepsOpen = new Set();
+const checkStepsRead = new Map();
+const STEPS_AGAIN = 15000;
 let filesData = null;
 let filesThread = "";
 let filesDir = "";
@@ -9997,6 +10000,101 @@ async function ensureCheckLog(name, box, force) {
   }
 }
 
+function took(seconds) {
+  return seconds < 60 ? `${seconds}s` : `${Math.floor(seconds / 60)}m ${seconds % 60}s`;
+}
+
+function stepNodes(data, checkState) {
+  const looks = {
+    failed: ["badCircle", "is-bad", "Failed"],
+    running: ["clockCircle", "is-warn", "Running"],
+    passed: ["okCircle", "is-good", "Passed"],
+    waiting: ["clockCircle", "", "Waiting"],
+    skipped: ["minus", "", "Skipped"],
+  };
+  const line = (url, ic, cls, text, side) => {
+    const href = safeHref(url);
+    const node = el(href ? "a" : "div", "check-step");
+    if (href) {
+      node.href = href;
+      node.target = "_blank";
+      node.rel = "noopener noreferrer";
+    }
+    node.append(icon(ic, "glyph " + cls), el("span", "check-step-name", text));
+    if (side) node.append(el("span", "check-state", side));
+    return node;
+  };
+  const steps = Array.isArray(data.steps) ? data.steps : [];
+  const nodes = steps.map((step) => {
+    const [ic, cls, word] = looks[step.state] || looks.waiting;
+    const timed = (step.state === "failed" || step.state === "passed") && Number.isFinite(step.seconds);
+    return line(step.url, ic, cls, step.name, timed ? took(step.seconds) : word);
+  });
+  if (!steps.length) nodes.push(el("p", "check-words", data.summary || (checkState === "pending" ? "No steps yet" : "No details")));
+  if (safeHref(data.url)) nodes.push(line(data.url, "globe", "", data.onGithub ? "Open on GitHub" : "Open check", ""));
+  return nodes;
+}
+
+function checkSteps(check, at, number) {
+  const thread = current;
+  const key = [thread, number, at, check.name, check.state].join("\n");
+  const place = [thread, number, at, check.name].join("\n");
+  const box = el("div", "check-steps");
+  let timer = 0;
+  const fill = () => {
+    const state = checkStepsRead.get(key);
+    if (state?.data) return box.replaceChildren(...stepNodes(state.data, check.state));
+    if (state?.error) return box.replaceChildren(el("p", "check-words", state.error), button("Retry", "check-log-retry", () => load(true)));
+    return box.replaceChildren(loadingBlock(...["82%", "64%", "73%"].map((width) => loadingLine(width))));
+  };
+  const load = async (retry) => {
+    const old = checkStepsRead.get(key);
+    const due = !old || retry || (old.data && check.state === "pending" && Date.now() - old.at >= STEPS_AGAIN);
+    if (due && !old?.loading) {
+      const reading = { ...old, error: "", loading: true };
+      checkStepsRead.set(key, reading);
+      fill();
+      try {
+        const query = `number=${number}&name=${encodeURIComponent(check.name)}&state=${check.state}&at=${at}`;
+        reading.data = await apiAction(`/api/threads/${thread}/pr/check-steps?${query}`, undefined, 60000);
+      } catch (error) {
+        if (error?.status === 401) return signedOut();
+        if (!reading.data) reading.error = error?.message || "Could not read the steps.";
+      }
+      reading.loading = false;
+      reading.at = Date.now();
+      for (const node of content.querySelectorAll(".check-steps")) {
+        if (node.dataset.key === key) node.refill();
+      }
+    }
+    clearTimeout(timer);
+    if (check.state === "pending") timer = setTimeout(() => box.isConnected && checkStepsOpen.has(place) && load(false), STEPS_AGAIN);
+  };
+  box.dataset.key = key;
+  box.refill = fill;
+  fill();
+  if (checkStepsOpen.has(place)) load(false);
+  return { box, open: checkStepsOpen.has(place), set: (next) => {
+    if (!next) return checkStepsOpen.delete(place);
+    checkStepsOpen.add(place);
+    return load(false);
+  } };
+}
+
+function checkFold(check, at, number, cls, parts) {
+  const steps = checkSteps(check, at, number);
+  const turn = icon("chevronDown", "row-chevron fold-turn" + (steps.open ? " is-open" : ""));
+  const fold = makeFold(steps.open, steps.box);
+  const row = button("", cls, () => {
+    const next = row.getAttribute("aria-expanded") !== "true";
+    toggleFold(row, fold, turn, next);
+    steps.set(next);
+  });
+  row.setAttribute("aria-expanded", String(steps.open));
+  row.append(...parts, turn);
+  return [row, fold];
+}
+
 function showChanges(data) {
   changesData = data;
   viewCache.set("changes:" + current, data);
@@ -10099,9 +10197,10 @@ function showChanges(data) {
           ckRow.append(icon(icName, "glyph " + icCls), ckLabel, ckTurn);
 
           const list = el("div", "checks-list");
-          for (const check of pr.checks) {
+          for (const [at, check] of pr.checks.entries()) {
             const [ci, cc] = checkVisual(check.state);
             if (check.state === "failed") {
+              const steps = checkSteps(check, at, pr.number);
               const isLogOpen = changesOpenLogs.has(check.name);
               const wrap = el("div", "check-item-wrap");
               const btn = button("", "check-item check-btn is-failed", () => {
@@ -10109,25 +10208,28 @@ function showChanges(data) {
                 if (next) changesOpenLogs.add(check.name);
                 else changesOpenLogs.delete(check.name);
                 toggleFold(btn, logFold, logTurn, next);
+                steps.set(next);
                 if (next) ensureCheckLog(check.name, logBox, false);
               });
               btn.setAttribute("aria-expanded", String(isLogOpen));
               const textWrap = el("span", "check-label-wrap");
-              textWrap.append(el("span", "check-name", check.name), el("span", "check-state", "Failed · tap for log"));
+              textWrap.append(el("span", "check-name", check.name), el("span", "check-state", "Failed · tap for steps and log"));
               const logTurn = icon("chevronDown", "row-chevron fold-turn" + (isLogOpen ? " is-open" : ""));
               btn.append(icon(ci, "glyph " + cc), textWrap, logTurn);
               const logBox = el("div", "check-log");
               logBox.dataset.checkLog = check.name;
               if (isLogOpen) renderCheckLogContent(logBox, check.name);
-              const logFold = makeFold(isLogOpen, logBox);
+              const inside = el("div", "check-inside");
+              inside.append(steps.box, logBox);
+              const logFold = makeFold(isLogOpen, inside);
               wrap.append(btn, logFold);
               list.append(wrap);
             } else {
-              const item = el("div", "check-item");
               const textWrap = el("span", "check-label-wrap");
               textWrap.append(el("span", "check-name", check.name), el("span", "check-state", check.state === "pending" ? "Pending" : "Passed"));
-              item.append(icon(ci, "glyph " + cc), textWrap);
-              list.append(item);
+              const wrap = el("div", "check-item-wrap");
+              wrap.append(...checkFold(check, at, pr.number, "check-item check-open", [icon(ci, "glyph " + cc), textWrap]));
+              list.append(wrap);
             }
           }
           const ckFold = makeFold(changesChecksOpen, list);
@@ -11639,12 +11741,10 @@ function pullChecks(pull) {
   const checks = el("section", "block");
   checks.append(sectionLabel("Checks"));
   const list = el("div", "group flat");
-  for (const check of pull.checks || []) {
+  for (const [at, check] of (pull.checks || []).entries()) {
     const [name, tone] = checkVisual(check.state);
-    const row = el("div", "row");
     const status = check.state === "pending" ? "Running" : check.state === "failed" ? "Failed" : "Passed";
-    row.append(icon(name, "glyph " + tone), el("span", "name", check.name), el("span", "meta " + tone, status));
-    list.append(row);
+    list.append(...checkFold(check, at, pull.number, "row", [icon(name, "glyph " + tone), el("span", "name", check.name), el("span", "meta " + tone, status)]));
   }
   if (!list.childElementCount) list.append(el("p", "hint", "No checks reported."));
   checks.append(list);
@@ -12468,6 +12568,8 @@ function signedOut(reason) {
   syncReviewBar(null);
   changesOpenLogs.clear();
   changesCheckLogs.clear();
+  checkStepsOpen.clear();
+  checkStepsRead.clear();
   filesData = null;
   fileData = null;
   pullsData = null;

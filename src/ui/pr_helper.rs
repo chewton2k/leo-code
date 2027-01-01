@@ -7,7 +7,7 @@ use activity::{heading, row_heading, row_note};
 use details::take;
 use egui::AtomExt as _;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use blockers::{Fixes, people_menu, reviewing, start_fix};
+use blockers::{Fixes, Steps, people_menu, reviewing, start_fix};
 pub(super) use blockers::{PullAct, spin};
 use views::{IssueView, Sub, branch_thread, check_mark, fix_retry, merge_fix_warning};
 
@@ -137,6 +137,7 @@ struct Detail {
     updating: Option<(String, Instant)>,
     hurry: Option<Instant>,
     rerun: Option<(String, Job<Result<(), String>>)>,
+    check_steps: Steps,
     check_logs_head: Option<String>,
     check_logs: HashMap<String, Result<CheckLog, String>>,
     check_log_jobs: HashMap<String, Job<Result<CheckLog, String>>>,
@@ -1283,6 +1284,7 @@ impl Detail {
                 self.merged_files.clear();
                 self.check_logs.clear();
                 self.check_log_jobs.clear();
+                self.check_steps.forget();
                 self.check_logs_head = None;
             }
             Some(Menu::Comment) => (self.tab, self.asking, self.focus_box) = (DetailTab::Summary, false, true),
@@ -3390,6 +3392,10 @@ mod tests {
         ctx.all_styles_mut(|s| s.animation_time = 0.0);
         let target = Target { project: project.clone(), cwd: dir.0.to_string_lossy().into_owned(), thread: None };
         let mut detail = Detail::default();
+        let lint = crate::git::Check { name: "lint".into(), state: CheckState::Passed, link: "https://github.com/team/repo/actions/lint".into() };
+        let step = |name: &str, state, link: &str| github::CheckStep { name: name.into(), state, seconds: Some(72), link: link.into() };
+        let found = github::CheckSteps { steps: vec![step("cargo clippy", github::StepState::Passed, "https://github.com/team/repo/actions/lint#step:3:1"), step("Upload", github::StepState::Skipped, "")], ..Default::default() };
+        detail.check_steps.read.insert(Steps::key(&lint), (Instant::now(), Ok(found)));
         let frame = |app: &mut App, info: &PullInfo, events: Vec<egui::Event>| {
             let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(350.0, 900.0))), events, ..Default::default() };
             let out = ctx.run_ui(input, |ui| {
@@ -3425,8 +3431,15 @@ mod tests {
         info.pr.comments = vec![said(7, "maya"), said(8, "theo")];
         let (tests, _) = click(&mut app, &info, "Tests");
         has(&tests, &["Fix all", "2 comments", "3 behind", "Approval", "Tests failed", "1 of 2", "test", "lint"], &["Merge", "Push"]);
-        let (_, opened) = click(&mut app, &info, "lint");
-        assert!(matches!(opened.as_slice(), [egui::OutputCommand::OpenUrl(url)] if url.url == "https://github.com/team/repo/actions/lint"), "{opened:?}");
+        has(&tests, &[], &["cargo clippy", "Open on GitHub"]);
+        let (steps, opened) = click(&mut app, &info, "lint");
+        has(&steps, &["Fix all", "cargo clippy", "1m 12s", "Upload", "Skipped", "Open on GitHub"], &["Loading"]);
+        assert!(opened.is_empty(), "{opened:?}");
+        for (word, page) in [("cargo clippy", "https://github.com/team/repo/actions/lint#step:3:1"), ("Open on GitHub", "https://github.com/team/repo/actions/lint")] {
+            let (_, opened) = click(&mut app, &info, word);
+            assert!(matches!(opened.as_slice(), [egui::OutputCommand::OpenUrl(url)] if url.url == page), "{opened:?}");
+        }
+        has(&click(&mut app, &info, "lint").0, &["lint"], &["cargo clippy"]);
         click(&mut app, &info, "Tests");
         has(&click(&mut app, &info, "2 comments").0, &["2 comments open", "maya, theo", "Fix both"], &["Tests failed"]);
         click(&mut app, &info, "2 comments");
