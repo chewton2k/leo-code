@@ -139,17 +139,19 @@ fn status(t: &Thread) -> (&'static str, Color32) {
     }
 }
 
+fn opening(text: &str, cap: usize) -> String {
+    let Some((end, _)) = text.char_indices().nth(cap) else { return text.to_string() };
+    match text[..end].trim_end().rfind('\n') {
+        Some(line) => format!("{}\n\n…", text[..line].trim_end()),
+        None => format!("{}…", &text[..end]),
+    }
+}
+
 fn attempts(st: &State, pair: &str) -> Vec<Attempt> {
     st.threads.iter().filter(|t| !t.archived && t.pair.as_deref() == Some(pair)).map(|t| {
         let (status, color) = status(t);
         let say = match &t.final_text {
-            Some(text) if !t.busy() => {
-                let mut start: String = text.chars().take(400).collect();
-                if start.len() < text.len() {
-                    start.push('…');
-                }
-                start
-            }
+            Some(text) if !t.busy() => opening(text, 600),
             _ => agents::activity(t),
         };
         let dirs = t.cwd.clone().filter(|_| !t.worktree_pending).and_then(|cwd| Some((st.project(&t.project)?.path.clone(), cwd)));
@@ -195,7 +197,7 @@ fn totals(files: &[FileChange]) -> (usize, usize) {
     (files.iter().map(|f| f.added).sum(), files.iter().map(|f| f.removed).sum())
 }
 
-fn attempt_column(ui: &mut Ui, a: &Attempt, changes: Option<&Result<Vec<FileChange>, String>>, picked: Option<&String>, keeping: bool, action: &mut Option<Action>) {
+fn attempt_column(ui: &mut Ui, md: &mut egui_commonmark::CommonMarkCache, a: &Attempt, changes: Option<&Result<Vec<FileChange>, String>>, picked: Option<&String>, keeping: bool, action: &mut Option<Action>) {
     ui.set_width(ui.available_width());
     ui.spacing_mut().item_spacing = egui::vec2(8.0, 10.0);
     ui.horizontal(|ui| {
@@ -211,10 +213,10 @@ fn attempt_column(ui: &mut Ui, a: &Attempt, changes: Option<&Result<Vec<FileChan
     });
     let files = changes.and_then(|c| c.as_ref().ok()).map_or(&[][..], Vec::as_slice);
     if let Some(Err(error)) = changes {
-        ui.add(egui::Label::new(RichText::new(error).size(12.0).color(p().bad)).wrap());
+        ui.with_layout(Layout::top_down(Align::Min), |ui| ui.add(egui::Label::new(RichText::new(error).size(12.0).color(p().bad)).wrap()));
     }
     if !a.say.is_empty() {
-        ui.add(egui::Label::new(RichText::new(&a.say).size(13.0).color(p().muted)).wrap());
+        ui.with_layout(Layout::top_down(Align::Min), |ui| super::pr_helper::rich(ui, md, &format!("attempt-{}", a.id), &a.say));
     }
     let shown = picked.and_then(|path| files.iter().find(|f| f.path == *path)).or_else(|| files.first());
     if !files.is_empty() {
@@ -471,8 +473,8 @@ impl App {
         ui.painter().hline(ui.max_rect().x_range(), top, Stroke::new(1.0, p().line));
         egui::ScrollArea::vertical().id_salt(("compare", &compare.pair)).auto_shrink(false).show(ui, |ui| {
             Frame::new().inner_margin(Margin::symmetric(24, 16)).show(ui, |ui| {
-                let column = |ui: &mut Ui, a: &Attempt, action: &mut Option<Action>| {
-                    ui.push_id(&a.id, |ui| attempt_column(ui, a, compare.changes.get(&a.id), compare.selected.get(&a.id), keeping, action));
+                let mut column = |ui: &mut Ui, a: &Attempt, action: &mut Option<Action>| {
+                    ui.push_id(&a.id, |ui| attempt_column(ui, &mut self.side_md, a, compare.changes.get(&a.id), compare.selected.get(&a.id), keeping, action));
                 };
                 if ui.available_width() >= 620.0 {
                     ui.scope(|ui| {
@@ -582,6 +584,13 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_long_answer_is_cut_between_lines() {
+        assert_eq!(opening("short", 10), "short");
+        assert_eq!(opening("one\n\n[two](/a/long/path)", 12), "one\n\n…");
+        assert_eq!(opening("naïve words", 4), "naïv…");
+    }
 
     #[test]
     fn a_pair_has_one_page_until_one_of_its_threads_is_opened() {

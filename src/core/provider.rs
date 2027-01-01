@@ -58,6 +58,13 @@ impl Core {
     }
 
     pub(super) fn send_turn(self: &Arc<Self>, provider: Provider, thread: &str, turn: u64, text: &str, images: &[String], compact: bool) -> Result<(), String> {
+        let dir = {
+            let st = self.lock();
+            st.thread(thread).map(|t| thread_dir(&st, t)).unwrap_or_default()
+        };
+        if !dir.is_empty() && !std::path::Path::new(&dir).is_dir() {
+            return Err(format!("This thread's folder is missing: {dir}. Put it back, then try again."));
+        }
         let images = &images.iter().map(|path| shrunk(self.store.dir(), path).unwrap_or_else(|| path.clone())).collect::<Vec<_>>();
         match provider {
             Provider::Claude => claude::send(self, thread, turn, text, images),

@@ -2022,6 +2022,9 @@ impl App {
             let (cwd, thread, core) = (path.clone(), self.git_thread.clone().filter(|_| !all), self.core.clone());
             let project = self.git_project_id();
             self.changes_job = Some((path, spawn_job(ctx, move || {
+                if !Path::new(&cwd).is_dir() {
+                    return Err("This folder is missing. Changes show once it is back.".into());
+                }
                 if let Some(project) = project {
                     core.load_viewed(&project);
                 }

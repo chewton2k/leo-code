@@ -7208,6 +7208,21 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_turn_in_a_missing_folder_says_so_for_every_provider() {
+        let dir = TestDir::new();
+        let core = Core::new(crate::store::Store::open(dir.0.join("data")), || {});
+        let gone = dir.0.join("gone");
+        std::fs::create_dir_all(&gone).unwrap();
+        let project = core.open_project(&gone.to_string_lossy());
+        std::fs::remove_dir(&gone).unwrap();
+        for provider in Provider::ALL {
+            let id = core.new_thread(&project, provider, "default", None);
+            let why = core.send_turn(provider, &id, 1, "hi", &[], false).unwrap_err();
+            assert!(why.contains("folder is missing"), "{why}");
+        }
+    }
+
+    #[test]
     fn thread_dir_prefers_the_cwd_override() {
         let dir = TestDir::new();
         let (core, id) = thread(&dir);
