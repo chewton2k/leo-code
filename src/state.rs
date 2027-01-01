@@ -1315,6 +1315,8 @@ pub struct State {
     pub settings: Settings,
     #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
     pub folds: std::collections::HashMap<String, bool>,
+    #[serde(default, skip_serializing_if = "std::collections::HashSet::is_empty")]
+    pub folded: std::collections::HashSet<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub schedules: Vec<Schedule>,
     /// Codex models as (id, display name), from the app-server's `model/list`; kept so the

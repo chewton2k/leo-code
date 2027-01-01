@@ -5,7 +5,6 @@ pub(super) const FILTER: &str = "sidebar-filter";
 pub(super) const SETTLED: &str = "sidebar-settled";
 const RENAME: &str = "sidebar-rename";
 pub(super) const DELETE: &str = "sidebar-delete";
-const COLLAPSED: &str = "sidebar-collapsed";
 const PROJECT_RENAME: &str = "sidebar-project-rename";
 pub(super) const REMOVE: &str = "sidebar-remove-project";
 pub(super) const FILTER_EDIT: &str = "sidebar-filter-edit";
@@ -546,7 +545,7 @@ impl App {
         if let Some(at) = digit {
             if self.sidebar_hidden && self.jump.rows.is_empty() {
                 let list = self.sidebar_list();
-                let folded = ctx.data(|d| d.get_temp::<HashSet<String>>(egui::Id::new(COLLAPSED))).unwrap_or_default();
+                let folded = self.core.lock().folded.clone();
                 self.jump.rows = self.rows(&list, self.bar.as_deref(), "", &folded).open().iter().take(9).map(|t| t.id.clone()).collect();
             }
             if let Some(id) = self.jump.rows.get(at).cloned() {
@@ -740,6 +739,14 @@ impl App {
         self.bar_follows = now;
         if same {
             return;
+        }
+        if self.thread.is_some()
+            && let Some(id) = self.project.as_deref()
+        {
+            let mut folded = self.core.lock().folded.clone();
+            if folded.remove(id) | folded.remove(list.main_of(id)) {
+                self.core.set_folded(folded);
+            }
         }
         let main = self.project.as_deref().filter(|id| list.projects.iter().any(|p| p.id == *id && !p.archived)).map(|id| list.main_of(id));
         if self.bar.is_some() && main.is_some() && self.bar.as_deref() != main {
@@ -955,8 +962,8 @@ impl App {
         let listed = self.sidebar_list();
         let threads = &listed.threads;
         let filtering = !filter.is_empty();
-        let collapsed_id = egui::Id::new(COLLAPSED);
-        let mut collapsed = ui.data(|data| data.get_temp::<HashSet<String>>(collapsed_id)).unwrap_or_default();
+        let saved = self.core.lock().folded.clone();
+        let mut collapsed = saved.clone();
         let sections = self.rows(&listed, self.bar.as_deref(), &filter, &collapsed);
         if filtering {
             let remote_hits = if self.bar.is_none() && self.has_linked_macs() { self.remote_palette_threads(&filter).len() } else { 0 };
@@ -994,6 +1001,9 @@ impl App {
                     self.captain_rows(ui, &listed.captains(), threads);
                     ui.add_space(6.0);
                 }
+                if !filtering && !one && sections.list.len() > 1 {
+                    self.projects_heading(ui, &sections.list, &mut collapsed);
+                }
                 for (i, section) in sections.list.iter().enumerate() {
                     if i > 0 {
                         ui.add_space(8.0);
@@ -1019,7 +1029,9 @@ impl App {
                 });
             }
         }
-        ui.data_mut(|data| data.insert_temp(collapsed_id, collapsed));
+        if collapsed != saved {
+            self.core.set_folded(collapsed);
+        }
         if let Some(id) = ui.data(|data| data.get_temp::<String>(delete_id)) {
             if let Some(t) = threads.iter().find(|t| t.id == id) {
                 let body = {
@@ -1087,6 +1099,28 @@ impl App {
             (hit(main) || !repos.is_empty()).then(|| section(main, false, repos))
         }).collect();
         Sections { list: sections, matches: visible.len() }
+    }
+
+    fn projects_heading(&mut self, ui: &mut Ui, sections: &[Section], collapsed: &mut HashSet<String>) {
+        let all = sections.iter().all(|s| s.folded);
+        let (glyph, label) = if all { (icon::ARROWS_OUT_LINE_VERTICAL, "Open all") } else { (icon::ARROWS_IN_LINE_VERTICAL, "Fold all") };
+        ui.horizontal(|ui| {
+            ui.add_space(8.0);
+            ui.label(RichText::new("Projects").size(12.0).color(p().faint));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let button = toggle_button(ui, glyph, label, "", false);
+                self.hot.insert("fold-all", button.rect);
+                if button.clicked() {
+                    for section in sections {
+                        if all {
+                            collapsed.remove(&section.project.id);
+                        } else {
+                            collapsed.insert(section.project.id.clone());
+                        }
+                    }
+                }
+            });
+        });
     }
 
     fn project_section(&mut self, ui: &mut Ui, section: &Section, list: &SidebarList, filtering: bool, collapsed: &mut HashSet<String>) {
@@ -2038,6 +2072,34 @@ mod tests {
         egui::Popup::open_id(&stage.ctx, egui::Id::new("model-menu"));
         stage.frame(cmd, vec![digit(Key::Num3)]);
         assert_eq!(stage.app.thread.as_ref(), Some(&ids[0]), "an open menu keeps its own numbers");
+    }
+
+    #[test]
+    fn one_click_folds_every_project_and_a_restart_keeps_them_folded() {
+        let mut stage = Stage::new();
+        let (campus, notes) = (stage.project("campus"), stage.project("notes"));
+        let id = stage.thread(&campus, "One");
+        stage.thread(&notes, "Two");
+        assert_eq!(stage.titles().len(), 2);
+        let click = |stage: &mut Stage| {
+            let at = stage.app.hot["fold-all"].center();
+            let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+            stage.frame(Default::default(), vec![egui::Event::PointerMoved(at), button(true)]);
+            stage.frame(Default::default(), vec![button(false)]);
+        };
+        stage.core.set_folded([notes.clone()].into());
+        click(&mut stage);
+        assert!(stage.titles().is_empty(), "a mixed list folds");
+        let saved = serde_json::to_string(&*stage.core.lock()).unwrap();
+        let again: State = serde_json::from_str(&saved).unwrap();
+        assert_eq!(again.folded, [campus.clone(), notes.clone()].into());
+
+        stage.app.open_thread(campus, id);
+        assert_eq!(stage.titles(), ["One"], "opening a thread opens its project");
+        click(&mut stage);
+        assert!(stage.titles().is_empty(), "the open thread's project folds too");
+        click(&mut stage);
+        assert_eq!(stage.titles().len(), 2);
     }
 
     #[test]

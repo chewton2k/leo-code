@@ -3326,6 +3326,7 @@ impl Core {
         self.update(|st| {
             st.schedules.retain(|s| !gone.contains(&s.project));
             st.threads.retain(|t| !gone.contains(&t.project));
+            st.folded.retain(|id| !gone.contains(id));
             let found_again = st.project(project).is_some_and(|p| p.parent.is_some() && !st.may_leave(p));
             let inside = |p: &Project| p.id == project && found_again;
             st.projects.retain(|p| !gone.contains(&p.id) || inside(p));
@@ -3707,6 +3708,14 @@ impl Core {
     pub fn save_folds(&self, folds: &HashMap<String, bool>) {
         self.update(|st| {
             st.folds.clone_from(folds);
+            self.store.save_meta(st);
+        });
+    }
+
+    pub fn set_folded(&self, mut folded: HashSet<String>) {
+        self.update(|st| {
+            folded.retain(|id| st.project(id).is_some());
+            st.folded = folded;
             self.store.save_meta(st);
         });
     }
