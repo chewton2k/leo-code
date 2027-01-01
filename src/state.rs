@@ -170,6 +170,20 @@ impl State {
     }
 }
 
+pub const COMPACTED: &str = "Context compacted";
+
+pub fn compacted_notice(text: &str) -> bool {
+    text.starts_with(COMPACTED) || text == "Compacted the earlier conversation" || text.starts_with("Compacted ") && text.ends_with(" tokens")
+}
+
+fn short_tokens(n: u64) -> String {
+    match n {
+        0..1000 => n.to_string(),
+        1000..999_500 => format!("{}K", (n + 500) / 1000),
+        _ => format!("{:.1}M", n as f64 / 1e6),
+    }
+}
+
 pub fn effort_label(effort: &str) -> String {
     match effort {
         "xhigh" => "XHigh".into(),
@@ -687,6 +701,8 @@ pub struct AgentContext {
     pub collapses: Vec<Collapse>,
     #[serde(skip)]
     pub rebuilding: usize,
+    #[serde(skip)]
+    pub compacted_from: u64,
     #[serde(skip)]
     pub warned: bool,
     #[serde(skip)]
@@ -1209,6 +1225,29 @@ impl Thread {
         self.context.collapses.clear();
         self.context.rebuilding = 0;
         self.context_tokens = 0;
+    }
+
+    pub(crate) fn compacted(&mut self, before: Option<u64>, after: Option<u64>) {
+        let before = before.unwrap_or(self.context_tokens);
+        self.reset_context();
+        self.items.push(Item::new(Kind::Notice, COMPACTED));
+        self.context.compacted_from = before;
+        if let Some(after) = after {
+            self.measure_context(after);
+        }
+    }
+
+    pub(crate) fn measure_context(&mut self, tokens: u64) {
+        self.context_tokens = tokens;
+        if tokens == 0 {
+            return;
+        }
+        let before = std::mem::take(&mut self.context.compacted_from);
+        if before > tokens
+            && let Some(row) = self.items.iter_mut().rev().find(|i| i.kind == Kind::Notice && i.text == COMPACTED)
+        {
+            row.text = format!("{COMPACTED} {} → {} tokens", short_tokens(before), short_tokens(tokens));
+        }
     }
 
     /// Queue a message with its images, keeping `queue_images` aligned with `queue`.

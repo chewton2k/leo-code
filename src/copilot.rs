@@ -19,7 +19,6 @@ use crate::usage_log::{Row, Tokens};
 pub const EXHAUSTED: &str = "Monthly Copilot usage limit reached";
 const UNATTENDED_HINT: &str = " To let it go on, turn on Unattended use under GitHub Copilot in Settings.";
 const WAIT: Duration = Duration::from_secs(30);
-const COMPACTED: &str = "Compacted the earlier conversation";
 const COMPACT_LIMIT: Duration = Duration::from_secs(600);
 const DENIED: &str = "Denied by leo's tool gate";
 const TOOLS: [&str; 7] = ["view", "skill", "edit", "create", "bash", "ask_user", "exit_plan_mode"];
@@ -1169,7 +1168,7 @@ fn event(store: &crate::store::Store, t: &mut Thread, servers: &[String], kind: 
         }
         "session.usage_info" => {
             t.context_window = d["tokenLimit"].as_u64().filter(|n| *n > 0).ok_or("Copilot session.usage_info missing tokenLimit")?;
-            t.context_tokens = d["currentTokens"].as_u64().ok_or("Copilot session.usage_info missing currentTokens")?;
+            t.measure_context(d["currentTokens"].as_u64().ok_or("Copilot session.usage_info missing currentTokens")?);
         }
         "tool.execution_start" => {
             let name = required("toolName")?;
@@ -1228,8 +1227,7 @@ fn event(store: &crate::store::Store, t: &mut Thread, servers: &[String], kind: 
             return Err("Copilot changed a pinned model without approval".into());
         }
         "session.compaction_complete" if d["success"] == true => {
-            t.reset_context();
-            t.items.push(Item::new(Kind::Notice, COMPACTED));
+            t.compacted(d["preCompactionTokens"].as_u64(), d["postCompactionTokens"].as_u64());
         }
         "session.auto_tier_switch_failed" => return Err(format!("Copilot Auto tier switch failed ({})", d["reason"])),
         _ => {}
@@ -1248,12 +1246,10 @@ impl Host {
             return Err("Copilot could not compact".into());
         }
         self.core.edit_turn(&self.id, self.turn, |t| {
-            t.reset_context();
+            t.compacted(None, done.context_window.as_ref().map(|now| now.current_tokens.max(0) as u64));
             if let Some(now) = &done.context_window {
-                t.context_tokens = now.current_tokens.max(0) as u64;
                 t.context_window = now.token_limit.max(0) as u64;
             }
-            t.items.push(Item::new(Kind::Notice, COMPACTED));
         });
         let _ = timeout(Duration::from_secs(3), session.disconnect()).await;
         Ok(())
@@ -2016,9 +2012,11 @@ pub(crate) mod tests {
             assert!(t.item_mut("empty").is_none());
             assert!(event(&h.core.store, t, &[], "assistant.message", &json!({})).is_err());
             event(&h.core.store, t, &[], "session.compaction_complete", &json!({"success":false})).unwrap();
-            assert!(!t.items.iter().any(|i| i.text == COMPACTED));
+            assert!(!t.items.iter().any(|i| i.text == crate::state::COMPACTED));
             event(&h.core.store, t, &[], "session.compaction_complete", &json!({"success":true})).unwrap();
-            assert_eq!(t.items.last().unwrap().text, COMPACTED);
+            assert_eq!(t.items.last().unwrap().text, crate::state::COMPACTED);
+            event(&h.core.store, t, &[], "session.compaction_complete", &json!({"success":true,"preCompactionTokens":1_240_000,"postCompactionTokens":99_400})).unwrap();
+            assert_eq!((t.items.last().unwrap().text.as_str(), t.context_tokens), ("Context compacted 1.2M → 99K tokens", 99_400));
         });
     }
 

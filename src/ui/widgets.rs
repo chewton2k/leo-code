@@ -117,6 +117,11 @@ pub fn repaint_in(ctx: &egui::Context, after: Duration) {
     ctx.request_repaint_after(after + EGUI_TAKES_OFF);
 }
 
+pub fn wake(ctx: &egui::Context) {
+    let away = ctx.input_for(egui::ViewportId::ROOT, |i| i.viewport().focused == Some(false));
+    repaint_in(ctx, Duration::from_millis(if away { 100 } else { 33 }));
+}
+
 /// Opacity of a breathing mark: 0.45 to 1 and back, 1.6 s each way. Asks for repaints, so call it only while something is busy.
 pub fn breathe(ctx: &egui::Context) -> f32 {
     if ctx.global_style().animation_time == 0.0 {
@@ -1650,6 +1655,23 @@ mod tests {
             let waits = frame(&mut |ctx| repaint_in(ctx, after));
             assert!(waits.abs_diff(after) < Duration::from_micros(1), "{waits:?}");
             assert_eq!(frame(&mut |_| {}), Duration::MAX);
+        }
+    }
+
+    #[test]
+    fn work_redraws_less_often_while_another_app_is_in_front() {
+        for (focused, wait) in [(Some(true), 33), (None, 33), (Some(false), 100)] {
+            let ctx = egui::Context::default();
+            let frame = |draw: &mut dyn FnMut(&egui::Context)| {
+                let mut input = egui::RawInput::default();
+                input.viewports.entry(egui::ViewportId::ROOT).or_default().focused = focused;
+                ctx.run_ui(input, |ui| draw(ui.ctx())).viewport_output[&egui::ViewportId::ROOT].repaint_delay
+            };
+            for _ in 0..3 {
+                frame(&mut |_| {});
+            }
+            let waits = frame(&mut |ctx| wake(ctx));
+            assert!(waits.abs_diff(Duration::from_millis(wait)) < Duration::from_micros(1), "{focused:?} {waits:?}");
         }
     }
 

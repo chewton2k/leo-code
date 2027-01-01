@@ -521,10 +521,7 @@ pub fn compact(core: &Arc<Core>, id: &str, number: u64) -> Result<(), String> {
     srv.compacting.lock().unwrap().remove(&codex_id);
     done?;
     // Codex does not report the new size; the next turn's usage sets it.
-    core.edit_turn(id, number, |t| {
-        t.reset_context();
-        t.items.push(Item::new(Kind::Notice, "Compacted the earlier conversation"));
-    });
+    core.edit_turn(id, number, |t| t.compacted(None, None));
     core.end_turn(id, number, TurnEnd::Completed(None));
     Ok(())
 }
@@ -1595,7 +1592,7 @@ fn apply(core: &Arc<Core>, srv: &Server, id: &str, number: u64, ev: Ev) {
             core.note_pictures(id, number, &item_id, &output, None);
             edited
         }
-        Ev::Compacted => core.edit_turn(id, number, Thread::reset_context),
+        Ev::Compacted => core.edit_turn(id, number, |t| t.compacted(None, None)),
         Ev::Edited(paths) => {
             if !paths.is_empty() {
                 core.record_touched(id, number, &paths);
@@ -1609,7 +1606,7 @@ fn apply(core: &Arc<Core>, srv: &Server, id: &str, number: u64, ev: Ev) {
                     t.context_window = w;
                 }
                 if let Some(tokens) = context {
-                    t.context_tokens = tokens;
+                    t.measure_context(tokens);
                 }
             });
             core.warn_context(id, number);
@@ -2460,6 +2457,31 @@ mod tests {
         let t = st.thread(&id).unwrap();
         assert_eq!((t.usage.input, t.usage.cached, t.usage.output), (100, 20, 30));
         assert_eq!((t.context_tokens, t.context_window), (33, 128_000));
+    }
+
+    #[test]
+    fn a_compaction_codex_starts_itself_shows_the_size_before_and_after() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        let (srv, _reader) = fake_server();
+        bound_turn(&core, &srv, &id);
+        let used = |tokens: u64| {
+            json!({"method": "thread/tokenUsage/updated", "params": {"threadId": "s", "turnId": "r", "tokenUsage": {
+                "total": {"totalTokens": tokens, "inputTokens": tokens, "cachedInputTokens": 0, "outputTokens": 0},
+                "last": {"totalTokens": tokens, "inputTokens": tokens, "cachedInputTokens": 0, "outputTokens": 0},
+                "modelContextWindow": 400_000,
+            }}})
+        };
+        let notices = |core: &Core| {
+            let st = core.lock();
+            st.thread(&id).unwrap().items.iter().filter(|i| i.kind == Kind::Notice).map(|i| i.text.clone()).collect::<Vec<_>>()
+        };
+        dispatch(&core, &srv, &used(377_000));
+        dispatch(&core, &srv, &json!({"method": "item/completed", "params": {"threadId": "s", "turnId": "r", "item": {"type": "contextCompaction", "id": "c"}}}));
+        assert_eq!(notices(&core), ["Context compacted"]);
+        dispatch(&core, &srv, &used(99_000));
+        dispatch(&core, &srv, &used(120_000));
+        assert_eq!(notices(&core), ["Context compacted 377K \u{2192} 99K tokens"]);
     }
 
     #[test]

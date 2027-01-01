@@ -2379,6 +2379,16 @@ pre code {
   line-height: 1.45;
 }
 
+.compacted {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 4px 2px;
+  color: var(--muted);
+  font-size: 14px;
+  line-height: 1.45;
+}
+
 /* Quiet full-width tool step rows */
 
 .tool-group,

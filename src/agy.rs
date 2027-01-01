@@ -958,10 +958,7 @@ fn finish(core: &Arc<Core>, id: &str, p: &AgyProc, turn: u64, reply: Reply) {
                     TurnEnd::Failed(refused(&warning, &core.lock().agy_limits, crate::core::unix_now()))
                 }
                 None if compacting => {
-                    core.edit_turn(id, turn, |t| {
-                        t.reset_context();
-                        t.items.push(Item::new(Kind::Notice, "Compacted the earlier conversation"));
-                    });
+                    core.edit_turn(id, turn, |t| t.compacted(None, None));
                     TurnEnd::Completed(None)
                 }
                 None => TurnEnd::Completed(said),
@@ -1080,7 +1077,7 @@ fn update(core: &Arc<Core>, id: &str, p: &Arc<AgyProc>, u: &Value) {
             };
             core.edit_turn(id, turn, |t| {
                 if let Some(size) = u["used"].as_u64().filter(|n| *n > 0) {
-                    t.context_tokens = size;
+                    t.measure_context(size);
                 }
                 if let Some(size) = u["size"].as_u64().filter(|n| *n > 0) {
                     t.context_window = size;
@@ -2110,7 +2107,7 @@ next; text step-1 fresh; end; next"#);
         let t = rig.thread();
         assert_eq!(t.status, Status::Idle, "{:?}", rig.said());
         assert_eq!(rig.log().lines().rfind(|l| l.contains("session/prompt")).map(|l| serde_json::from_str::<Value>(l).unwrap()["params"]["prompt"].clone()), Some(json!([{"type": "text", "text": "/compact"}])));
-        assert_eq!(rig.said().last().map(|s| s.contains("Compacted the earlier conversation")), Some(true), "{:?}", rig.said());
+        assert_eq!(rig.said().last().map(|s| s.contains("Context compacted")), Some(true), "{:?}", rig.said());
 
         let rig = Rig::new(&(OFFERS.replace("NAME", "plan") + "next; text a answer; end; next"));
         rig.done("go");

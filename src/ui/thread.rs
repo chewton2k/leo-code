@@ -2223,6 +2223,10 @@ impl App {
                     let ink = arrive(ui, item, p().faint, old);
                     switch_divider(ui, &item.text, ink);
                 }
+                Kind::Notice if crate::state::compacted_notice(&item.text) => {
+                    let ink = arrive(ui, item, p().muted, old);
+                    compacted_row(ui, &item.text, ink);
+                }
                 Kind::Notice if failure == Some(item.id.as_str()) => {}
                 Kind::Notice if checks::goal_row(ui, &item.text, goal) => {}
                 Kind::Notice => {
@@ -4276,6 +4280,13 @@ pub(super) fn model_switch_notice(text: &str) -> bool {
             Provider::ALL.iter().any(|p| p.short_label() == from)
                 && Provider::ALL.iter().any(|p| p.short_label() == to)
         })
+}
+
+pub(super) fn compacted_row(ui: &mut Ui, text: &str, ink: Color32) {
+    ui.horizontal_top(|ui| {
+        ui.label(ico(icon::ARROWS_IN_SIMPLE).color(ink));
+        ui.add(egui::Label::new(RichText::new(text).color(ink)).wrap());
+    });
 }
 
 fn switch_divider(ui: &mut Ui, text: &str, ink: Color32) {

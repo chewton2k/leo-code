@@ -915,11 +915,7 @@ fn handle(core: &Arc<Core>, id: &str, proc: &Proc, v: &Value) {
             }
             Ev::Compacted { pre, post } => {
                 core.log_event("compact", id, json!({"pre": pre, "post": post}));
-                core.edit_turn(id, turn, |t| {
-                    t.reset_context();
-                    t.context_tokens = post;
-                    t.items.push(Item::new(Kind::Notice, format!("Compacted {} → {} tokens", kilo(pre), kilo(post))));
-                });
+                core.edit_turn(id, turn, |t| t.compacted(Some(pre), Some(post)));
             }
             Ev::Retry(msg) => {
                 core.retry_notice(id, turn, "Claude is retrying: ", &msg);
@@ -1273,10 +1269,6 @@ fn turn_events(v: &Value) -> Vec<Ev> {
         }
         _ => vec![],
     }
-}
-
-fn kilo(n: u64) -> String {
-    format!("{}k", (n + 500) / 1000)
 }
 
 fn session_missing(s: &str) -> bool {
@@ -1784,7 +1776,7 @@ pub(crate) mod tests {
         let st = core.lock();
         let t = st.thread(&id).unwrap();
         assert_eq!(t.context_tokens, 4695);
-        assert_eq!(t.items.last().unwrap().text, "Compacted 34k → 5k tokens");
+        assert_eq!(t.items.last().unwrap().text, "Context compacted 34K → 5K tokens");
     }
 
     fn worker() -> Thread {

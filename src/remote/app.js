@@ -217,6 +217,7 @@ const SWIPES = [["settle", "Settle"], ["archive", "Archive"], ["stop", "Stop"], 
 const OFFLINE = "Offline. Showing the last synced settings. Edits pause until your Mac reconnects.";
 const SVG = "http://www.w3.org/2000/svg";
 const PATHS = {
+  compact: ["M4 14h6v6", "M20 10h-6V4", "M14 10l7-7", "M3 21l7-7"],
   folder: ["M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"],
   folderPlus: ["M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z", "M12 10.5v5", "M9.5 13h5"],
   chevron: ["M9 5l7 7-7 7"],
@@ -7364,6 +7365,11 @@ function entry(item) {
   }
   if (item.kind === "user") return userBubble(item);
   const pictures = item.attachments ? ` [${item.attachments} image${item.attachments > 1 ? "s" : ""}]` : "";
+  if (item.kind === "notice" && /^(Context compacted|Compacted the earlier conversation$|Compacted .* tokens$)/.test(item.text)) {
+    const row = el("div", "compacted");
+    row.append(icon("compact"), el("span", "", item.text));
+    return row;
+  }
   return el("div", item.kind, item.text + pictures);
 }
 

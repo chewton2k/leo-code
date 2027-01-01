@@ -341,7 +341,7 @@ fn e2e_codex_steer_and_compact() {
     e.core.send(&t, "/compact");
     assert!(e.core.wait_until(Duration::from_secs(300), |st| st.thread(&t).is_some_and(|x| !x.busy())));
     let th = e.core.lock().thread(&t).unwrap().clone();
-    assert!(th.items.iter().any(|i| i.text == "Compacted the earlier conversation"), "{:?}", th.items.iter().map(|i| &i.text).collect::<Vec<_>>());
+    assert!(th.items.iter().any(|i| i.text.starts_with(crate::state::COMPACTED)), "{:?}", th.items.iter().map(|i| &i.text).collect::<Vec<_>>());
     e.core.send(&t, "Reply with exactly the word: after");
     assert!(e.core.wait_until(Duration::from_secs(300), |st| st.thread(&t).is_some_and(|x| !x.busy())));
     assert_ok(&e.core.lock().thread(&t).unwrap().clone(), "after");

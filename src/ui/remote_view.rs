@@ -2945,6 +2945,7 @@ impl App {
                     }
                 }
                 Kind::Notice if checks::goal_row(ui, &item.text, goal) => {}
+                Kind::Notice if crate::state::compacted_notice(&item.text) => super::thread::compacted_row(ui, &item.text, p().muted),
                 Kind::Notice => {
                     ui.horizontal_top(|ui| {
                         if tr.summary.status == Status::Failed {
