@@ -1853,6 +1853,16 @@ fn opened(core: &Arc<Core>, remote: &Remote, state: &State, signed: [bool; Provi
     out["busy"] = json!(t.busy() || t.harness.measuring);
     out["workers"] = json!(workers);
     out["queue"] = json!(t.queue);
+    if !t.later.is_empty() {
+        let now = crate::core::unix_now();
+        out["later"] = t.later.iter().map(|later| {
+            let (when, held) = crate::ui::later_when(state, t, later, now);
+            json!({"id": later.id, "text": crate::github::shown(&later.text), "when": when, "held": held})
+        }).collect();
+    }
+    if state.sends_later(t) && state.settings.prefs(t.provider).enabled {
+        out["laterTimes"] = later_times(state, t).into_iter().map(|(name, at, _)| json!({"name": name, "at": crate::core::snooze::short_label(crate::core::unix_now(), at)})).collect();
+    }
     out["hasRepo"] = json!(has_repo);
     out["hasFolder"] = json!(!cwd.is_empty());
     out["canRun"] = json!(!t.walled && state.project(&t.project).is_some());
@@ -4851,6 +4861,14 @@ fn review_json(core: &Arc<Core>, id: &str, item_id: &str) -> Result<Value, u16> 
     Ok(out)
 }
 
+fn later_times(state: &State, t: &Thread) -> Vec<(&'static str, i64, Option<Provider>)> {
+    let now = crate::core::unix_now();
+    let (_, name, at) = crate::ui::evening(now);
+    let provider = state.next_provider(t);
+    let reset = state.reset_time(provider, now).map(|at| ("When my limit resets", at, Some(provider)));
+    std::iter::once((name, at, None)).chain(reset).collect()
+}
+
 fn act(core: &Arc<Core>, remote: &Remote, id: &str, action: &[&str], body: &Value, peer: IpAddr) -> Result<(), u16> {
     if action == ["unarchive"] {
         readable(&core.lock(), id).filter(|t| t.archived && t.parent.is_none()).ok_or(404u16)?;
@@ -4895,11 +4913,25 @@ fn act(core: &Arc<Core>, remote: &Remote, id: &str, action: &[&str], body: &Valu
             if !provider_on {
                 return Err(409);
             }
+            let later = match &body["when"] {
+                Value::Null => None,
+                Value::Number(at) => Some((at.as_i64().ok_or(400u16)?, None)),
+                name => {
+                    let times = { let state = core.lock(); later_times(&state, visible(&state, id).ok_or(404u16)?) };
+                    Some(times.into_iter().find(|(known, ..)| name == known).map(|(_, at, of)| (at, of)).ok_or(409u16)?)
+                }
+            };
             if remote.repeated(id, body) {
                 return Ok(());
             }
             mark_uploads_sent(remote, body);
-            if steer && images.is_empty() {
+            if let Some((at, reset_of)) = later {
+                let images = images.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+                core.send_later(id, &text, images, at, reset_of).map_err(|_| {
+                    remote.forget(id, body);
+                    409u16
+                })?;
+            } else if steer && images.is_empty() {
                 core.unsnooze(id);
                 core.steer(id, &text).map_err(|_| {
                     remote.forget(id, body);
@@ -4909,6 +4941,14 @@ fn act(core: &Arc<Core>, remote: &Remote, id: &str, action: &[&str], body: &Valu
                 core.send_with(id, &text, images);
             }
             "message"
+        }
+        ["later", item] => {
+            match body["action"].as_str() {
+                Some("send") => core.send_waiting_now(id, item).map_err(|_| 409u16)?,
+                Some("remove") => drop(core.take_later(id, item).ok_or(409u16)?),
+                _ => return Err(400),
+            }
+            "later"
         }
         ["model"] => {
             let (provider, model, effort) = {
@@ -5766,6 +5806,7 @@ mod tests {
                 ("POST", at("unsettle"), Value::Null, Send, 202),
                 ("POST", at("snooze"), json!({"when": "Tomorrow morning"}), Send, 202),
                 ("POST", at("folder"), json!({"folder": "gone"}), Send, 409),
+                ("POST", at("later/gone"), json!({"action": "remove"}), Send, 409),
                 ("POST", at("archive"), Value::Null, Send, 202),
                 ("POST", at("unarchive"), Value::Null, Send, 202),
                 ("POST", at("viewed"), json!({"key": "00000000000000aa", "on": true}), Send, 202),
@@ -6011,6 +6052,23 @@ mod tests {
         assert_eq!(r.post("snooze", Value::Null), 202);
         assert_eq!(r.read()["thread"]["snoozed"], Value::Null);
         assert_eq!(r.post("snooze", Value::Null), 409);
+
+        let waiting = || r.read()["thread"]["later"].clone();
+        let evening = r.read()["thread"]["laterTimes"][0].clone();
+        assert_eq!(r.post("messages", json!({"text": "run the tests", "id": "later-1", "when": evening["name"]})), 202);
+        assert_eq!(r.post("messages", json!({"text": "run the tests", "id": "later-1", "when": evening["name"]})), 202);
+        assert_eq!((waiting().as_array().unwrap().len(), &waiting()[0]["text"]), (1, &json!("run the tests")));
+        assert_eq!(r.post("messages", json!({"text": "too late", "id": "later-2", "when": 1000})), 409);
+        assert_eq!(r.post("messages", json!({"text": "unknown", "id": "later-3", "when": "Next year"})), 409);
+        assert_eq!(r.post("messages", json!({"text": "and the docs", "id": "later-4", "when": crate::core::unix_now() + 60})), 202);
+        assert_eq!(waiting()[0]["text"], "and the docs");
+        for _ in 0..2 {
+            let id = waiting()[0]["id"].as_str().unwrap().to_string();
+            assert_eq!(r.post(&format!("later/{id}"), json!({"action": "later"})), 400);
+            assert_eq!(r.post(&format!("later/{id}"), json!({"action": "remove"})), 202);
+            assert_eq!(r.post(&format!("later/{id}"), json!({"action": "remove"})), 409);
+        }
+        assert_eq!(waiting(), Value::Null);
         let project = r.core.lock().thread(&r.id).unwrap().project.clone();
         let folder = r.core.new_folder(&project, None).unwrap();
         assert_eq!((r.post("folder", json!({"folder": "gone"})), r.post("folder", json!({"folder": 1}))), (409, 400));

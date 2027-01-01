@@ -1814,7 +1814,12 @@ impl App {
                 },
             );
         };
+        let later = t.later.first().map(|later| later::when(&self.core.lock(), t, later, now));
         let marks = |ui: &mut Ui| {
+            if let Some((words, held)) = &later {
+                let tip = if *held { words.clone() } else { format!("Waiting message: {words}") };
+                ui.label(ico(icon::CLOCK).size(12.0).color(p().faint)).on_hover_text(tip);
+            }
             if unread && !away {
                 let (at, seen) = ui.allocate_exact_size(egui::vec2(8.0, 16.0), Sense::hover());
                 ui.painter().circle_filled(at.center(), 4.0, p().agent);
@@ -2002,7 +2007,12 @@ impl App {
             }
             self.core.set_archived(&t.id, !t.archived);
             if !t.archived {
-                self.toast_with_action(format!("Archived “{}”", t.title), "Undo", ToastAction::Unarchive(t.id.clone()));
+                let held = match t.later.len() {
+                    0 => String::new(),
+                    1 => ". Its waiting message is held".into(),
+                    n => format!(". Its {n} waiting messages are held"),
+                };
+                self.toast_with_action(format!("Archived “{}”{held}", t.title), "Undo", ToastAction::Unarchive(t.id.clone()));
             }
         } else if resp.clicked() {
             self.open_thread(t.project.clone(), t.id.clone());

@@ -223,6 +223,7 @@ const PATHS = {
   chevronDown: ["M6 9l6 6 6-6"],
   check: ["M5 12.5l4.5 4.5L19 7.5"],
   minus: ["M5 12h14"],
+  arrowUp: ["M12 19V5", "M6 11l6-6 6 6"],
   alertCircle: ["M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18z", "M12 7.5v5.5", "M12 16.5h.01"],
   shuffle: ["M3 7h12M12 4l3 3-3 3M21 17H9M12 14l-3 3 3 3"],
   star: ["M12 2.8l2.8 5.7 6.3.9-4.55 4.4 1.07 6.26L12 17.1l-5.62 2.96 1.07-6.26L2.9 9.4l6.3-.9z"],
@@ -7204,6 +7205,50 @@ function syncThreadHeaderActions(thread) {
   headerActions.hidden = !caps.showStop && !hasMore;
 }
 
+function openLaterSheet(thread) {
+  const send = (when) => {
+    closeActionSheet(false);
+    if (current !== thread.id) return;
+    sendHeld = false;
+    sendWhen = when;
+    composer.requestSubmit();
+  };
+  const card = el("div", "group flat");
+  const now = button("", "row", () => send(null));
+  now.append(icon("arrowUp", "glyph"), el("span", "name", "Send now"));
+  card.append(now);
+  for (const time of thread.laterTimes) {
+    const row = button("", "row", () => send(time.name));
+    row.append(icon("clockCircle", "glyph"), el("span", "name", time.name), el("span", "row-status", time.at));
+    card.append(row);
+  }
+  const pick = el("div", "row later-pick");
+  const input = el("input");
+  input.type = "datetime-local";
+  input.setAttribute("aria-label", "Pick a time");
+  const set = button("Set", "job-btn is-small", () => send(Math.floor(new Date(input.value).getTime() / 1000)));
+  set.disabled = true;
+  input.addEventListener("input", () => (set.disabled = !(new Date(input.value).getTime() > Date.now())));
+  pick.append(input, set);
+  card.append(pick);
+  openActionSheet("Send later", [card]);
+}
+
+function laterBubble(thread, waiting, canSend) {
+  const node = el("div", "user", waiting.text || "Image");
+  const line = el("div", waiting.held ? "later-line is-held" : "later-line");
+  line.append(icon("clockCircle", "glyph"), el("span", "", waiting.when));
+  if (canSend) {
+    const ask = (action) => act(thread, `later/${waiting.id}`, { action }, "later" + waiting.id, { 409: "It was already sent or removed." });
+    line.append(
+      button("Send now", "job-btn is-small", () => ask("send")),
+      button("Remove", "job-btn is-small", () => confirm("Remove this message?") && ask("remove")),
+    );
+  }
+  node.append(line);
+  return node;
+}
+
 function openSnoozeSheet(thread, macId) {
   const card = el("div", "group flat");
   for (const time of thread.snoozeTimes) {
@@ -10020,7 +10065,7 @@ function showThread(data) {
   const jobs = thread.jobs || null;
   const openReports = [...openJobReports];
   const jobStops = [...sending].filter((k) => k.startsWith("jobstop"));
-  const key = macId + ":" + current + JSON.stringify([level, canSendHere, canApproveHere, locked, items, ran, planOffer, planBy, thread.engine, thread.status, thread.queue, thread.crew, jobs, openReports, jobStops, thread.model, thread.effort, thread.settled, thread.snoozedUntil, thread.changes, thread.hasRepo, outbound, ruleKey]);
+  const key = macId + ":" + current + JSON.stringify([level, canSendHere, canApproveHere, locked, items, ran, planOffer, planBy, thread.engine, thread.status, thread.queue, thread.later, thread.crew, jobs, openReports, jobStops, thread.model, thread.effort, thread.settled, thread.snoozedUntil, thread.changes, thread.hasRepo, outbound, ruleKey]);
   if (key === shown) return;
   const isInitial = seededThread !== `${macId}:${current}`;
   const atEnd = isInitial || pinnedToBottom;
@@ -10096,6 +10141,10 @@ function showThread(data) {
     nodes.push(cached("plan-offer:" + current, { planOffer, picked, canSend }, () => planOfferCard(planOffer, picked, canSend), false));
   }
   for (const text of thread.queue) nodes.push(cached("queue:" + text, text, () => el("div", "user queued", "Queued: " + text), false));
+  for (const waiting of thread.later || []) {
+    const canSend = canSendHere && !locked && !remote;
+    nodes.push(cached("later:" + waiting.id, { waiting, canSend }, () => laterBubble(current, waiting, canSend), false));
+  }
   for (const out of keptOutbound) nodes.push(cached("out:" + out.id, out, () => pendingBubble(out), true));
   if (offer && ruleState) nodes.push(cached("rule:" + offer.id, ruleKey, () => renderRuleCard(thread.id, offer, ruleState), false));
   if ((thread.settled || thread.snoozed) && !locked) {
@@ -12734,12 +12783,22 @@ unarchiveBtn.addEventListener("click", () => {
 });
 let sendHoldTimer = 0;
 let sendAltMode = "";
+let sendHeld = false;
+let sendWhen = null;
 sendBtn.addEventListener("pointerdown", (event) => {
-  if (view.name !== "thread" || !activeThread?.busy || sendBtn.disabled) return;
+  sendHeld = false;
+  if (view.name !== "thread" || !activeThread || sendBtn.disabled) return;
+  if (!activeThread.busy && (!activeThread.laterTimes || isRemoteMac(activeMac()))) return;
   if (event.button !== undefined && event.button !== 0) return;
   clearTimeout(sendHoldTimer);
   sendAltMode = "";
   sendHoldTimer = setTimeout(() => {
+    if (!activeThread?.busy) {
+      if (!activeThread?.laterTimes) return;
+      sendHeld = true;
+      openLaterSheet(activeThread);
+      return;
+    }
     const other = chatPrefs().run === "steer" ? "queue" : "steer";
     sendAltMode = other;
     sendBtn.classList.add("is-alt-mode");
@@ -12749,6 +12808,7 @@ sendBtn.addEventListener("pointerdown", (event) => {
 for (const ev of ["pointerup", "pointercancel", "pointerleave"]) {
   sendBtn.addEventListener(ev, () => {
     clearTimeout(sendHoldTimer);
+    setTimeout(() => (sendHeld = false), 300);
     sendBtn.classList.remove("is-alt-mode");
     if (ev !== "pointerup" || sendBtn.disabled) {
       const hadAlt = Boolean(sendAltMode);
@@ -12784,6 +12844,9 @@ pickerEffort.addEventListener("change", () => {
 });
 composer.addEventListener("submit", async (event) => {
   event.preventDefault();
+  const when = sendWhen;
+  sendWhen = null;
+  if (sendHeld) return;
   const altMode = sendAltMode;
   clearTimeout(sendHoldTimer);
   sendAltMode = "";
@@ -12866,6 +12929,26 @@ composer.addEventListener("submit", async (event) => {
 
   const thread = current;
   const targetMac = activeMac();
+  if (when !== null) {
+    const body = { text, id: draftId(key, text, attachments), when };
+    if (attachments.length) body.attachments = attachments;
+    const kept = await act(thread, "messages", body, "send" + body.id, {
+      400: LEO_ONLY,
+      403: WALLED_FILE,
+      409: "That time has passed, or ten messages are already waiting.",
+      413: "Attachments exceed the size limit.",
+    });
+    if (!kept) return;
+    draft = null;
+    unsent.delete(key);
+    keptKeys.delete(key);
+    clearSentFiles(thread, sentLocalIds);
+    if (current === thread && message.value.trim() === text) {
+      message.value = "";
+      updateComposerControls(true);
+    }
+    return;
+  }
   const reqId = draftId(draftKey(), text, isRemoteMac(targetMac) ? [] : attachments);
   const sendMode = altMode || chatPrefs().run;
   const hasImages = !isRemoteMac(targetMac) && files.some((f) => f.image);

@@ -20,6 +20,7 @@ pub(crate) mod pictures;
 pub(crate) mod pulls;
 pub(crate) mod pr_helper;
 mod review;
+pub(crate) mod later;
 mod run;
 mod settle;
 pub(crate) mod suggest;
@@ -2074,18 +2075,25 @@ impl Core {
                 t.queue_insert(t.queue.len(), text, images);
                 None
             } else {
-                let next = st.thread(thread).and_then(|t| auto_next(st, t));
-                let (main, note) = project_place(st, thread);
-                let t = st.thread_mut(thread)?;
-                let why = self.auto_apply(t, next);
-                let start = self.start_request(t, (&main, note), text, images);
-                set_why(t, why);
-                self.save_thread(t);
+                let start = self.start_asked(st, thread, text, images)?;
+                if let Some(t) = st.thread(thread) {
+                    self.save_thread(t);
+                }
                 Some(start)
             };
             self.store.save_meta(st);
             start
         })
+    }
+
+    fn start_asked(&self, st: &mut State, thread: &str, text: String, images: Vec<String>) -> Option<TurnStart> {
+        let next = st.thread(thread).and_then(|t| auto_next(st, t));
+        let (main, note) = project_place(st, thread);
+        let t = st.thread_mut(thread)?;
+        let why = self.auto_apply(t, next);
+        let start = self.start_request(t, (&main, note), text, images);
+        set_why(t, why);
+        Some(start)
     }
 
     /// Put `text` into a running turn without waiting for it to end; an idle thread just gets a normal send.
@@ -4054,6 +4062,7 @@ pub(crate) fn blank_thread<'a>(st: &'a mut State, project: &str, provider: Provi
         usage: Default::default(),
         turn: 0,
         archived: false,
+        later: vec![],
         queue: vec![],
         queue_images: vec![],
         settled: false, snooze: None, folder: None, asked_at: 0, kept: false, settled_pull: 0, merged: false, pinned: false, place: 0,

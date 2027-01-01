@@ -292,6 +292,7 @@ enum Cmd {
     Thread(String, String),
     RemoteThread(String, String),
     NewThread,
+    SendLater,
     OpenProject,
     Settings,
     Changes,
@@ -471,6 +472,7 @@ impl App {
         recent.extend(remote_threads);
         let action_entries = actions
             .into_iter()
+            .chain((!remote_open && !self.draft.trim().is_empty()).then_some((Cmd::SendLater, icon::CLOCK, "Send later…", None)))
             .filter(|(cmd, _, label, _)| mode == Mode::Commands && !(remote_open && local_only(cmd)) && subsequence(label, query))
             .map(|(cmd, glyph, label, shortcut)| Entry {
                 cmd,
@@ -671,6 +673,7 @@ impl App {
                 self.open_remote_thread(mac_id, id);
             }
             Cmd::NewThread => self.new_thread_on_show(),
+            Cmd::SendLater => self.snoozing.open_send = true,
             Cmd::Prompt(back) => {
                 if self.remote_open() {
                     self.remote_ui.prompt_step = (!self.show_settings && !self.page_open()).then_some(back);

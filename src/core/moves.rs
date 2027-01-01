@@ -50,7 +50,7 @@ impl Core {
             Some("It made a fix that is not on GitHub yet. Push that first.")
         } else if has(|t| t.harness.pull.fix || t.harness.pull.merge) {
             Some("It is watching a pull request. Turn that off first.")
-        } else if has(|t| t.resume_at.is_some() || t.resume_text.is_some() || !t.queue.is_empty()) {
+        } else if has(|t| t.resume_at.is_some() || t.resume_text.is_some() || !t.queue.is_empty() || !t.later.is_empty()) {
             Some("It has a message that is still to be sent. Send or remove it first.")
         } else if has(|t| t.harness.goal.is_some() || t.harness.until.is_some()) {
             Some("It is set to keep working. Turn that off first.")
@@ -228,7 +228,7 @@ mod tests {
             assert_eq!(core.lock().thread(&id).unwrap().project, from, "{why}");
         };
         type Change = fn(&mut Thread, bool);
-        let changes: [(&str, Change); 14] = [
+        let changes: [(&str, Change); 15] = [
             ("working", |t, on| t.status = if on { Status::Running } else { Status::Idle }),
             ("asking", |t, on| t.status = if on { Status::WaitingApproval } else { Status::Idle }),
             ("walled", |t, on| t.walled = on),
@@ -241,6 +241,7 @@ mod tests {
             ("merging when ready", |t, on| t.harness.pull.merge = on),
             ("sends again later", |t, on| t.resume_at = on.then_some(i64::MAX)),
             ("a message in line", |t, on| t.queue = if on { vec!["next".into()] } else { vec![] }),
+            ("a message for later", |t, on| t.later = if on { vec![Default::default()] } else { vec![] }),
             ("works until a time", |t, on| t.harness.until = on.then(|| crate::state::Until { at: i64::MAX, started: 0, mission: "x".into(), idle: 0 })),
             ("on a fork", |t, on| t.harness.from = on.then(|| crate::state::BranchFrom { name: "leo/pr-7".into(), pull: Some(7), fork: true, url: "https://github.com/a/b/pull/7".into() })),
         ];

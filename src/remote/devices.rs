@@ -58,7 +58,7 @@ pub(super) fn needs(method: &str, parts: &[&str]) -> Level {
         ("PATCH", ["api", "push", "prefs"]) => Look,
         ("POST", ["api", "attachments" | "keep-working" | "secrets"] | ["api", "projects", _, "threads"]) => Send,
         ("POST", ["api", "threads", _, "messages" | "stop" | "model" | "archive" | "unarchive" | "settle" | "unsettle" | "snooze" | "folder" | "plan" | "viewed"]) => Send,
-        ("POST", ["api", "threads", _, "jobs", _, "stop"]) => Send,
+        ("POST", ["api", "threads", _, "jobs", _, "stop"] | ["api", "threads", _, "later", _]) => Send,
         ("POST", ["api", "threads", _, "rules"] | ["api", "threads", _, "rules", "undo"]) => Send,
         ("POST", ["api", "threads", _, "pr", "fix" | "ask" | "dismiss"]) => Send,
         ("POST", ["api", "threads", _, "check", _] | ["api", "threads", _, "review", _]) => Send,

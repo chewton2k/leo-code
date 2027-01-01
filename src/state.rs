@@ -393,6 +393,17 @@ pub struct Folder {
     pub closed: bool,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Later {
+    pub id: String,
+    pub text: String,
+    pub images: Vec<String>,
+    pub at: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reset_of: Option<Provider>,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Snooze {
@@ -906,6 +917,8 @@ pub struct Thread {
     pub muted: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unread: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub later: Vec<Later>,
     /// Messages typed while the thread was busy, sent in order when the turn ends.
     #[serde(default)]
     pub queue: Vec<String>,
@@ -1210,6 +1223,10 @@ impl Thread {
     pub(crate) fn active_turn(&self, turn: u64) -> bool {
         self.turn == turn && self.busy()
     }
+    pub(crate) fn add_later(&mut self, later: Later) {
+        let at = self.later.partition_point(|l| l.at <= later.at);
+        self.later.insert(at, later);
+    }
     /// Makes `out` equal to this thread, copying again only the items that differ. The UI keeps a copy of the
     /// open thread and refreshes it on every streamed delta, when usually just the last item changed.
     pub fn copy_into(&mut self, out: &mut Thread) {
@@ -1281,6 +1298,7 @@ impl Thread {
             place: self.place,
             muted: self.muted,
             unread: self.unread,
+            later: self.later.clone(),
             queue: self.queue.clone(),
             queue_images: self.queue_images.clone(),
             last_active: self.last_active,
@@ -2753,6 +2771,7 @@ mod tests {
             usage: Default::default(),
             turn: 0,
             archived,
+            later: vec![],
             queue: vec![],
             queue_images: vec![],
             settled: false, snooze: None, folder: None, asked_at: 0, kept: false, settled_pull: 0, merged: false, pinned: false, place: 0,
@@ -2889,6 +2908,7 @@ mod tests {
                 usage: Usage { input: n, claude_cache_writes: n - 1, cached: n * 2, output: n * 3, turns: 1, ..Default::default() },
                 turn: 0,
                 archived: false,
+                later: vec![],
                 queue: vec![],
                 queue_images: vec![],
                 settled: false, snooze: None, folder: None, asked_at: 0, kept: false, settled_pull: 0, merged: false, pinned: false, place: 0,

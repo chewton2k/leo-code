@@ -50,7 +50,7 @@ impl Core {
     pub(super) fn fold_thread(&self, id: &str, merged: Option<u64>) -> bool {
         self.update(|st| {
             let Some(t) = st.thread(id) else { return false };
-            if merged.is_some() && (t.kept || t.walled) || !self.can_settle(st, t, &self.terminals.list()) { return false; }
+            if merged.is_some() && (t.kept || t.walled || !t.later.is_empty()) || !self.can_settle(st, t, &self.terminals.list()) { return false; }
             let t = st.thread_mut(id).unwrap();
             (t.settled, t.snooze) = (true, None);
             if let Some(n) = merged { t.settled_pull = n; }
@@ -61,7 +61,7 @@ impl Core {
     }
 
     pub(super) fn eligible(&self, st: &State, t: &Thread, terminals: &[(u64, String)]) -> bool {
-        t.last_active > 0 && !t.walled && t.snooze.is_none() && st.project(&t.project).is_some_and(|p| !p.archived) && self.can_settle(st, t, terminals)
+        t.last_active > 0 && !t.walled && t.snooze.is_none() && t.later.is_empty() && st.project(&t.project).is_some_and(|p| !p.archived) && self.can_settle(st, t, terminals)
     }
 
     fn can_settle(&self, st: &State, t: &Thread, terminals: &[(u64, String)]) -> bool {

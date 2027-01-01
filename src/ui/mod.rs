@@ -42,6 +42,7 @@ mod spend;
 mod task;
 mod media;
 mod nav;
+pub(crate) use later::{evening, when as later_when};
 pub(crate) use media::{PAGE_CAP as MEDIA_PAGE_CAP, file_refs as media_file_refs, is_picture, resolve as media_resolve};
 mod palette;
 mod picker;
@@ -930,10 +931,20 @@ impl App {
     }
 
     fn send(&mut self) {
+        self.send_at(None);
+    }
+
+    fn send_at(&mut self, when: Option<(i64, Option<Provider>)>) {
         if self.remote_open() {
             return;
         }
         self.sync_draft();
+        if let Some((at, _)) = when
+            && let Some(why) = self.later_blocked().or_else(|| (at <= crate::core::unix_now()).then_some("That time has passed. Pick another."))
+        {
+            self.toast_as(Tone::Warn, why);
+            return;
+        }
         if composer::PASTING.load(std::sync::atomic::Ordering::SeqCst) > 0 {
             return;
         }
@@ -1018,8 +1029,17 @@ impl App {
                 t
             }
         };
-        self.core.send_with(&id, &text, images);
-        self.record_rule_offer(&id, &raw_text);
+        if let Some((at, reset_of)) = when {
+            let paths = images.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+            if let Err(why) = self.core.send_later(&id, &text, paths, at, reset_of) {
+                images.into_iter().for_each(|path| composer::add_image(&id, path));
+                self.toast_as(Tone::Warn, why);
+                return;
+            }
+        } else {
+            self.core.send_with(&id, &text, images);
+            self.record_rule_offer(&id, &raw_text);
+        }
         self.clear_draft();
         self.focus_composer = true;
     }
@@ -2022,7 +2042,10 @@ impl App {
 
     fn leave_dialog(&mut self, ctx: &egui::Context) {
         let Some(how) = &self.leaving else { return };
-        let count = crate::core::agents_at_work(&self.core.lock());
+        let (count, waiting) = {
+            let st = self.core.lock();
+            (crate::core::agents_at_work(&st), st.waiting_messages(crate::core::unix_now()))
+        };
         if count == 0 {
             self.leaving = None;
             return;
@@ -2034,6 +2057,10 @@ impl App {
             ui.spacing_mut().item_spacing = egui::vec2(8.0, 5.0);
             ui.add(egui::Label::new(RichText::new(title).font(medium(16.0)).color(p().text)).wrap());
             ui.add(egui::Label::new(RichText::new(format!("{they} stop if you {}.", verb.to_lowercase())).color(p().muted)).wrap());
+            if waiting > 0 {
+                let words = if waiting == 1 { "1 message is waiting to be sent.".to_string() } else { format!("{waiting} messages are waiting to be sent.") };
+                ui.add(egui::Label::new(RichText::new(words).color(p().muted)).wrap());
+            }
             ui.add_space(15.0);
             ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 32.0), Layout::right_to_left(Align::Center), |ui| {
                 let stay = ui.add(primary_button("Keep working").min_size(egui::vec2(0.0, 32.0)));
@@ -3102,6 +3129,8 @@ mod tests {
         assert!(words.iter().any(|w| w == "1 agent is still working") && words.iter().any(|w| w == "It’ll stop if you quit."), "{words:?}");
         set(&app, &leads[1], Status::WaitingApproval);
         assert!(frame(&mut app, vec![]).iter().any(|w| w == "2 agents are still working"));
+        app.core.send_later(&leads[0], "and the docs", vec![], crate::core::unix_now() + 600, None).unwrap();
+        assert!(frame(&mut app, vec![]).iter().any(|w| w == "1 message is waiting to be sent."));
         for stay in [Key::Enter, Key::Escape] {
             open(&mut app, Leaving::Quit);
             frame(&mut app, vec![key(stay, none)]);

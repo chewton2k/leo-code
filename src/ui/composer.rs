@@ -384,6 +384,16 @@ pub(super) fn is_leo_command(draft: &str) -> bool {
     name.is_some_and(|name| crate::skills::LEO_COMMANDS.iter().any(|(command, _)| *command == name))
 }
 
+pub(super) fn queue_button(ui: &mut Ui, content: egui::Button<'_>, name: &'static str, blocked: Option<&str>) -> bool {
+    let enabled = blocked.is_none();
+    let response = ui
+        .add_enabled(enabled, content.small().frame_when_inactive(false).min_size(egui::Vec2::splat(24.0)))
+        .on_hover_text(name)
+        .on_disabled_hover_text(blocked.unwrap_or_default());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, name));
+    response.clicked()
+}
+
 pub(super) fn has_images(owner: Option<&str>) -> bool {
     owner.is_some_and(|owner| images().get(owner).is_some_and(|draft| !draft.is_empty()))
 }
@@ -1325,6 +1335,10 @@ impl App {
                 let queue_height = (ui.available_height() * 0.3).clamp(0.0, 176.0);
                 self.queued_messages(ui, t, queue_height);
             }
+            if !t.later.is_empty() {
+                let waiting_height = (ui.available_height() * 0.3).clamp(0.0, 176.0);
+                self.waiting_messages(ui, t, waiting_height);
+            }
         }
         let worker = t
             .filter(|t| pending_approval(t).is_none() && pending_question(t).is_none())
@@ -1739,7 +1753,7 @@ impl App {
                 let now = icon_button(ui, icon::LIGHTNING, "Send now", true, can_send)
                     .on_hover_text("Send now: delivered after the agent's current step")
                     .on_disabled_hover_text(if held { super::drafts::CHOOSE_FIRST } else { "Write a message to send" });
-                if now.clicked() {
+                if !self.send_menu(ui, Some(t), &now, can_send) && now.clicked() {
                     self.steer();
                 }
                 if has_draft && icon_button(ui, icon::ARROW_UP, "Queue", false, can_send).on_hover_text("Queue for after this turn").clicked() {
@@ -1750,7 +1764,7 @@ impl App {
                 let queue = icon_button(ui, icon::ARROW_UP, "Queue", true, can_send)
                     .on_hover_text("Queue for after this turn")
                     .on_disabled_hover_text(if held { super::drafts::CHOOSE_FIRST } else { "Write a message to queue" });
-                if queue.clicked() {
+                if !self.send_menu(ui, Some(t), &queue, can_send) && queue.clicked() {
                     self.send();
                 }
                 if has_draft && can_steer && icon_button(ui, icon::LIGHTNING, "Send now", false, can_send).on_hover_text("Send now: delivered after the agent's current step").clicked() {
@@ -1769,7 +1783,7 @@ impl App {
             let send = icon_button(ui, icon::ARROW_UP, label, true, can_send && !blocked)
                 .on_hover_text(label)
                 .on_disabled_hover_text(why);
-            if send.clicked() {
+            if !self.send_menu(ui, t, &send, can_send && !blocked) && send.clicked() {
                 self.send();
             }
             hint = Some((send_key, "to send"));
@@ -2214,6 +2228,15 @@ impl App {
         self.draft = texts.join("\n");
     }
 
+    pub(super) fn back_to_draft(&mut self, thread: &str, text: &str, images: Vec<String>) {
+        let text = fold_data(text, &mut self.pastes);
+        self.draft = if self.draft.trim().is_empty() { text } else { format!("{text}\n{}", self.draft) };
+        for path in images.into_iter().map(PathBuf::from) {
+            add_image(thread, path);
+        }
+        self.focus_composer = true;
+    }
+
     fn queued_messages(&mut self, ui: &mut Ui, t: &Thread, height: f32) {
         let leave_scope = ui.id().with(("queued-leaving", &t.id));
         let draw_ghost = |ui: &mut Ui, text: &String| {
@@ -2241,15 +2264,7 @@ impl App {
                     ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center), |ui| {
                         ui.set_min_size(size);
                         ui.spacing_mut().item_spacing.x = 10.0;
-                        let button = |ui: &mut Ui, content: egui::Button<'_>, name: &'static str, blocked: Option<&str>| {
-                            let enabled = blocked.is_none();
-                            let response = ui
-                                .add_enabled(enabled, content.small().frame_when_inactive(false).min_size(egui::Vec2::splat(24.0)))
-                                .on_hover_text(name)
-                                .on_disabled_hover_text(blocked.unwrap_or_default());
-                            response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, name));
-                            response.clicked()
-                        };
+                        let button = queue_button;
                         let glyph = |g: &str| egui::Button::new(ico(g).color(p().faint));
                         if close_button(ui, "Remove from the queue", true, 24.0).clicked() {
                             removed = true;
@@ -2257,12 +2272,7 @@ impl App {
                         if button(ui, glyph(icon::PENCIL_SIMPLE), "Edit in the composer", None)
                             && let Some((text, images)) = self.core.unqueue(&t.id, index, text, images)
                         {
-                            let text = fold_data(&text, &mut self.pastes);
-                            self.draft = if self.draft.trim().is_empty() { text } else { format!("{text}\n{}", self.draft) };
-                            for path in images.into_iter().map(PathBuf::from) {
-                                add_image(&t.id, path);
-                            }
-                            self.focus_composer = true;
+                            self.back_to_draft(&t.id, &text, images);
                         }
                         let send = egui::Button::new((ico(icon::ARROW_UP).color(p().muted), RichText::new("Send now").size(13.0).color(p().muted)));
                         if button(ui, send, "Send now", blocked)
