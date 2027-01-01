@@ -2309,7 +2309,7 @@ fn item(provider: Provider, i: &Item, level: Level) -> Value {
         (masked_approval(&i.text), detail)
     } else if open {
         (i.text.clone(), i.detail.clone())
-    } else if approval || i.kind == Kind::Tool {
+    } else if approval || matches!(i.kind, Kind::Tool | Kind::Check { .. }) {
         (truncate(&masked(&[], &crate::github::shown(&i.text)), TEXT_CAP), tool_output(&masked(&paths, &i.detail), live))
     } else {
         (truncate(&crate::github::shown(&i.text), TEXT_CAP), truncate(&i.detail, DETAIL_CAP))
@@ -2572,7 +2572,7 @@ fn transcript(core: &Arc<Core>, remote: &Remote, id: &str, level: Level, since: 
             phone_sky(&state.settings.background),
             revision(t),
             rendered,
-            crate::core::checks::shown_ran_checks(t).into_iter().map(|r| json!({"command": r.command, "output": truncate(r.output, DETAIL_CAP), "failed": r.failed, "stale": r.stale})).collect::<Vec<_>>(),
+            crate::core::checks::shown_ran_checks(t).into_iter().map(|r| json!({"command": masked(&[], r.command), "output": tool_output(r.output, false), "failed": r.failed, "stale": r.stale})).collect::<Vec<_>>(),
             opinions,
             reviews,
         )
@@ -6892,6 +6892,24 @@ mod tests {
     }
 
     #[test]
+    fn check_output_reaches_a_phone_without_secrets() {
+        let secret = "GITHUB_TOKEN=ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+        let state = Checked::Failed;
+        let mut check = Item::new(Kind::Check { state, ms: 1, then: None }, "cargo test");
+        check.detail = format!("exit 101\n{secret}\n1 failed");
+        let sent = item(Provider::Claude, &check, Level::Look);
+        assert_eq!((sent["text"].as_str(), sent["detail"].as_str()), (Some("cargo test"), Some("exit 101\n[redacted: looks like a secret]\n1 failed")));
+
+        let r = Running::new();
+        let mut ran = Item::new(Kind::Tool, "$ cargo test");
+        ran.detail = format!("{secret}\n1 passed");
+        r.core.edit(&r.id, |t| t.items = vec![Item::new(Kind::User, "go"), Item::new(Kind::Tool, "Edit src/a.rs"), ran]);
+        let sent = r.read();
+        let ran = &sent["ran"];
+        assert_eq!((ran[0]["command"].as_str(), ran[0]["output"].as_str()), (Some("cargo test"), Some("[redacted: looks like a secret]\n1 passed")));
+    }
+
+    #[test]
     fn usage_requires_token_and_reports_only_real_limits() {
         let r = Running::new();
         assert_eq!(r.request("GET", "/api/usage", "", "").0, 401);
@@ -7469,6 +7487,105 @@ mod tests {
         let runtime = rquickjs::Runtime::new().unwrap();
         let context = rquickjs::Context::full(&runtime).unwrap();
         assert!(context.with(|ctx| ctx.eval::<bool, _>(format!("{}{test}{success}{later}{check}", &script[start..end])).unwrap()));
+    }
+
+    fn page_part(from: &str) -> &'static str {
+        let script = include_str!("remote/app.js");
+        let part = &script[script.find(from).unwrap()..];
+        &part[..part.find("\n}").unwrap() + 2]
+    }
+
+    fn page_says(script: String) -> bool {
+        let runtime = rquickjs::Runtime::new().unwrap();
+        let context = rquickjs::Context::full(&runtime).unwrap();
+        context.with(|ctx| ctx.eval::<bool, _>(script)).unwrap()
+    }
+
+    #[test]
+    fn a_drawn_diagram_takes_the_place_of_its_code() {
+        let page = r#"
+            class Node {
+                constructor() { this.kids = ["code"]; this.named = ""; }
+                get slot() { return this.named; }
+                set slot(name) { this.named = String(name); }
+                setAttribute() {}
+                addEventListener() {}
+                append(kid) { this.kids.push(kid); }
+                replaceChildren(...kids) { this.kids = kids; }
+            }
+            const el = () => new Node(), isDark = () => true, openMediaViewer = () => {};
+            const loadDiagram = (source) => ({ ready: true, error: source === "bad", url: "blob:1" });
+            const good = new Node(), bad = new Node();
+            good.source = "graph LR";
+            bad.source = "bad";
+        "#;
+        let check = r#"
+            drawDiagram(good);
+            drawDiagram(bad);
+            good.kids.length === 1 && good.kids[0].kids.at(-1).src === "blob:1" && bad.kids[0] === "code"
+        "#;
+        assert!(page_says(format!("{page}{}{check}", page_part("function drawDiagram("))));
+    }
+
+    #[test]
+    fn a_picture_on_the_page_is_never_dropped_to_make_room() {
+        let page = r#"
+            const MEDIA_CACHE_CAP = 3, gone = [], URL = { revokeObjectURL: (url) => gone.push(url) };
+            const document = { images: [{ src: "blob:a" }] };
+            const mediaCache = new Map([["a", { ready: true, url: "blob:a" }], ["b", { ready: false, url: "" }], ["c", { ready: true, url: "blob:c" }]]);
+        "#;
+        let check = r#"
+            roomForMedia();
+            gone.join() === "blob:c" && [...mediaCache.keys()].join() === "a,b"
+        "#;
+        assert!(page_says(format!("{page}{}{check}", page_part("function roomForMedia("))));
+    }
+
+    #[test]
+    fn a_chat_seen_again_keeps_its_messages_and_checks() {
+        let script = include_str!("remote/app.js");
+        let show = page_part("function showThread(");
+        let keep = show.lines().find(|line| line.contains("viewCache.set(")).unwrap();
+        let page = r#"
+            const viewCache = new Map(), view = "a", viewKey = (v) => v, rev = "r1";
+            const items = [{ id: "i" }], ran = [{ command: "cargo test" }];
+            let shown = "x", activeThread = { id: "a" }, drawn = null;
+            const showThread = (data) => (drawn = data);
+            const data = { thread: activeThread, rev, items: null };
+        "#;
+        let check = r#"
+            redrawThread();
+            const kept = viewCache.get("a");
+            kept.items === items && kept.ran === ran && kept.rev === "r1" && drawn.items === items && drawn.ran === ran
+        "#;
+        assert!(page_says(format!("{page}{keep}{}{check}", page_part("function redrawThread("))));
+        assert!(script.contains("  items = [];\n  ran = [];\n  built.clear();"));
+    }
+
+    #[test]
+    fn a_time_chosen_before_the_key_question_is_asked_again_not_dropped() {
+        let page = r#"
+            let heldKeys, answers, later = 0;
+            const keyRowEl = { replaceChildren() {} }, unsent = new Map(), message = { value: "", focus() {} };
+            const keyQuestion = (found, remove, keep) => (answers = [remove, keep]), withoutKeys = () => "use it";
+            const keepKeys = () => {}, updateComposerControls = () => {}, openLaterSheet = () => (later += 1);
+            const activeThread = { laterTimes: [] };
+        "#;
+        let check = r#"
+            const counts = [];
+            for (const when of ["Tomorrow morning", null]) {
+                for (const which of [0, 1]) {
+                    message.value = "use sk-live";
+                    later = 0;
+                    holdKeys({ key: "a", found: [], when });
+                    answers[which]();
+                    counts.push(later);
+                }
+            }
+            counts.join() === "1,1,0,0"
+        "#;
+        assert!(page_says(format!("{page}{}{check}", page_part("function holdKeys("))));
+        assert!(include_str!("remote/app.js").contains("holdKeys({ key, found, when })"));
     }
 
     #[test]

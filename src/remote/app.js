@@ -1951,17 +1951,22 @@ function holdKeys(held) {
   heldKeys = held;
   keyRowEl.hidden = !held;
   if (!held) return keyRowEl.replaceChildren();
-  const { key, found } = held;
+  const { key, found, when } = held;
+  const sendLater = () => {
+    if (when && message.value.trim() && activeThread?.laterTimes) openLaterSheet(activeThread);
+  };
   keyRowEl.replaceChildren(...keyQuestion(found, () => {
     message.value = withoutKeys(message.value, found);
     unsent.set(key, message.value);
     holdKeys(null);
     updateComposerControls(true);
     message.focus();
+    sendLater();
   }, () => {
     keepKeys(key, found);
     holdKeys(null);
     updateComposerControls(true);
+    sendLater();
   }));
 }
 
@@ -1998,7 +2003,7 @@ async function sendAnswers(item, control) {
 function redrawThread() {
   if (!activeThread) return;
   shown = "";
-  showThread({ thread: activeThread, items, rev });
+  showThread({ thread: activeThread, items, ran, rev });
 }
 
 function formatBytes(bytes) {
@@ -2276,13 +2281,13 @@ async function uploadSelectedFiles(files) {
 }
 
 function setBackgroundInert(active) {
-  for (const node of [headerEl, content, tabbar, composer, jumpLatestBtn, readonlyBar, changesBar, reviewBar]) {
+  for (const node of [headerEl, content, tabbar, composer, jumpLatestBtn, readonlyBar, changesBar, reviewBar, fileBar, prBar]) {
     if (active) node.inert = true;
     else if (node === composer) node.inert = !composer.classList.contains("is-visible");
     else if (node === tabbar) node.inert = !tabbar.classList.contains("is-visible");
     else if (node === jumpLatestBtn) node.inert = !jumpLatestBtn.classList.contains("is-visible");
     else if (node === readonlyBar) node.inert = !readonlyBar.classList.contains("is-visible");
-    else if (node === changesBar || node === reviewBar) node.inert = !node.classList.contains("is-visible");
+    else if ([changesBar, reviewBar, fileBar, prBar].includes(node)) node.inert = !node.classList.contains("is-visible");
     else node.inert = false;
   }
 }
@@ -2915,10 +2920,13 @@ function safeHtmlSrcdoc(raw) {
 
 function roomForMedia() {
   if (mediaCache.size < MEDIA_CACHE_CAP) return;
-  const oldestKey = mediaCache.keys().next().value;
-  const oldest = mediaCache.get(oldestKey);
-  if (oldest?.url) URL.revokeObjectURL(oldest.url);
-  mediaCache.delete(oldestKey);
+  const onPage = new Set([...document.images].map((img) => img.src));
+  for (const [key, slot] of mediaCache) {
+    if (!slot.ready || onPage.has(slot.url)) continue;
+    if (slot.url) URL.revokeObjectURL(slot.url);
+    mediaCache.delete(key);
+    return;
+  }
 }
 
 function loadDiagram(source, light) {
@@ -2943,9 +2951,9 @@ function loadDiagram(source, light) {
 
 function drawDiagram(box) {
   const slot = loadDiagram(box.source, !isDark());
-  box.slot = slot;
+  box.drawn = slot;
   const apply = () => {
-    if (slot.error || box.slot !== slot) return;
+    if (slot.error || box.drawn !== slot) return;
     const hit = el("button");
     hit.type = "button";
     hit.setAttribute("aria-label", "Open the diagram");
@@ -10373,7 +10381,7 @@ function settledCard(id, macId, canSend, until) {
 function showThread(data) {
   const macId = activeMac();
   const remote = isRemoteMac(macId);
-  viewCache.set(viewKey(view), data);
+  viewCache.set(viewKey(view), data.items ? data : { ...data, items, ran, rev });
   const thread = data.thread;
   activeThread = thread;
   if (remote) envRowPreviews.set(previewKey(thread.id, macId), thread);
@@ -10547,9 +10555,7 @@ function getRuleState(macId, threadId, offer) {
 }
 
 function redrawRuleOffer() {
-  if (!activeThread || !current) return;
-  shown = "";
-  showThread({ thread: activeThread, items, rev });
+  if (current) redrawThread();
 }
 
 async function savePhoneRule(threadId, st, replace) {
@@ -12020,6 +12026,10 @@ async function startPrAction(action, question, finding) {
   } catch (error) {
     if (error?.status === 401) return signedOut();
     note(error?.message || "Could not start pull request helper.", "error");
+    if (action === "ask" && !prQuestion && current === thread && prNumber === num) {
+      prQuestion = question;
+      prFinding = finding || null;
+    }
     if (prData) showPrDetail(prData);
   }
 }
@@ -12565,6 +12575,7 @@ function route() {
   rev = "";
   shown = "";
   items = [];
+  ran = [];
   built.clear();
   workingNode = null;
   hasUnseenReply = false;
@@ -13229,7 +13240,7 @@ composer.addEventListener("submit", async (event) => {
     if (draftKey() !== key || message.value !== savedDraftText) return;
     if (found.length) {
       if (altMode) note("");
-      holdKeys({ key, found });
+      holdKeys({ key, found, when });
       updateComposerControls(true);
       return;
     }
@@ -13331,10 +13342,7 @@ composer.addEventListener("submit", async (event) => {
     pinnedToBottom = true;
     setJumpVisible(false);
     updateComposerControls(true);
-    if (activeThread) {
-      shown = "";
-      showThread({ thread: activeThread, items, rev });
-    }
+    redrawThread();
   }
 
   const sent = await act(thread, "messages", body, "send" + reqId, {
@@ -13358,10 +13366,7 @@ composer.addEventListener("submit", async (event) => {
       updateComposerControls(true);
     }
   }
-  if (current === thread && activeThread) {
-    shown = "";
-    showThread({ thread: activeThread, items, rev });
-  }
+  if (current === thread) redrawThread();
 });
 message.addEventListener("input", () => {
   const key = draftKey();

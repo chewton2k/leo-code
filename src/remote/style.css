@@ -2020,6 +2020,11 @@ input:focus,
   color: var(--warn);
 }
 
+.later-line.is-held > span {
+  flex: 1 1 0;
+  min-width: calc(100% - 24px);
+}
+
 .later-line .glyph {
   width: 16px;
   height: 16px;
@@ -2286,6 +2291,7 @@ input:focus,
   color: var(--faint);
   font-size: 12px;
   line-height: 1;
+  white-space: nowrap;
   transform: translateY(-50%);
 }
 
