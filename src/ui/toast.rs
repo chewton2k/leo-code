@@ -51,10 +51,10 @@ pub(super) enum ToastAction {
 
 impl Toast {
     fn expires(&self) -> Option<Instant> {
-        if self.tone == Tone::Bad {
+        if self.tone == Tone::Bad && self.provider.is_none() {
             return None;
         }
-        Some(self.born + Duration::from_millis(if self.action.is_some() { 10_000 } else { 4_000 }))
+        Some(self.born + Duration::from_millis(if self.action.is_some() || self.provider.is_some() { 10_000 } else { 4_000 }))
     }
 
     fn done(&self, now: Instant, animate: bool) -> bool {
@@ -202,24 +202,12 @@ impl App {
         }
 
         let content = ctx.content_rect();
-        let overlay = ctx.viewport_rect().width() < changes::OVERLAY_BELOW;
-        let remote_on = self.remote_open() && !self.page_open();
-        let (panel, overview, terminal) = {
-            let st = self.core.lock();
-            let local = !remote_on && !self.page_open();
-            let panel = if local && !self.editor.expanded && !overlay && self.show_changes { st.settings.changes_width.unwrap_or(360.0) } else { 0.0 };
-            let overview = if panel == 0.0 && !self.page_open() && self.side.card { details::CARD_WIDTH } else { 0.0 };
-            let terminal = if local && self.show_terminal { st.settings.terminal_height.unwrap_or(300.0) } else { 0.0 };
-            (panel, overview, terminal)
-        };
-        let commit_box = self.hot.get("commit-box").or(self.hot.get("pr-composer")).filter(|_| panel == 0.0);
-        let composer = commit_box.or(self.hot.get("composer")).copied();
-        let (max_width, right_offset, bottom_offset) = place(content, composer, panel, overview, terminal);
+        let max_width = (content.width() - 32.0).clamp(160.0, 340.0);
         let mut clicked = None;
         let mut dismissed = None;
         egui::Area::new(egui::Id::new("toasts"))
             .order(egui::Order::Foreground)
-            .anchor(egui::Align2::RIGHT_BOTTOM, [-right_offset, -bottom_offset])
+            .anchor(egui::Align2::RIGHT_BOTTOM, [-16.0, -16.0])
             .constrain_to(content)
             .fade_in(false)
             .show(ctx, |ui| {
@@ -360,22 +348,6 @@ fn wrapped(ui: &mut Ui, text: &str, font: egui::FontId, color: egui::Color32, ro
     ui.add(egui::Label::new(job))
 }
 
-/// Width and offsets from the bottom right: the empty margin beside the composer when a toast fits there, else above it.
-fn place(content: egui::Rect, composer: Option<egui::Rect>, panel: f32, card: f32, terminal: f32) -> (f32, f32, f32) {
-    let widest = (content.width() - 32.0).clamp(160.0, 340.0);
-    let highest = (content.height() - 120.0).max(16.0);
-    let edge = panel + 16.0;
-    let Some(composer) = composer else {
-        return (widest, edge, (terminal + 16.0).min(highest));
-    };
-    let margin = content.right() - edge - composer.right() - 12.0;
-    if margin >= 240.0 {
-        return (widest.min(margin), edge, (content.bottom() - composer.bottom() + 12.0).clamp(16.0, highest));
-    }
-    let beside_card = if content.width() - card >= widest + 32.0 { card } else { 0.0 };
-    (widest, edge + beside_card, (content.bottom() - composer.top() + 8.0).clamp(16.0, highest))
-}
-
 #[cfg(test)]
 impl App {
     pub(super) fn shown_toast(&self, part: &str) -> bool {
@@ -408,6 +380,8 @@ mod tests {
 
         toast.tone = Tone::Bad;
         assert!(toast.expires().is_none());
+        toast.provider = Some(Provider::Codex);
+        assert_eq!(toast.expires().unwrap() - born, Duration::from_secs(10), "a plan warning leaves; the sidebar keeps its dot");
     }
 
     #[test]
@@ -435,7 +409,7 @@ mod tests {
     }
 
     #[test]
-    fn a_short_toast_sits_bottom_right_above_the_composer() {
+    fn a_toast_stays_in_the_bottom_right_corner_whatever_is_open() {
         let dir = crate::core::tests::TestDir::new();
         let store = crate::store::Store::open(dir.0.clone());
         let lock = store.lock().unwrap();
@@ -448,6 +422,7 @@ mod tests {
         let mut shown = Vec::new();
         for _ in 0..3 {
             app.hot.insert("composer", egui::Rect::from_min_max(egui::pos2(200.0, 600.0), egui::pos2(1000.0, 780.0)));
+            (app.show_changes, app.show_terminal) = (true, true);
             let out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| app.draw_toasts(ui.ctx()));
             fn cards(shape: &egui::Shape, found: &mut Vec<egui::Rect>) {
                 match shape {
@@ -461,18 +436,6 @@ mod tests {
         }
         let card = shown[0];
         assert!(card.width() <= 340.0, "{card:?}");
-        assert!(card.right() > 1100.0 && card.bottom() <= 600.0 && card.bottom() > 570.0, "{card:?}");
-    }
-
-    #[test]
-    fn a_toast_uses_the_margin_beside_the_composer_and_goes_above_it_without_one() {
-        let content = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1440.0, 900.0));
-        let composer = |right| Some(egui::Rect::from_min_max(egui::pos2(300.0, 700.0), egui::pos2(right, 900.0)));
-        let (width, right, bottom) = place(content, composer(1140.0), 0.0, 260.0, 0.0);
-        assert!(content.right() - right - width >= 1140.0, "covers the composer: {width} {right}");
-        assert_eq!(bottom, 16.0);
-        let (_, _, bottom) = place(content, composer(1300.0), 0.0, 0.0, 0.0);
-        assert_eq!(bottom, 208.0);
-        assert_eq!(place(content, None, 0.0, 0.0, 300.0).2, 316.0);
+        assert!((card.right() - 1184.0).abs() < 2.0 && (card.bottom() - 764.0).abs() < 2.0, "{card:?}");
     }
 }

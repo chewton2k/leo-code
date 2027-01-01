@@ -3511,7 +3511,6 @@ impl App {
                 self.git_result(ui, store);
             },
         );
-        self.hot.insert("commit-box", footer.response.rect);
         if (footer.response.rect.bottom() - available.bottom()).abs() > 0.5 {
             ui.ctx().request_discard("Changes footer height changed");
         }
