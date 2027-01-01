@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 const SETTINGS_TABS: [(&str, &str, &str, &str); 9] = [
-    (icon::SLIDERS_HORIZONTAL, "General", "tab-general", "model effort new threads reply style plan auto continue sending send enter queue steer separate copy worktree folder pull request merge squash rebase template commit message writing rules"),
+    (icon::SLIDERS_HORIZONTAL, "General", "tab-general", "model effort new threads reply style plan auto continue sending send enter queue steer separate copy worktree folder latest main pull request merge squash rebase template commit message writing rules"),
     (icon::PLUG, "Providers", "tab-providers", "claude codex antigravity sign in out cli path model effort priority limit auto-switch overload backup model wait"),
     (icon::TREE_STRUCTURE, "Agents", "tab-agents", "workers notify notifications sound finished approval fails awake idle usage cache context approvals permissions profiles storage build files memory computer routing advanced lead recent runs"),
     (icon::KEYBOARD, "Shortcuts", "tab-shortcuts", "keyboard keybindings keys"),
@@ -1934,6 +1934,22 @@ impl App {
                 },
             );
             next.worktree = if reset { None } else { mode };
+            let overridden = next.fresh.is_some();
+            let (mut reset, mut mode) = (false, next.fresh);
+            setting_choice(
+                ui,
+                false,
+                |ui| {
+                    reset = override_lead(ui, "New copies start from", overridden, |ui| {
+                        quiet(ui, "Falls back to your folder when offline", p().faint);
+                    });
+                },
+                |ui| {
+                    let control = ui.scope(|ui| choice(ui, &mut mode, &[(None, "Global"), (Some(true), "Latest main"), (Some(false), "This folder")]));
+                    self.hot.insert("project-fresh", control.response.rect);
+                },
+            );
+            next.fresh = if reset { None } else { mode };
             let field = egui::Id::new(("project-branch", &project.id));
             let stored = project.overrides.branch_prefix.clone();
             let (mut draft, before) = ui
@@ -2096,7 +2112,7 @@ impl App {
                     let plural = if count == 1 { "override" } else { "overrides" };
                     ui.label(RichText::new(format!("Reset {count} {plural} for {}?", project.name)).font(medium(14.0)).color(p().text));
                     ui.add_space(4.0);
-                    quiet(ui, "Model, approval mode, worktree mode, branch prefix and writing rules go back to the global defaults. Commands stay.", p().muted);
+                    quiet(ui, "Model, approval mode, worktree mode, where copies start, branch prefix and writing rules go back to the global defaults. Commands stay.", p().muted);
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
                         let go = ui.button(RichText::new("Reset").color(p().danger));
@@ -2942,6 +2958,7 @@ impl App {
                         self.core.save_settings(crate::state::Settings { model: picked.1, effort: picked.2, ..current });
                     }
                     choice_setting(ui, false, "New threads start in", "A separate copy keeps a thread's edits away from your folder. A project can have its own choice.", &mut next.separate_copy, &DEFAULTS.separate_copy, &[(false, "This folder"), (true, "Separate copy")]);
+                    choice_setting(ui, false, "New copies start from", "Falls back to your folder when offline", &mut next.fresh_copies, &DEFAULTS.fresh_copies, &[(true, "Latest main"), (false, "This folder")]);
                     choice_setting(ui, false, "Reply style", "Applies to all agents", &mut next.terse_replies, &DEFAULTS.terse_replies, &[(true, "Short"), (false, "Standard")]);
                     switch_setting(ui, false, "Continue open plans", "Nudges an agent that stops early, up to 10 automatic turns per message", &mut next.auto_continue, DEFAULTS.auto_continue);
                 });
@@ -2959,6 +2976,7 @@ impl App {
                         send_on_enter: next.send_on_enter,
                         steer_mid_turn: next.steer_mid_turn,
                         separate_copy: next.separate_copy,
+                        fresh_copies: next.fresh_copies,
                         terse_replies: next.terse_replies,
                         auto_continue: next.auto_continue,
                         merge_method: next.merge_method,

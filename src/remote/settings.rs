@@ -140,6 +140,7 @@ fn groups(state: &State, facts: &Facts) -> Value {
             "value": {"provider": settings.model_provider().name(), "model": settings.model, "effort": settings.effort},
         }),
         json!({"action": "favorites", "label": "Favorites", "value": format!("{} starred", settings.favorite_models.len())}),
+        choice("fresh_copies", "New copies start from", "Falls back to your folder when offline", vec![(json!(true), "Latest main"), (json!(false), "This folder")]),
         choice("terse_replies", "Reply style", "Applies to every agent", vec![(json!(true), "Short"), (json!(false), "Standard")]),
         toggle("auto_continue", "Auto-continue plans", "Nudge an agent that stops with open steps"),
     ];

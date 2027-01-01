@@ -6676,6 +6676,7 @@ mod tests {
             ("notify_finished", json!(false)),
             ("notify_approval", json!(false)),
             ("notify_failed", json!(false)),
+            ("fresh_copies", json!(false)),
             ("terse_replies", json!(false)),
             ("auto_continue", json!(false)),
             ("settle_days", json!(3)),
@@ -6706,7 +6707,7 @@ mod tests {
         let r = Running::new();
         let allowed = [
             "ui_zoom", "transcript_font", "transcript_size", "chat_width", "send_on_enter", "steer_mid_turn", "notify", "notify_sound", "sound_name",
-            "notify_finished", "notify_approval", "notify_failed", "model", "terse_replies", "auto_continue", "settle_days", "sidebar_sort", "row_status", "row_plan",
+            "notify_finished", "notify_approval", "notify_failed", "model", "fresh_copies", "terse_replies", "auto_continue", "settle_days", "sidebar_sort", "row_status", "row_plan",
             "row_branch", "autonomous",
         ];
         let before = r.core.lock().settings.clone();

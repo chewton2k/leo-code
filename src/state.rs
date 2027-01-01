@@ -416,6 +416,8 @@ pub struct Overrides {
     pub branch_prefix: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub write_rules: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fresh: Option<bool>,
 }
 
 fn kept_branch_prefix<'de, D: serde::Deserializer<'de>>(source: D) -> Result<Option<String>, D::Error> {
@@ -424,7 +426,7 @@ fn kept_branch_prefix<'de, D: serde::Deserializer<'de>>(source: D) -> Result<Opt
 
 impl Overrides {
     pub fn count(&self) -> usize {
-        [self.model.is_some(), self.autonomous.is_some(), self.worktree.is_some(), self.branch_prefix.is_some(), self.write_rules.is_some()]
+        [self.model.is_some(), self.autonomous.is_some(), self.worktree.is_some(), self.branch_prefix.is_some(), self.write_rules.is_some(), self.fresh.is_some()]
             .into_iter()
             .filter(|set| *set)
             .count()
@@ -441,6 +443,7 @@ impl Overrides {
             worktree: self.worktree.or(main.worktree),
             branch_prefix: self.branch_prefix.clone().or_else(|| main.branch_prefix.clone()),
             write_rules: self.write_rules.clone().or_else(|| main.write_rules.clone()),
+            fresh: self.fresh.or(main.fresh),
         }
     }
 }
@@ -1450,6 +1453,7 @@ pub struct Settings {
     pub diff_split: bool,
     pub diff_wrap: bool,
     pub separate_copy: bool,
+    pub fresh_copies: bool,
     pub merge_method: MergeMethod,
     pub pr_template: bool,
     pub write_rules: String,
@@ -1591,6 +1595,7 @@ impl Default for Settings {
             diff_split: false,
             diff_wrap: false,
             separate_copy: false,
+            fresh_copies: true,
             merge_method: MergeMethod::default(),
             pr_template: true,
             write_rules: String::new(),
@@ -1755,6 +1760,10 @@ impl State {
     pub fn starts_in_copy(&self, project: &str) -> bool {
         self.over(project, |o| o.worktree)
             .unwrap_or_else(|| self.settings.separate_copy && self.project(project).is_some_and(|p| crate::git::has_commits(&p.path)))
+    }
+
+    pub fn fresh_copies(&self, project: &str) -> bool {
+        self.over(project, |o| o.fresh).unwrap_or(self.settings.fresh_copies)
     }
 
     pub fn autonomous(&self, t: &Thread) -> bool {
