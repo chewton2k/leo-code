@@ -5,9 +5,10 @@ use std::borrow::Cow;
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{Read, Seek, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::os::unix::process::ExitStatusExt;
-use std::process::Command;
+use std::process::{Child, Command, ExitStatus};
+use std::sync::mpsc;
 use std::time::Duration;
 
 const HOOK: &str = "--leo-hook";
@@ -16,6 +17,7 @@ const RUN: &str = "--leo-compact";
 const MAX_LINES: usize = 200;
 const KEEP: usize = 80;
 const MAX_COMPACT: u64 = 64 << 20;
+const HOLD: Duration = Duration::from_secs(60);
 const RTK_TIMEOUT: Duration = Duration::from_secs(3);
 const RTK_MAX: usize = 4 << 20;
 
@@ -152,7 +154,7 @@ fn clean_claude_output(input: &Value) -> Option<Value> {
 /// would drop the Bash tool's persistent `cd` and exports, and its zsh-only syntax.
 fn worth_compacting(cmd: &str) -> bool {
     let mut words = cmd.split_whitespace();
-    let simple = !cmd.contains(['\n', ';', '&', '|', '<', '>', '(', ')', '`', '$']);
+    let simple = !cmd.contains(['\n', ';', '&', '|', '<', '>', '(', ')', '`', '$']) && !cmd.contains("**");
     simple
         && match words.next().unwrap_or("") {
             "rg" | "grep" | "cat" | "head" | "tail" | "ls" | "wc" |
@@ -207,19 +209,51 @@ fn run(argv: &[OsString]) -> i32 {
         command.stdout(out).stderr(err);
         file
     });
-    let status = match command.status() {
-        Ok(status) => status,
+    let read = argv.last().and_then(|command| command.to_str()).is_some_and(plain_read);
+    let status = command.spawn().and_then(|mut child| match capture {
+        Some(file) => show(&mut child, file, HOLD, read, &mut std::io::stdout().lock()),
+        None => child.wait(),
+    });
+    match status {
+        Ok(status) => status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or(0)),
         Err(e) => {
             eprintln!("leo: could not run {}: {e}", program.to_string_lossy());
-            return 127;
+            127
         }
-    };
-    let code = status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or(0));
-    if let Some(file) = capture {
-        let read = argv.last().and_then(|command| command.to_str()).is_some_and(plain_read);
-        print_capture(file, code == 0, read, &mut std::io::stdout().lock());
     }
-    code
+}
+
+fn show(child: &mut Child, file: File, hold: Duration, whole: bool, out: &mut impl Write) -> std::io::Result<ExitStatus> {
+    let (done, finished) = mpsc::channel();
+    std::thread::scope(|scope| {
+        scope.spawn(move || done.send(child.wait()));
+        let mut at = 0;
+        let status = match finished.recv_timeout(hold) {
+            Ok(status) => status?,
+            Err(_) => loop {
+                at = relay(&file, at, out);
+                if let Ok(status) = finished.recv_timeout(Duration::from_secs(1)) {
+                    break status?;
+                }
+            },
+        };
+        if at > 0 {
+            relay(&file, at, out);
+        } else {
+            print_capture(file, status.success(), whole, out);
+        }
+        Ok(status)
+    })
+}
+
+fn relay(file: &File, mut at: u64, out: &mut impl Write) -> u64 {
+    let mut chunk = [0; 8192];
+    while let Ok(read @ 1..) = file.read_at(&mut chunk, at) {
+        let _ = out.write_all(&chunk[..read]);
+        at += read as u64;
+    }
+    let _ = out.flush();
+    at
 }
 
 fn print_capture(mut file: File, success: bool, whole: bool, out: &mut impl Write) {
@@ -263,7 +297,7 @@ pub fn compact(output: &str, success: bool) -> String {
     if success && lines.len() > MAX_LINES {
         let tail = lines.len() - KEEP;
         let (from, to): (usize, usize) = (numbers[KEEP], numbers[tail - 1]);
-        lines.splice(KEEP..tail, [Cow::Owned(format!("[... lines {from}-{to} omitted ...]"))]);
+        lines.splice(KEEP..tail, [Cow::Owned(format!("[... lines {from}-{to} omitted; add | sed -n '{from},{}p' to read on ...]", to.min(from + 199)))]);
     }
     let mut out = lines.join("\n");
     if !lines.is_empty() && plain.ends_with('\n') {
@@ -376,7 +410,7 @@ mod tests {
         let short = compact(&numbered(201), true);
         let lines: Vec<&str> = short.lines().collect();
         assert_eq!(lines.len(), 161);
-        assert_eq!((lines[79], lines[80], lines[81]), ("line 79", "[... lines 81-121 omitted ...]", "line 121"));
+        assert_eq!((lines[79], lines[80], lines[81]), ("line 79", "[... lines 81-121 omitted; add | sed -n '81,121p' to read on ...]", "line 121"));
         assert_eq!(compact(&numbered(201), false), numbered(201));
     }
 
@@ -394,7 +428,7 @@ mod tests {
         assert_eq!(unwrap(&format!("{wrapped}; echo 'x'")), None);
         assert_eq!(unwrap(command), None);
         assert!(rewrite(&json!({"tool_name": "Read", "tool_input": {"file_path": "a"}}), false, |_| None).is_none());
-        for untouched in ["cd src && cargo test", "cargo test 2>&1", "echo $HOME", "git push", "export A=1", "rtk git status"] {
+        for untouched in ["cd src && cargo test", "cargo test 2>&1", "echo $HOME", "git push", "export A=1", "rtk git status", "ls src/**/*.rs"] {
             assert!(rewrite(&json!({"tool_name": "Bash", "tool_input": {"command": untouched}}), false, |_| None).is_none(), "{untouched}");
         }
         assert!(rewrite(&json!({"tool_name": "Bash", "tool_input": {"command": "cargo test", "run_in_background": true}}), false, |_| None).is_none());
@@ -447,7 +481,7 @@ mod tests {
         writer.write_all(numbered(500).as_bytes()).unwrap();
         let mut small = Vec::new();
         print_capture(file, true, false, &mut small);
-        assert!(String::from_utf8(small).unwrap().contains("[... lines 81-420 omitted ...]"));
+        assert!(String::from_utf8(small).unwrap().contains("[... lines 81-420 omitted; add | sed -n '81,280p' to read on ...]"));
     }
 
     #[test]
@@ -464,14 +498,14 @@ mod tests {
         for other in ["cargo test", "git log", "cat a | grep line", "rg line", "cd src", "cat a && cargo test", ""] {
             let reply = cleaned(other).unwrap_or_else(|| panic!("{other}"));
             let kept = reply["hookSpecificOutput"]["updatedToolOutput"]["stdout"].as_str().unwrap();
-            assert!(kept.contains("line 79\n[... lines 81-1120 omitted ...]\nline 1120\n"), "{other}");
+            assert!(kept.contains("line 79\n[... lines 81-1120 omitted; add | sed -n '81,280p' to read on ...]\nline 1120\n"), "{other}");
         }
     }
 
     #[test]
     fn the_marker_names_lines_of_the_original_output() {
         let text = format!("   Compiling a\nsame\nsame\n{}", numbered(300));
-        assert!(compact(&text, true).contains("line 77\n[... lines 82-223 omitted ...]\nline 220\n"), "{}", compact(&text, true));
+        assert!(compact(&text, true).contains("line 77\n[... lines 82-223 omitted; add | sed -n '82,223p' to read on ...]\nline 220\n"), "{}", compact(&text, true));
     }
 
     #[test]
@@ -523,6 +557,29 @@ mod tests {
         let text = "a 'b' \"c\" $d `e` \\f\ng";
         let out = Command::new("sh").args(["-c", &format!("printf %s {}", quote(text))]).output().unwrap();
         assert_eq!(String::from_utf8_lossy(&out.stdout), text);
+    }
+
+    #[test]
+    fn a_long_command_shows_its_output_once_while_it_still_runs() {
+        struct Opens(std::path::PathBuf, Vec<u8>);
+        impl Write for Opens {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                File::create(&self.0)?;
+                self.1.extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let dir = crate::core::tests::TestDir::new();
+        let seen = std::path::PathBuf::from(dir.file("other", b"")).with_file_name("seen");
+        let (file, out, err) = scratch().unwrap();
+        let waits = "echo started; n=0; while [ ! -e \"$0\" ]; do n=$((n+1)); [ $n -gt 100 ] && exit 9; sleep 0.05; done; echo end";
+        let mut child = Command::new("sh").args(["-c", waits]).arg(&seen).stdout(out).stderr(err).spawn().unwrap();
+        let mut shown = Opens(seen, vec![]);
+        let status = show(&mut child, file, Duration::from_millis(300), false, &mut shown).unwrap();
+        assert_eq!((status.code(), String::from_utf8(shown.1).unwrap().as_str()), (Some(0), "started\nend\n"));
     }
 
     #[test]
