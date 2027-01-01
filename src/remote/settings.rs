@@ -122,6 +122,7 @@ fn groups(state: &State, facts: &Facts) -> Value {
         toggle("notify_finished", "Agent finishes", "A turn ended with a reply ready"),
         toggle("notify_approval", "Needs approval", "An agent paused for you"),
         toggle("notify_failed", "Agent fails", "An error, crash, or limit"),
+        toggle("phone_quiet", "Quiet while I use Leo", "Alerts reach your phone after 2 minutes away"),
     ];
     let alerts = match (settings.notify, settings.notify_sound) {
         (false, _) => "Off".into(),

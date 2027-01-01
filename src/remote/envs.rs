@@ -1356,6 +1356,24 @@ impl Remote {
         envs.last_listing_poll.get(mac_id).is_none_or(|at| at.elapsed() >= every)
     }
 
+    pub(super) fn still_news(&self, core: &Core, alert: &AlertEvent) -> bool {
+        let asks = alert.kind == AlertKind::Approval;
+        let Some(mac) = &alert.mac_id else { return crate::core::still_news(&core.lock(), &alert.thread_id, asks) };
+        let envs = self.envs.lock().unwrap();
+        if envs.statuses.get(mac) != Some(&MacState::Online) {
+            return true;
+        }
+        let Some((_, listing)) = envs.caches.get(mac).and_then(|c| c.listing.as_ref()) else { return true };
+        let row = listing["threads"].as_array().into_iter().flatten().find(|t| t["id"] == alert.thread_id.as_str());
+        row.is_some_and(|t| {
+            let on = |flag: &str| t[flag].as_bool() == Some(true);
+            let status = parse_remote_status(&t["status"]);
+            let busy = matches!(status, Some(Status::Running | Status::Stopping | Status::WaitingApproval));
+            let waits = if asks { status == Some(Status::WaitingApproval) } else { !busy && !on("read") && !on("settled") };
+            waits && !["archived", "closed", "muted"].into_iter().any(on)
+        })
+    }
+
     pub fn take_desktop_alerts(&self) -> Vec<RemoteDesktopAlert> {
         self.envs.lock().unwrap().pending_desktop_alerts.drain(..).collect()
     }
@@ -2400,6 +2418,39 @@ pub(super) mod tests {
         let (_, at, cached) = remote.cached_listing(&mac_id).unwrap();
         assert_eq!(at, 100);
         assert_eq!(cached["threads"][0]["title"], "Rotate logs");
+    }
+
+    #[test]
+    fn a_held_alert_from_a_linked_mac_is_dropped_once_handled_there() {
+        let dir = TestDir::new();
+        let core = Core::new(Store::open(dir.0.clone()), || {});
+        let remote = Remote::load(&core);
+        let mac_id = add_mac_for_test(&remote, &core, "leo-mini", "Mac mini", Level::Look, "k1");
+        let alert = |kind, thread: &str| AlertEvent {
+            kind,
+            thread_id: thread.into(),
+            mac_id: Some(mac_id.clone()),
+            mac_name: None,
+            title: String::new(),
+            detail: String::new(),
+            walled: false,
+            question: false,
+            command: false,
+        };
+        let listing = json!({"projects": [], "threads": [
+            {"id": "new", "status": "Idle", "read": false},
+            {"id": "read", "status": "Idle", "read": true},
+            {"id": "asks", "status": "WaitingApproval"},
+        ]});
+        seed_listing_for_test(&remote, &mac_id, 1, listing);
+        let news = || {
+            [(AlertKind::Finished, "new"), (AlertKind::Finished, "read"), (AlertKind::Approval, "asks"), (AlertKind::Approval, "new")]
+                .map(|(kind, thread)| remote.still_news(&core, &alert(kind, thread)))
+        };
+        set_status_for_test(&remote, &mac_id, MacState::Online);
+        assert_eq!(news(), [true, false, true, false]);
+        set_status_for_test(&remote, &mac_id, MacState::Offline("Not answering".into()));
+        assert_eq!(news(), [true; 4]);
     }
 
     #[test]

@@ -727,8 +727,8 @@ impl App {
         self.core.lock().side_chat(source).map(|t| t.id.clone())
     }
 
-    fn on_screen(&self, id: &str, side: Option<&str>) -> bool {
-        self.thread_view_visible() && (self.thread.as_deref() == Some(id) || side == Some(id))
+    fn showing(&self, id: &str) -> bool {
+        self.thread_view_visible() && (self.thread.as_deref() == Some(id) || self.side_chat_on_screen().as_deref() == Some(id))
     }
 
     fn clear_unread(&self, thread: &str) {
@@ -1646,6 +1646,7 @@ impl eframe::App for App {
         }
         self.open_clicked_notification(ctx);
         let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
+        self.core.note_use(focused, ctx.input(|i| !i.events.is_empty()));
         self.diag.frame(ctx.input(|i| i.unstable_dt));
         let pending = self.watch_agents(focused);
         self.watch_remote_alerts(focused);
@@ -2078,7 +2079,6 @@ impl App {
             (busy, going, waiting, stopping, names, st.settings.clone(), pending, sig)
         };
         let (notify_enabled, keep_awake) = (settings.notify, settings.keep_awake);
-        let side = self.side_chat_on_screen();
         for (id, (_, title, status, stopped, _, tell)) in &names {
             if *status != Status::Idle {
                 continue;
@@ -2087,14 +2087,14 @@ impl App {
                 if self.seen_busy.contains(id) {
                     self.toast(format!("Stopped “{title}”"));
                 }
-            } else if *tell && !going.contains(id) && !self.on_screen(id, side.as_deref()) {
+            } else if *tell && !going.contains(id) && !self.showing(id) {
                 self.toast_with_action(format!("“{title}” finished"), "Open", ToastAction::OpenThread(id.clone())).tone = if *status == Status::Failed { Tone::Bad } else { Tone::Good };
             }
         }
         if focused && !self.first_frame {
             let asks: Vec<_> = waiting
                 .difference(&self.seen_waiting)
-                .filter(|id| !self.on_screen(id, side.as_deref()))
+                .filter(|id| !self.showing(id))
                 .filter_map(|id| names.get(id).map(|(_, title, ..)| (id.clone(), title.clone())))
                 .collect();
             for (id, title) in asks {

@@ -342,7 +342,8 @@ fn supervise(core: &Weak<Core>) {
             remote.set_dial_endpoint(helper.dial_endpoint());
             remote.push.ensure_vapid();
             remote.push.drop_muted_remote(&remote.phone_notify_targets());
-            remote.push.dispatch();
+            let quiet = core.in_use() && core.lock().settings.phone_quiet;
+            remote.push.dispatch(quiet, |alert| remote.still_news(&core, alert));
             for cmd in remote.push.drain_commands() {
                 if !helper.send_line(&cmd) {
                     break;
@@ -2060,6 +2061,7 @@ fn listing(state: &State, level: Level) -> Value {
         row["muted"] = json!(state.muted(t));
         row["stopped"] = json!(crate::core::ended_by_person(t));
         row["held"] = json!(held.contains(t.id.as_str()));
+        row["read"] = json!(!t.busy() && !t.unread && t.turn > 0 && t.read_turn >= t.turn);
         row["canRetry"] = json!(phone_retryable(t) && state.settings.prefs(t.provider).enabled);
         if level == Level::Approve && t.status == Status::WaitingApproval
             && let Some(i) = t.items.iter().rev().find(|i| waiting(i))
@@ -5596,7 +5598,7 @@ mod tests {
             remote.observe_state(&r.core.lock());
             r.core.edit(&r.id, |t| t.status = Status::Failed);
             remote.observe_state(&r.core.lock());
-            remote.push.dispatch();
+            remote.push.dispatch(false, |_| true);
         };
         remote.observe_state(&r.core.lock());
         fail();
@@ -6672,6 +6674,7 @@ mod tests {
             ("notify", json!(false)),
             ("notify_sound", json!(true)),
             ("sound_name", json!("Ping")),
+            ("phone_quiet", json!(false)),
             ("notify_finished", json!(false)),
             ("notify_approval", json!(false)),
             ("notify_failed", json!(false)),
@@ -6704,7 +6707,7 @@ mod tests {
     fn every_other_setting_is_refused_and_bad_or_stale_values_change_nothing() {
         let r = Running::new();
         let allowed = [
-            "ui_zoom", "transcript_font", "transcript_size", "chat_width", "send_on_enter", "steer_mid_turn", "notify", "notify_sound", "sound_name",
+            "ui_zoom", "transcript_font", "transcript_size", "chat_width", "send_on_enter", "steer_mid_turn", "notify", "notify_sound", "sound_name", "phone_quiet",
             "notify_finished", "notify_approval", "notify_failed", "model", "terse_replies", "auto_continue", "settle_days", "sidebar_sort", "row_status", "row_plan",
             "row_branch", "autonomous",
         ];
@@ -8797,7 +8800,7 @@ mod tests {
             (fingerprint(&phone_b), alert_for(push::AlertKind::Finished)),
             (fingerprint(&phone_b), alert_for(push::AlertKind::Approval)),
         ]);
-        remote.push.dispatch();
+        remote.push.dispatch(false, |_| true);
         let sent = remote.push.drain_commands();
         assert_eq!(sent.len(), 1);
         let cmd: Value = serde_json::from_str(&sent[0]).unwrap();
@@ -8809,7 +8812,7 @@ mod tests {
 
         remote.push.enqueue_remote_alerts(vec![(fingerprint(&phone_b), alert_for(push::AlertKind::Finished))]);
         remote.push.drop_muted_remote(&[(fingerprint(&phone_b), [mac_id.clone()].into())]);
-        remote.push.dispatch();
+        remote.push.dispatch(false, |_| true);
         assert!(remote.push.drain_commands().is_empty(), "switched off after it was raised");
 
         assert_eq!(home.request("PATCH", "/api/envs/missing/notify", &home.token, r#"{"notify":false}"#).0, 404);

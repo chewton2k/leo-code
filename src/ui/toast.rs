@@ -141,11 +141,10 @@ impl App {
     pub(super) fn draw_toasts(&mut self, ctx: &egui::Context) {
         let now = Instant::now();
         let animate = ctx.global_style().animation_time > 0.0;
-        let side = self.side_chat_on_screen();
         let mut toasts = std::mem::take(&mut self.toasts);
         toasts.retain(|toast| {
             !toast.done(now, animate)
-                && !matches!(&toast.action, Some((_, ToastAction::OpenThread(id))) if self.on_screen(id, side.as_deref()))
+                && !matches!(&toast.action, Some((_, ToastAction::OpenThread(id))) if self.showing(id))
                 && !matches!(
                     &toast.action,
                     Some((_, ToastAction::OpenRemoteThread { mac_id, thread_id }))

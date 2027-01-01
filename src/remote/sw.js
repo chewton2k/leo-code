@@ -29,7 +29,7 @@ self.addEventListener("push", (event) => {
       badge: "/icon-192.png",
       tag,
       renotify: true,
-      data: { thread, mac },
+      data: { thread, mac, kind },
     }),
   );
 });

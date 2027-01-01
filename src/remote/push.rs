@@ -82,7 +82,7 @@ pub(super) struct PushSub {
     pub token: String,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum AlertKind {
     Approval,
     Finished,
@@ -270,6 +270,7 @@ pub(super) struct PushHub {
     tracker: Mutex<AlertTracker>,
     pending: Mutex<Vec<AlertEvent>>,
     pending_remote: Mutex<Vec<(String, AlertEvent)>>,
+    held: AtomicBool,
     recent: Mutex<VecDeque<(Instant, u64, AlertEvent)>>,
     outbox: Mutex<VecDeque<String>>,
     in_flight: Mutex<HashMap<String, String>>,
@@ -295,6 +296,7 @@ impl PushHub {
             tracker: Mutex::default(),
             pending: Mutex::default(),
             pending_remote: Mutex::default(),
+            held: AtomicBool::new(false),
             recent: Mutex::default(),
             outbox: Mutex::default(),
             in_flight: Mutex::default(),
@@ -392,9 +394,19 @@ impl PushHub {
         });
     }
 
-    pub(super) fn dispatch(&self) {
-        let alerts = std::mem::take(&mut *self.pending.lock().unwrap());
-        let remote_alerts = std::mem::take(&mut *self.pending_remote.lock().unwrap());
+    pub(super) fn dispatch(&self, quiet: bool, still_news: impl Fn(&AlertEvent) -> bool) {
+        if quiet {
+            keep_newest(&mut self.pending.lock().unwrap(), |a| (a.thread_id.clone(), a.kind));
+            keep_newest(&mut self.pending_remote.lock().unwrap(), |(owner, a)| (owner.clone(), a.mac_id.clone(), a.thread_id.clone(), a.kind));
+            self.held.store(true, Ordering::Relaxed);
+            return;
+        }
+        let mut alerts = std::mem::take(&mut *self.pending.lock().unwrap());
+        let mut remote_alerts = std::mem::take(&mut *self.pending_remote.lock().unwrap());
+        if self.held.swap(false, Ordering::Relaxed) {
+            alerts.retain(&still_news);
+            remote_alerts.retain(|(_, alert)| still_news(alert));
+        }
         if alerts.is_empty() && remote_alerts.is_empty() {
             return;
         }
@@ -587,6 +599,14 @@ impl PushHub {
         }
         Ok(json!({"subscribed": false}))
     }
+}
+
+fn keep_newest<T, K: Eq + std::hash::Hash>(list: &mut Vec<T>, key: impl Fn(&T) -> K) {
+    let mut seen = HashSet::new();
+    list.reverse();
+    list.retain(|alert| seen.insert(key(alert)));
+    list.truncate(OUTBOX_CAP);
+    list.reverse();
 }
 
 fn sub_id_for(endpoint: &str) -> String {
@@ -879,7 +899,7 @@ mod tests {
         hub.observe_state(&core.lock());
         core.edit(&id, |t| t.status = Status::Idle);
         hub.observe_state(&core.lock());
-        hub.dispatch();
+        hub.dispatch(false, |_| true);
         assert!(hub.drain_commands().is_empty());
         core.edit(&id, |t| t.status = Status::Failed);
         core.edit(&id, |t| t.status = Status::Running);
@@ -887,11 +907,62 @@ mod tests {
         core.edit(&id, |t| t.status = Status::Failed);
         hub.observe_state(&core.lock());
         assert!(hub.drain_commands().is_empty());
-        hub.dispatch();
+        hub.dispatch(false, |_| true);
         let sent = hub.drain_commands();
         assert_eq!(sent.len(), 1);
         assert!(sent[0].starts_with("{\"push\"") && sent[0].contains("stopped with an error"), "{}", sent[0]);
         assert_eq!(hub.recent().as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn the_phone_waits_while_leo_is_in_use_and_gets_only_what_is_still_news() {
+        let dir = TestDir::new();
+        let (core, read) = thread(&dir);
+        core.update(|st| st.settings.remote = true);
+        let project = core.lock().thread(&read).unwrap().project.clone();
+        let [unread, asking, answered] = [(); 3].map(|_| core.new_thread(&project, Provider::Claude, "default", None));
+        let hub = PushHub::load(&core.store, ["T"]);
+        hub.handle_helper_line(r#"{"vapid":{"public":"PUB","private":"PRIV"}}"#, &core.store);
+        hub.subscribe(&core.store, &json!({"endpoint": "https://web.push.apple.com/a", "keys": {"p256dh": "abc", "auth": "def"}}), "T").unwrap();
+        let set = |id: &str, status: Status| {
+            core.edit(id, |t| {
+                t.turn += u64::from(status == Status::Running);
+                t.status = status;
+            });
+            hub.observe_state(&core.lock());
+        };
+        let tick = || {
+            hub.dispatch(core.in_use(), |a| crate::core::still_news(&core.lock(), &a.thread_id, a.kind == AlertKind::Approval));
+            hub.drain_commands()
+        };
+        hub.observe_state(&core.lock());
+        core.note_use(true, false);
+        for id in [&read, &unread, &asking, &answered] {
+            set(id, Status::Running);
+        }
+        for id in [&asking, &answered] {
+            set(id, Status::WaitingApproval);
+        }
+        for _ in 0..2 {
+            for id in [&read, &unread] {
+                set(id, Status::Running);
+                set(id, Status::Idle);
+            }
+        }
+        assert!(tick().is_empty());
+        assert_eq!(hub.pending.lock().unwrap().len(), 4, "one per thread and kind");
+        core.mark_seen(&read);
+        set(&answered, Status::Running);
+        assert!(tick().is_empty());
+
+        core.note_use(false, false);
+        let sent = tick();
+        assert_eq!(sent.len(), 2, "{sent:?}");
+        assert!([&unread, &asking].into_iter().all(|id| sent.iter().any(|line| line.contains(id.as_str()))));
+        assert!(tick().is_empty());
+
+        set(&answered, Status::Idle);
+        assert_eq!(tick().len(), 1, "in another app it is sent at once");
     }
 
     #[test]

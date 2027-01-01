@@ -5714,7 +5714,7 @@ mod tests {
         assert_eq!(app.thread.as_deref(), Some(source.as_str()), "a side chat never opens as a thread of its own");
         assert!(app.editor.tab == changes::RightTab::SideChat && app.show_changes);
         assert_eq!(app.side_chat_on_screen().as_deref(), Some(side.as_str()));
-        assert!(app.on_screen(&side, Some(&side)));
+        assert!(app.showing(&side));
         app.editor.tab = changes::RightTab::Changes;
         assert!(app.side_chat_on_screen().is_none());
 

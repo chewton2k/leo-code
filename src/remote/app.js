@@ -1708,6 +1708,19 @@ function rememberThreads(threads, macId) {
     if (isRemoteMac(macId)) envRowPreviews.set(previewKey(t.id, macId), t);
     else rowPreview.set(t.id, t);
   }
+  clearHandledAlerts(threads, isRemoteMac(macId) ? macId : "");
+}
+
+async function clearHandledAlerts(threads, macId) {
+  if (document.visibilityState !== "visible" || window.Notification?.permission !== "granted") return;
+  try {
+    const registration = await navigator.serviceWorker?.getRegistration();
+    for (const shown of (await registration?.getNotifications()) || []) {
+      const { thread, mac, kind } = shown.data || {};
+      const row = (mac || "") === macId && threads.find((t) => t.id === thread);
+      if (row && (kind === "approval" ? row.status !== "WaitingApproval" : row.read === true)) shown.close();
+    }
+  } catch {}
 }
 
 function providerInfo(id) {

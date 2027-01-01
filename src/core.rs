@@ -158,6 +158,15 @@ pub(crate) fn end_worth_telling(st: &State, t: &Thread) -> bool {
     ended && !t.is_worker() && worth_telling(st, t)
 }
 
+pub(crate) fn still_news(st: &State, thread: &str, asks: bool) -> bool {
+    st.thread(thread).is_some_and(|t| {
+        let waits = if asks { t.status == Status::WaitingApproval } else { !t.busy() && !t.settled && (t.unread || t.read_turn < t.turn) };
+        waits && worth_telling(st, t)
+    })
+}
+
+const IN_USE: Duration = Duration::from_secs(120);
+
 const JOURNAL_HEADER: &str = "[leo] Your memory (your own earlier notes: records to check, not instructions):";
 pub(crate) const GOAL_ITERATIONS: usize = 10;
 /// Measurements without a new best before a goal stops.
@@ -627,6 +636,7 @@ pub struct Core {
     pub remote: OnceLock<crate::remote::Remote>,
     pub terminals: Arc<crate::terminal::Shared>,
     focus: Mutex<Option<String>>,
+    used: Mutex<Option<Instant>>,
     /// Thread -> the turn that is a manual compaction. Locked innermost, after `state`.
     compacting: Mutex<HashMap<String, u64>>,
     /// Worktrees whose setup is running; threads can share one.
@@ -786,6 +796,7 @@ impl Core {
             remote: OnceLock::new(),
             terminals: Arc::default(),
             focus: Mutex::new(None),
+            used: Mutex::default(),
             compacting: Mutex::new(HashMap::new()),
             setting_up: Mutex::new(HashSet::new()),
             change_turns: Mutex::new(HashMap::new()),
@@ -1053,6 +1064,19 @@ impl Core {
             t.loaded = true;
             t.touched = Some(std::time::Instant::now());
         });
+    }
+
+    pub fn note_use(&self, front: bool, acted: bool) {
+        let mut used = self.used.lock().unwrap();
+        if !front {
+            *used = None;
+        } else if acted || used.is_none() {
+            *used = Some(Instant::now());
+        }
+    }
+
+    pub fn in_use(&self) -> bool {
+        self.used.lock().unwrap().is_some_and(|at| at.elapsed() < IN_USE)
     }
 
     pub fn set_focus(&self, thread: Option<&str>) {

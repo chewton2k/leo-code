@@ -7,7 +7,7 @@ use std::process::{Command, Stdio};
 const SETTINGS_TABS: [(&str, &str, &str, &str); 9] = [
     (icon::SLIDERS_HORIZONTAL, "General", "tab-general", "model effort new threads reply style plan auto continue sending send enter queue steer separate copy worktree folder pull request merge squash rebase template"),
     (icon::PLUG, "Providers", "tab-providers", "claude codex antigravity sign in out cli path model effort priority limit auto-switch overload backup model wait"),
-    (icon::TREE_STRUCTURE, "Agents", "tab-agents", "workers notify notifications sound finished approval fails awake idle usage cache context approvals permissions profiles storage build files memory computer routing advanced lead recent runs"),
+    (icon::TREE_STRUCTURE, "Agents", "tab-agents", "workers notify notifications sound phone quiet finished approval fails awake idle usage cache context approvals permissions profiles storage build files memory computer routing advanced lead recent runs"),
     (icon::KEYBOARD, "Shortcuts", "tab-shortcuts", "keyboard keybindings keys"),
     (icon::INFO, "About", "tab-about", "version update data folder diagnostics"),
     (icon::PALETTE, "Appearance", "tab-appearance", "theme dark light system background sky bamboo mountain lake planet lighthouse deep sea none strength subtle bright accent color blue green violet amber rose compact sidebar settle finished threads rows comfortable tools activity folded open hidden code terminal text size plan usage clock time 12 24 hour reduce motion zoom scale transcript font size chat width reading"),
@@ -1497,6 +1497,7 @@ impl App {
                     next.sound_name = DEFAULTS.sound_name.clone();
                 }
             });
+            switch_setting(ui, false, "Quiet my phone while I use Leo here", "Alerts reach your phone after 2 minutes away", &mut next.phone_quiet, DEFAULTS.phone_quiet);
         });
         if test {
             play_sound(&next.sound_name);
