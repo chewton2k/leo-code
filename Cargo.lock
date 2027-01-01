@@ -1902,7 +1902,7 @@ dependencies = [
 
 [[package]]
 name = "leo-code"
-version = "0.1.158"
+version = "0.1.159"
 dependencies = [
  "alacritty_terminal",
  "async-trait",
