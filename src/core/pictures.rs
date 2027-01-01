@@ -3,6 +3,7 @@ use std::path::PathBuf;
 
 const PER_ROW: usize = 12;
 const CANDIDATES: usize = 64;
+const LONGEST: usize = 1024;
 
 impl Core {
     pub(crate) fn note_pictures(&self, id: &str, turn: u64, call: &str, output: &str, made: Option<&Path>) {
@@ -31,11 +32,11 @@ impl Core {
                 Some(made) if tool == "generate_image" => vec![made.to_path_buf()],
                 _ => vec![PathBuf::from(&cwd), std::env::temp_dir(), "/tmp".into()],
             };
-            let folders: Vec<PathBuf> = folders.iter().filter_map(|folder| folder.canonicalize().ok()).collect();
-            let text = format!("{}\n{}\n{output}", item.text, item.detail).replace("\\n", "\n");
+            let real: Vec<PathBuf> = folders.iter().filter_map(|folder| folder.canonicalize().ok()).collect();
+            let text = format!("{}\n{}\n{output}", item.text, item.detail).replace("\\n", "\n").replace("\\ ", " ");
             let mut found: Vec<Picture> = vec![];
-            for path in paths(&text) {
-                if let Some(picture) = checked(&cwd, path, &walls, made, Some((folders.as_slice(), started)))
+            for path in paths(&text, folders.iter().chain(&real)) {
+                if let Some(picture) = checked(&cwd, path, &walls, made, Some((real.as_slice(), started)))
                     && !found.iter().any(|old| old.path == picture.path)
                 {
                     found.push(picture);
@@ -56,14 +57,44 @@ impl Core {
     }
 }
 
-fn paths(text: &str) -> Vec<&str> {
+fn ends_path(c: char) -> bool {
+    c.is_whitespace() || "\"'`()<>[]{}|;,=\\".contains(c)
+}
+
+fn paths_inside<'a>(text: &'a str, folder: &Path) -> Vec<&'a str> {
+    let start = format!("{}/", folder.to_string_lossy().trim_end_matches('/'));
+    if start.len() == 1 {
+        return vec![];
+    }
+    text.match_indices(&start).filter_map(|(at, _)| {
+        let rest = &text[at..];
+        let rest = rest.char_indices().nth(LONGEST).map_or(rest, |(end, _)| &rest[..end]);
+        for (end, c) in rest.char_indices().filter(|(end, c)| *end >= start.len() && ends_path(*c)).chain([(rest.len(), '\n')]) {
+            let path = rest[..end].trim_end_matches(['.', ':', '!']);
+            if crate::ui::is_picture(Path::new(path)) {
+                return Some(path);
+            }
+            if !c.is_whitespace() || c.is_control() {
+                break;
+            }
+        }
+        None
+    }).take(CANDIDATES).collect()
+}
+
+fn paths<'a>(text: &'a str, folders: impl Iterator<Item = &'a PathBuf>) -> Vec<&'a str> {
     let mut found: Vec<&str> = vec![];
-    for word in text.split(|c: char| c.is_whitespace() || "\"'`()<>[]{}|;,=\\".contains(c)) {
+    for path in folders.flat_map(|folder| paths_inside(text, folder)) {
+        if !found.contains(&path) {
+            found.push(path);
+        }
+    }
+    for word in text.split(ends_path) {
         let word = word.trim_end_matches(['.', ':', '!']);
         let word = word.strip_prefix("file://").unwrap_or(word);
         if !word.contains("://") && crate::ui::is_picture(Path::new(word)) && !found.contains(&word) {
             found.push(word);
-            if found.len() == CANDIDATES {
+            if found.len() >= CANDIDATES {
                 break;
             }
         }
@@ -142,6 +173,41 @@ mod tests {
         let saved = serde_json::to_string(st.thread(&id).unwrap().items.last().unwrap()).unwrap();
         assert!(serde_json::from_str::<Item>(&saved).unwrap().pictures == *kept);
         assert!(!serde_json::to_string(&Item::new(Kind::Tool, "x")).unwrap().contains("pictures"), "older rows stay as they were");
+    }
+
+    #[test]
+    fn a_picture_in_a_folder_with_a_space_is_found() {
+        let (home, work) = (TestDir::new(), TestDir::new());
+        let data = home.0.join("Application Support");
+        let core = Core::new(Store::open(data.clone()), || {});
+        let folder = work.0.join("My App");
+        std::fs::create_dir_all(folder.join("out")).unwrap();
+        std::fs::create_dir_all(data.join("screenshots")).unwrap();
+        let project = core.open_project(&folder.to_string_lossy());
+        let id = core.new_thread(&project, Provider::Claude, "default", None);
+        let made = |text: &str, file: &Path, output: &str| {
+            let item = Item { running: Running::now(), ..Item::new(Kind::Tool, text) };
+            let call = item.id.clone();
+            core.edit(&id, |t| {
+                (t.turn, t.status) = (1, Status::Running);
+                t.items.push(item);
+            });
+            std::thread::sleep(Duration::from_millis(20));
+            std::fs::write(file, b"new").unwrap();
+            core.note_pictures(&id, 1, &call, output, None);
+            let st = core.lock();
+            let item = st.thread(&id).unwrap().items.iter().find(|i| i.id == call).unwrap();
+            item.pictures.iter().map(|p| Path::new(&p.path).file_name().unwrap().to_string_lossy().into_owned()).collect::<Vec<_>>()
+        };
+        let shot = data.join("screenshots/shot.png");
+        let output = serde_json::json!({ "path": shot }).to_string();
+        assert_eq!(made("mcp__leo__leo_run", &shot, &output), ["shot.png"]);
+        let plain = folder.join("out/plain.png");
+        assert_eq!(made("Bash make", &plain, &format!("wrote {} and more.", plain.display())), ["plain.png"]);
+        let spaced = folder.join("out/two words.png");
+        let escaped = spaced.to_string_lossy().replace(' ', "\\ ");
+        assert_eq!(made(&format!("Bash draw {escaped}"), &spaced, ""), ["two words.png"]);
+        assert!(made("mcp__leo__leo_run", &plain, &plain.to_string_lossy()).is_empty(), "leo_run only makes screenshots");
     }
 
     #[test]
