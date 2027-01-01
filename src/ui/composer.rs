@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering::Relaxed;
 
 const MENU_ROWS: usize = 8;
+const NEW_THREAD_TOOLS: f32 = 168.0;
 const EFFORT_SETTLES: Duration = Duration::from_millis(600);
 const EFFORT_NOTE: Duration = Duration::from_secs(2);
 const IMAGE_EXT: [&str; 5] = ["png", "jpg", "jpeg", "gif", "webp"];
@@ -1536,8 +1537,10 @@ impl App {
                     .desired_rows(2)
                     .frame(egui::Frame::NONE)
                     .desired_width(f32::INFINITY);
-                let single_row_width = if busy { 560.0 } else if t.is_none() { 540.0 } else { 440.0 };
-                let stacked = ui.available_width() < single_row_width;
+                let single_row_width: f32 = if busy { 560.0 } else if t.is_none() { 540.0 } else { 440.0 };
+                let width_id = edit_id.with("controls-width");
+                let known = ui.data(|d| d.get_temp::<f32>(width_id));
+                let stacked = ui.available_width() < single_row_width.max(known.filter(|_| t.is_none()).map_or(0.0, |width| width + NEW_THREAD_TOOLS));
                 let footer_height = if stacked { 64.0 + ui.spacing().item_spacing.y } else { 32.0 };
                 let pair_height = if t.is_none() && self.second.is_some() { 64.0 } else { 0.0 };
                 let edit_height = (ui.available_height() - footer_height - pair_height - ui.spacing().item_spacing.y).clamp(0.0, 168.0);
@@ -1589,10 +1592,13 @@ impl App {
                     egui::lerp(0.72..=1.0, ui.ctx().animate_bool_responsive(edit_id.with("controls-fade"), active_controls))
                 };
                 if stacked {
-                    ui.horizontal_wrapped(|ui| {
+                    let row = ui.horizontal_wrapped(|ui| {
                         ui.multiply_opacity(tools_fade);
-                        ui.scope_builder(egui::UiBuilder::new().id(edit_id.with("controls")), |ui| self.footer_controls(ui, t));
-                    });
+                        ui.scope_builder(egui::UiBuilder::new().id(edit_id.with("controls")), |ui| self.footer_controls(ui, t)).response.rect
+                    }).inner;
+                    if row.height() < 40.0 {
+                        ui.data_mut(|d| d.insert_temp(width_id, row.width()));
+                    }
                 }
                 ui.horizontal(|ui| {
                     ui.set_min_height(32.0);
@@ -1603,8 +1609,6 @@ impl App {
                         self.draft_tools(ui, t, edit_id, &mut preview);
                     });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let width_id = edit_id.with("controls-width");
-                        let known = ui.data(|d| d.get_temp::<f32>(width_id));
                         let reserved = if stacked { 0.0 } else { known.map_or(f32::INFINITY, |width| width + 16.0) };
                         self.footer_actions(ui, t, stop_shortcut && t.is_none_or(|t| t.status != Status::WaitingApproval), reserved);
                         if !stacked {

@@ -762,7 +762,10 @@ impl App {
             folds.push((id, name, threads, open, progress, height));
         }
         if short {
-            egui::ScrollArea::vertical().id_salt("sidebar-short").max_height(room).auto_shrink(false).show(ui, |ui| self.sidebar_body(ui, None));
+            ui.scope(|ui| {
+                slim_bar(ui);
+                egui::ScrollArea::vertical().id_salt("sidebar-short").max_height(room).auto_shrink(false).show(ui, |ui| self.sidebar_body(ui, None));
+            });
         } else {
             let end = ui.cursor().top() + room;
             self.sidebar_body(ui, Some(end));
@@ -781,8 +784,7 @@ impl App {
             }
             if height > 4.0 {
                 ui.scope(|ui| {
-                    ui.spacing_mut().scroll.floating = false;
-                    ui.spacing_mut().scroll.bar_width = 5.0;
+                    slim_bar(ui);
                     ui.multiply_opacity(progress);
                     egui::ScrollArea::vertical().id_salt(id).min_scrolled_height(0.0).max_height(height - 4.0)
                         .auto_shrink(false).show(ui, |ui| self.thread_rows(ui, &threads, listed));
@@ -1111,7 +1113,10 @@ impl App {
         };
         match end {
             Some(end) => {
-                egui::ScrollArea::vertical().id_salt("projects").max_height((end - ui.cursor().top()).max(0.0)).auto_shrink(false).show(ui, list);
+                ui.scope(|ui| {
+                    slim_bar(ui);
+                    egui::ScrollArea::vertical().id_salt("projects").max_height((end - ui.cursor().top()).max(0.0)).auto_shrink(false).show(ui, list);
+                });
             }
             None => {
                 ui.scope(|ui| {

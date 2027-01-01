@@ -2106,7 +2106,7 @@ input:focus,
   padding: 8px 12px;
   text-align: left;
   border-bottom: 1px solid var(--card-line);
-  white-space: nowrap;
+  min-width: 96px;
 }
 
 .assistant th {

@@ -111,13 +111,17 @@ fn split_button(ui: &mut Ui, split: &Split, more: impl FnOnce(&mut Ui)) -> (Opti
             (None, false) => (p().accent, p().on_accent),
         };
         let radius = |left: bool| if left { CornerRadius { nw: 9, sw: 9, ne: 0, se: 0 } } else { CornerRadius { nw: 0, sw: 0, ne: 9, se: 9 } };
+        let room = (ui.available_width() - 33.0).max(0.0);
         let button = egui::Button::new((ico(way.glyph()).size(15.0).color(ink), RichText::new(split.label).font(medium(13.0)).color(ink)))
             .fill(fill)
             .stroke(Stroke::NONE)
             .corner_radius(radius(true))
             .truncate()
-            .min_size(egui::vec2(ui.available_width() - 33.0, HEIGHT));
-        let main = ui.add_enabled(split.off.is_none(), button).on_hover_text(split.tip).on_disabled_hover_text(split.off.unwrap_or_default());
+            .min_size(egui::vec2(room, HEIGHT));
+        let main = ui.scope(|ui| {
+            ui.set_max_width(room);
+            ui.add_enabled(split.off.is_none(), button)
+        }).inner.on_hover_text(split.tip).on_disabled_hover_text(split.off.unwrap_or_default());
         let mut pressed = (main.clicked() && steady).then_some(Pressed::Main);
         let caret = egui::Button::new(ico(icon::CARET_DOWN).size(12.0).color(ink))
             .fill(fill)

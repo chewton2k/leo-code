@@ -382,6 +382,12 @@ pub(super) fn menu_list(ui: &mut Ui) {
     ui.spacing_mut().icon_spacing = 8.0;
 }
 
+pub(super) fn slim_bar(ui: &mut Ui) {
+    let scroll = &mut ui.spacing_mut().scroll;
+    scroll.floating = false;
+    scroll.bar_width = 5.0;
+}
+
 pub(super) fn menu_switch(ui: &mut Ui, label: &str, on: &mut bool) -> egui::InnerResponse<(bool, egui::Rect)> {
     let size = egui::vec2(ui.available_width(), 34.0);
     let row = ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center), |ui| {

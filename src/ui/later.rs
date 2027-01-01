@@ -333,7 +333,11 @@ impl App {
                         {
                             self.back_to_draft(&t.id, &later.text, later.images);
                         }
-                        let send = egui::Button::new((ico(icon::ARROW_UP).color(p().muted), RichText::new("Send now").size(13.0).color(p().muted)));
+                        let mut send = egui::Atoms::new(ico(icon::ARROW_UP).color(p().muted));
+                        if size.x >= 420.0 {
+                            send.push_right(RichText::new("Send now").size(13.0).color(p().muted));
+                        }
+                        let send = egui::Button::new(send);
                         if composer::queue_button(ui, send, "Send now", None)
                             && let Err(Some(why)) = self.core.send_waiting_now(&t.id, &later.id)
                         {

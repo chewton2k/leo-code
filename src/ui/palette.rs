@@ -853,6 +853,7 @@ impl App {
                         DisplayRow::Item(i) => acc + row_h(*i) + if *i == sel && offering { ACTS_H + 1.0 } else { 0.0 },
                     });
                     let height = (total_h + display_rows.len().saturating_sub(1) as f32 * 1.0).min((window - top - PALETTE_REST).clamp(80.0, 380.0));
+                    slim_bar(ui);
                     let scroll = egui::ScrollArea::vertical().id_salt(heading).min_scrolled_height(height).max_height(height).auto_shrink([false, true]);
                     let scroll = if reset_scroll { scroll.vertical_scroll_offset(0.0) } else { scroll };
                     let moved = !up && !down && !enter && !edit.changed() && ctx.input(|i| i.pointer.delta() != egui::Vec2::ZERO);

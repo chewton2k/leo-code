@@ -3,7 +3,7 @@ use crate::core::pr_helper::PullEdit;
 use crate::git::Check;
 use crate::state::Made;
 
-const WIDE: f32 = 560.0;
+const WIDE: f32 = 720.0;
 const WAIT: Duration = Duration::from_secs(45);
 const AGAIN: Duration = Duration::from_secs(5);
 const STEPS_AGAIN: Duration = Duration::from_secs(15);

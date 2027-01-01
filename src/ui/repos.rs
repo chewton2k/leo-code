@@ -245,6 +245,7 @@ impl App {
         let shown = repos.iter().find(|p| Some(&p.id) == shown.as_ref()).cloned();
         let label = shown.as_ref().map_or("All repos", |p| p.name.as_str()).to_string();
         let width = ui.painter().layout_no_wrap(label.clone(), medium(13.0), p().text).size().x.min(180.0) + if shown.is_some() { 64.0 } else { 40.0 };
+        let width = width.min(ui.available_width());
         ui.allocate_ui(egui::vec2(width, 30.0), |ui| {
             ui.painter().rect_filled(ui.max_rect(), 8, p().tint);
             let button = row_of(ui, 30.0, "Choose a repo", false, 0.0, |ui| {

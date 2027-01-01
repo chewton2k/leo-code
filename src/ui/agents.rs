@@ -181,7 +181,7 @@ pub(crate) fn activity(t: &Thread) -> String {
         Status::Idle if !t.last_turn_stopped && !t.harness.measuring => t.final_text.as_ref(),
         _ => None,
     };
-    summary.unwrap_or(&t.harness.task).chars().take(160).take_while(|&c| !matches!(c, '\n' | '\r')).collect()
+    summary.unwrap_or(&t.harness.task).chars().take(160).take_while(|&c| !matches!(c, '\n' | '\r')).filter(|&c| c != '`').collect()
 }
 
 fn agent_sections(st: &State, seen_turn: &HashMap<String, u64>) -> [Vec<AgentRow>; AgentGroup::ALL.len()] {

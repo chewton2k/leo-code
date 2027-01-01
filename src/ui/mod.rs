@@ -1508,7 +1508,7 @@ impl App {
                     .corner_radius(16)
                     .inner_margin(Margin { left: 28, right: 28, top: 0, bottom: 20 })
                     .show(ui, |ui| {
-                        ui.set_width((scrim_rect.width() - 56.0).clamp(280.0, 960.0));
+                        ui.set_width((scrim_rect.width() - 112.0).clamp(280.0, 960.0));
                         let header = ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 60.0), Layout::left_to_right(Align::Center), |ui| {
                             ui.label(RichText::new("Shortcuts").font(medium(17.0)).color(p().text));
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1552,6 +1552,7 @@ impl App {
                             });
                         };
                         let two_cols = ui.available_width() >= 600.0;
+                        slim_bar(ui);
                         egui::ScrollArea::vertical()
                             .id_salt("shortcut-keys-scroll")
                             .min_scrolled_height(max_h)
@@ -1971,14 +1972,13 @@ impl eframe::App for App {
                 }
             } else {
                 let full = ui.max_rect();
-                let on_thread = self.thread.is_some() && !self.page_open();
                 // Once the side panel is closing, judge by the room it leaves, so the card slides in with it instead of popping in halfway.
                 self.side.fits = if self.show_changes { full.width() } else { room } >= details::CARD_NEEDS;
                 let card = !self.page_open() && self.side.fits && !self.show_changes && self.core.lock().settings.details_card;
                 if !self.page_open() {
                     let shown = ctx.animate_bool_responsive(egui::Id::new("overview-card").with("animation"), card);
                     let column = full.width() - details::CARD_WIDTH * shown;
-                    let reading = on_thread.then(|| (full.left() + column / 2.0, (column - 40.0).clamp(0.0, crate::theme::chat_width())));
+                    let reading = Some((full.left() + column / 2.0, (column - 40.0).clamp(0.0, crate::theme::chat_width())));
                     sky::paint(ui, full, &background, &background_strength, reading);
                 }
                 self.side.card = card;

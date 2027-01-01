@@ -1444,6 +1444,13 @@ fn delegate(
         let allowed = |p: Provider, m: &str| {
             lead.is_none_or(|rank| model_rank(core, p, m).is_some_and(|worker| worker <= rank + usize::from(advisor)))
         };
+        let (model, effort) = match prov {
+            Provider::Agy if !allowed(prov, &model) => {
+                let small = crate::agy::model_for("small", &core.lock().agy_models);
+                if allowed(prov, &small) { (small, effort) } else { (model, effort) }
+            }
+            _ => (model, effort),
+        };
         let profile_model = routed_profile.and_then(|p| p.model.as_deref());
         let profile_capped = profile_model.is_some_and(|m| !allowed(prov, m));
         let (prov, model, effort) = if let Some(m) = profile_model.filter(|m| allowed(prov, m)) {
@@ -4058,6 +4065,24 @@ mod tests {
         let code = format!("return leo.delegate({{task: '{TASK}', provider: 'agy', pack: false}})");
         let child = run_with(&c, &lead, &code, RUN_LIMIT, |_, _, _| {}).unwrap();
         assert_eq!(c.lock().thread(&child).unwrap().provider, Provider::Agy);
+    }
+
+    #[test]
+    fn a_sonnet_leads_medium_antigravity_worker_steps_down_to_an_allowed_model() {
+        let (c, _dir) = core();
+        let lead = parent(&c, 0);
+        c.edit(&lead, |t| (t.provider, t.model) = (Provider::Claude, "claude-sonnet-5-6".into()));
+        let listed = ["gemini-helium", "gemini-4-hydrogen"].map(|m| (m.to_string(), m.to_string()));
+        c.update(|st| (st.settings.task_routing, st.settings.agy.enabled, st.agy_models) = (true, true, listed.to_vec()));
+        let made = |tier: &str| {
+            let code = format!("return leo.delegate({{task: '{TASK}', provider: 'agy', tier: '{tier}', pack: false}})");
+            let child = run_with(&c, &lead, &code, RUN_LIMIT, |_, _, _| {}).unwrap();
+            let st = c.lock();
+            let t = st.thread(&child).unwrap();
+            (t.provider, t.model.clone())
+        };
+        assert_eq!(made("medium"), (Provider::Agy, "gemini-4-hydrogen".into()));
+        assert_eq!(made("small"), (Provider::Agy, "gemini-4-hydrogen".into()));
     }
 
     #[test]

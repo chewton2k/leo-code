@@ -2537,6 +2537,7 @@ impl App {
             ui.painter().rect_filled(nav, corners, p().ground);
             ui.painter().vline(nav.right(), nav.y_range(), Stroke::new(1.0, p().line));
             let mut side = ui.new_child(egui::UiBuilder::new().id_salt("settings-nav").max_rect(nav.shrink(12.0)).layout(Layout::top_down(Align::Min)));
+            slim_bar(&mut side);
             egui::ScrollArea::vertical().id_salt("settings-nav-scroll").show(&mut side, |ui| self.settings_nav(ui));
             // Ends above the rounded corner, or the scroll fade paints a square one over it.
             let body = rect.with_min_x(nav.right() + 1.0).with_max_y(rect.bottom() - 16.0);

@@ -636,9 +636,17 @@ impl CommonMarkViewerInternal {
                 rest = &rest[at..];
             }
             ui.label(self.text_style.to_richtext(ui, rest));
+        } else if text.starts_with(' ') && self.row_full(ui) {
+            ui.label(self.text_style.to_richtext(ui, text.trim_start_matches(' ')));
         } else {
             ui.label(rich_text);
         }
+    }
+
+    fn row_full(&self, ui: &Ui) -> bool {
+        let space = egui::WidgetText::from(self.text_style.to_richtext(ui, " "));
+        let space = space.into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::FontSelection::Default).size().x;
+        ui.available_size_before_wrap().x < space
     }
 
     fn code_break(&self, text: &str, ui: &Ui) -> Option<usize> {

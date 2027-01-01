@@ -2681,6 +2681,19 @@ impl App {
         }
     }
 
+    fn line_switches(&mut self, ui: &mut Ui) {
+        let (mut hidden, mut wrap) = {
+            let st = self.core.lock();
+            (st.settings.diff_spacing, st.settings.diff_wrap)
+        };
+        let spacing = menu_switch(ui, "Hide spacing changes", &mut hidden).inner.0;
+        let wrapped = menu_switch(ui, "Wrap long lines", &mut wrap).inner.0;
+        if spacing || wrapped {
+            self.core.update(|st| (st.settings.diff_spacing, st.settings.diff_wrap) = (hidden, wrap));
+            ui.close();
+        }
+    }
+
     fn changes_summary(&mut self, ui: &mut Ui, view: &crate::git::ChangeView, folders: &BTreeSet<&str>, store: egui::Id, all: bool) -> bool {
         let mut scope = all;
         let split = self.core.lock().settings.diff_split;
@@ -2694,26 +2707,41 @@ impl App {
                     if refresh.clicked() {
                         self.refresh_changes(ui.ctx());
                     }
-                    if !folders.is_empty() {
-                        let folded_all = folders.iter().all(|dir| folded(ui, store, dir));
-                        let (glyph, tip) = if folded_all { (icon::ARROWS_OUT_LINE_VERTICAL, "Expand folders") } else { (icon::ARROWS_IN_LINE_VERTICAL, "Collapse folders") };
-                        if toggle_button(ui, glyph, tip, "", false).clicked() {
-                            for dir in folders {
-                                ui.data_mut(|d| d.insert_temp(store.with(("folder", *dir)), !folded_all));
+                    let folded_all = folders.iter().all(|dir| folded(ui, store, dir));
+                    let (fold_glyph, fold_tip) = if folded_all { (icon::ARROWS_OUT_LINE_VERTICAL, "Expand folders") } else { (icon::ARROWS_IN_LINE_VERTICAL, "Collapse folders") };
+                    let split_tip = if split { "Unified diff" } else { "Split diff" };
+                    let (mut fold, mut swap) = (false, false);
+                    if whole < 360.0 {
+                        let more = toggle_button(ui, icon::DOTS_THREE, "View options", "", false);
+                        self.hot.insert("diff-view", more.rect);
+                        egui::Popup::menu(&more).show(|ui| {
+                            menu_list(ui);
+                            fold = !folders.is_empty() && menu_item(ui, fold_glyph, fold_tip, "", p().text).clicked();
+                            swap = menu_item(ui, icon::COLUMNS, split_tip, "", p().text).clicked();
+                            if fold || swap {
+                                ui.close();
                             }
+                            self.line_switches(ui);
+                        });
+                    } else {
+                        fold = !folders.is_empty() && toggle_button(ui, fold_glyph, fold_tip, "", false).clicked();
+                        let layout = toggle_button(ui, icon::COLUMNS, split_tip, "", split);
+                        self.hot.insert(if split { "diff-unified" } else { "diff-split" }, layout.rect);
+                        swap = layout.clicked();
+                        self.spacing_button(ui);
+                        self.wrap_button(ui);
+                    }
+                    if fold {
+                        for dir in folders {
+                            ui.data_mut(|d| d.insert_temp(store.with(("folder", *dir)), !folded_all));
                         }
                     }
-                    let tip = if split { "Unified diff" } else { "Split diff" };
-                    let layout = toggle_button(ui, icon::COLUMNS, tip, "", split);
-                    self.hot.insert(if split { "diff-unified" } else { "diff-split" }, layout.rect);
-                    if layout.clicked() {
+                    if swap {
                         self.core.update(|st| st.settings.diff_split = !split);
                         if !split && whole < diff::SPLIT_EXPANDS_BELOW {
                             self.editor.expanded = true;
                         }
                     }
-                    self.spacing_button(ui);
-                    self.wrap_button(ui);
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                         if self.git_thread.is_some() {
                             let label = format!("All · {}", view.all_files);
@@ -2760,17 +2788,33 @@ impl App {
                             self.tick(&file.viewed, !on);
                         }
                     }
-                    if ui.add_enabled_ui(file.status != 'D', |ui| toggle_button(ui, icon::ARROW_SQUARE_OUT, "Open in editor", "", false)).inner.clicked() {
+                    let on_disk = file.status != 'D';
+                    let (mut open, mut copy) = (false, false);
+                    if wide {
+                        open = ui.add_enabled_ui(on_disk, |ui| toggle_button(ui, icon::ARROW_SQUARE_OUT, "Open in editor", "", false)).inner.clicked();
+                        copy = toggle_button(ui, icon::COPY, "Copy path", "", false).clicked();
+                    } else {
+                        let more = toggle_button(ui, icon::DOTS_THREE, "File options", "", false);
+                        self.hot.insert("diff-file", more.rect);
+                        egui::Popup::menu(&more).show(|ui| {
+                            menu_list(ui);
+                            open = ui.add_enabled_ui(on_disk, |ui| menu_item(ui, icon::ARROW_SQUARE_OUT, "Open in editor", "", p().text)).inner.clicked();
+                            copy = menu_item(ui, icon::COPY, "Copy path", "", p().text).clicked();
+                            if open || copy {
+                                ui.close();
+                            }
+                            if !file.lines.is_empty() {
+                                self.line_switches(ui);
+                            }
+                        });
+                        ui.add_space(4.0);
+                    }
+                    if open {
                         *editor = Some(file.path.clone());
                     }
-                    if toggle_button(ui, icon::COPY, "Copy path", "", false).clicked() {
+                    if copy {
                         ui.ctx().copy_text(file.path.clone());
                         self.toast_as(Tone::Good, "Copied path");
-                    }
-                    if !wide && !file.lines.is_empty() {
-                        self.spacing_button(ui);
-                        self.wrap_button(ui);
-                        ui.add_space(4.0);
                     }
                     ui.label(line_counts(file.added, file.removed));
                     ui.add_space(4.0);
@@ -3081,7 +3125,17 @@ impl App {
                 let (by, running, why) = self.opinion_from(&reviewer, view);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let label = if running { "Reviewing…" } else { "Review" };
-                    let review = ui.add(egui::Button::new((ico(icon::EYE).color(p().muted), RichText::new(label).color(p().muted), ico(icon::CARET_DOWN).size(12.0).color(p().faint))).frame_when_inactive(false));
+                    let mut face = egui::Atoms::new(ico(icon::EYE).color(p().muted));
+                    let roomy = ui.available_width() >= 120.0;
+                    if roomy {
+                        face.push_right(RichText::new(label).color(p().muted));
+                    }
+                    face.push_right(ico(icon::CARET_DOWN).size(12.0).color(p().faint));
+                    let mut review = ui.add(egui::Button::new(face).frame_when_inactive(false));
+                    review.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
+                    if !roomy {
+                        review = review.on_hover_text(label);
+                    }
                     self.hot.insert("review-menu", review.rect);
                     egui::Popup::menu(&review).show(|ui| {
                         menu_list(ui);
