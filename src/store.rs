@@ -226,7 +226,7 @@ fn land(disk: &DiskMap, path: &Path, stamp: Option<Stamp>, rest: &[Job], queue: 
     if stamp.is_some() && known.landing == Landing::Queued {
         known.stamp = stamp;
         known.landing = if waiting { Landing::Queued } else { Landing::Landed };
-    } else if waiting {
+    } else if waiting || stamp.is_none() {
         known.landing = Landing::Failed;
     } else {
         disk.remove(path);
@@ -264,8 +264,14 @@ fn holds_prefix(path: &Path, keep: u64, prefix: u64) -> bool {
 fn marks(items: &[Item]) -> u64 {
     let mut h = DefaultHasher::new();
     for i in items {
-        let answer = if let Kind::Approval { answer, .. } = &i.kind { *answer } else { None };
-        (&i.id, i.text.len(), i.detail.len(), i.diff.len(), i.done, i.attachments.len(), i.promoted_turn, i.snapshot.as_ref().map(|s| s.len()), std::mem::discriminant(&i.kind), answer).hash(&mut h);
+        match &i.kind {
+            Kind::Approval { answer, .. } => answer.hash(&mut h),
+            Kind::Review { state, .. } | Kind::Opinion { state, .. } => state.hash(&mut h),
+            Kind::Check { state, ms, then } => (state, ms, then).hash(&mut h),
+            Kind::Child { .. } | Kind::User | Kind::Assistant | Kind::Tool | Kind::Notice | Kind::Thinking => {}
+        }
+        (i.pictures.len(), i.dispatch.is_some(), i.peer.is_some()).hash(&mut h);
+        (&i.id, i.text.len(), i.detail.len(), i.diff.len(), i.done, i.attachments.len(), i.promoted_turn, i.snapshot.as_ref().map(|s| s.len()), std::mem::discriminant(&i.kind)).hash(&mut h);
     }
     h.finish()
 }
@@ -617,7 +623,7 @@ impl Store {
 
     pub(crate) fn read_items_for_restart(&self, thread: &str) -> (Vec<Item>, bool) {
         let path = self.thread_path(thread);
-        let waiting_save = self.disk.lock().unwrap_or_else(|e| e.into_inner()).get(&path).is_some_and(|d| d.landing != Landing::Landed);
+        let waiting_save = self.disk.lock().unwrap_or_else(|e| e.into_inner()).get(&path).is_some_and(|d| d.landing == Landing::Queued);
         if waiting_save {
             self.flush();
         }
@@ -778,13 +784,14 @@ impl Store {
         }
     }
 
-    /// Drop what is known of this thread's file (its transcript was dropped from memory), unless a save is still queued.
-    pub fn forget(&self, thread: &str) {
+    /// Drop what is known of this thread's file (its transcript was dropped from memory), unless a save is still queued or the last one failed: then it says no.
+    pub fn forget(&self, thread: &str) -> bool {
         let path = self.thread_path(thread);
         let mut disk = self.disk.lock().unwrap_or_else(|e| e.into_inner());
         if disk.get(&path).is_some_and(|d| d.landing == Landing::Landed) {
             disk.remove(&path);
         }
+        !disk.contains_key(&path)
     }
 
     /// Queued behind any pending write of the same file, so the delete wins.
@@ -2117,6 +2124,33 @@ mod tests {
     }
 
     #[test]
+    fn a_chat_reopened_after_a_failed_save_is_written_whole_by_the_next_one() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TestDir::new();
+        let store = open(&dir);
+        let path = store.thread_path("t");
+        let folder = path.parent().unwrap();
+        let mode = |mode| fs::set_permissions(folder, fs::Permissions::from_mode(mode)).unwrap();
+        let mut items = vec![Item::new(Kind::User, "one")];
+        store.save_items("t", &items);
+        store.flush();
+        items.push(Item::new(Kind::Assistant, "two"));
+        mode(0o500);
+        store.save_items("t", &items);
+        assert!(!store.forget("t"));
+        store.flush();
+        mode(0o700);
+        assert!(!store.forget("t"));
+        let mut back = store.read_items("t");
+        back.push(Item::new(Kind::User, "three"));
+        store.save_items("t", &back);
+        store.flush();
+        assert_eq!(rows(&path), values(&back));
+        assert!(store.forget("t"));
+        assert_eq!(store_errors(&store), 1);
+    }
+
+    #[test]
     fn a_chat_reopened_while_its_save_waits_comes_back_whole() {
         let dir = TestDir::new();
         let store = open(&dir);
@@ -2268,7 +2302,10 @@ mod tests {
         let dir = TestDir::new();
         let store = open(&dir);
         for (n, change) in changes.into_iter().enumerate() {
-            for (reload, full) in [(true, true), (true, false), (false, true)] {
+            for (reload, full) in [(true, true), (true, false), (false, true), (false, false)] {
+                if !reload && !full && n < 2 {
+                    continue;
+                }
                 let id = format!("{n}-{reload}-{full}");
                 let mut items = vec![
                     Item::new(Kind::Assistant, "text"),
@@ -2330,7 +2367,7 @@ mod tests {
             (seed >> 33) % n
         };
         for step in 0..400 {
-            match pick(12) {
+            match pick(20) {
                 0 => {
                     items.pop();
                 }
@@ -2357,7 +2394,19 @@ mod tests {
                     store.flush();
                     fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(b"{}\n").unwrap();
                 }
-                6 => store.forget("t"),
+                6 => {
+                    store.forget("t");
+                }
+                7 => items.push(Item::new(Kind::User, format!("ask {step}"))),
+                8 => {
+                    if let Some(ask) = items.iter_mut().rfind(|i| i.kind == Kind::User) {
+                        ask.snapshot = Some(format!("tree {step}"));
+                    }
+                }
+                9 => {
+                    let ask = items.iter().rposition(|i| i.kind == Kind::User).unwrap_or(0);
+                    items.truncate(ask);
+                }
                 _ => items.push(Item::new(Kind::Assistant, format!("step {step}"))),
             }
             if pick(2) == 0 { store.save_items("t", &items) } else { store.checkpoint_items("t", &items) }

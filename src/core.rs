@@ -1215,10 +1215,9 @@ impl Core {
         let busy_parents: Vec<String> = st.threads.iter().filter(|t| t.busy()).filter_map(|t| t.parent.clone()).collect();
         for t in &mut st.threads {
             let idle_long = t.touched.is_none_or(|at| at.elapsed() >= idle);
-            if t.loaded && !t.busy() && idle_long && focus.as_deref() != Some(&t.id) && !kept.contains(&t.id) && !busy_parents.contains(&t.id) && t.harness.awaiting.is_empty() {
+            if t.loaded && !t.busy() && idle_long && focus.as_deref() != Some(&t.id) && !kept.contains(&t.id) && !busy_parents.contains(&t.id) && t.harness.awaiting.is_empty() && self.store.forget(&t.id) {
                 t.items = Vec::new();
                 t.loaded = false;
-                self.store.forget(&t.id);
             }
         }
         let before = st.procs.len();
@@ -7762,6 +7761,7 @@ pub(crate) mod tests {
         }
         core.edit(&busy, |x| x.status = Status::Running);
         core.set_focus(Some(&shown));
+        core.store.flush();
         core.collect_garbage(Duration::ZERO);
         {
             let st = core.lock();
