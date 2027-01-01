@@ -19,6 +19,7 @@
     let added = "";
     for (const [name, value] of new Map(declared(style[1]))) {
       if (name.startsWith("--")) continue;
+      if (name === "stroke-dasharray" && value.split(/[\s,]+/).reduce((sum, part) => sum + parseFloat(part), 0) < 1) continue;
       bare = bare.replace(new RegExp(` ${name.replace(/[^\w-]/g, "")}="[^"]*"`), "");
       added += ` ${name}="${value.replace(/^(-?[\d.]+)px$/, "$1")}"`;
     }

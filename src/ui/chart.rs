@@ -2,6 +2,7 @@ use super::*;
 use eframe::egui::{pos2, vec2, CornerRadius, Galley, Rect, Shape};
 
 const SOURCE: usize = 16 * 1024;
+const BIGGEST: f64 = 1e300;
 const COLORS: usize = 8;
 const ROWS: usize = 60;
 const POINTS: usize = 400;
@@ -92,7 +93,7 @@ fn number(text: &str) -> Option<(f64, Unit)> {
         }
         rest = rest[word.len()..].trim_start();
     }
-    if rest.contains(|c: char| c.is_ascii_digit()) || !total.is_finite() {
+    if rest.contains(|c: char| c.is_ascii_digit()) || total > BIGGEST {
         return None;
     }
     Some((if negative { -total } else { total }, unit))
@@ -195,7 +196,7 @@ fn axis(low: f64, high: f64) -> (f64, f64, f64) {
     let low = if low >= 0.0 && low <= high * 0.6 { 0.0 } else { low };
     let high = if high <= 0.0 && high >= low * 0.6 { 0.0 } else { high };
     let span = if high > low { high - low } else { high.abs().max(1.0) };
-    let rough = span / 3.0;
+    let rough = (span / 3.0).max(1.0 / BIGGEST);
     let size = 10f64.powf(rough.log10().floor());
     let step = [1.0, 2.0, 2.5, 5.0, 10.0].into_iter().map(|n| n * size).find(|step| *step >= rough * 0.999).unwrap_or(rough);
     let bottom = (low / step + 1e-9).floor() * step;
@@ -260,8 +261,8 @@ fn bars(ui: &mut Ui, chart: &Chart, width: f32) {
     let (left, track) = if above { (0.0, width) } else { (label_w + 12.0, room) };
     let (low, high) = range(chart);
     let (low, high) = (low.min(0.0), high.max(0.0));
-    let scale = if high > low { track / (high - low) as f32 } else { 0.0 };
-    let zero = left - low as f32 * scale;
+    let long = |value: f64| if high > low { (value / (high - low)) as f32 * track } else { 0.0 };
+    let zero = left - long(low);
     let thick = if each > 1 { 12.0 } else { 16.0 };
     for row in &chart.rows {
         let label = line_of(ui, &row.label, reading(14.0), p().text, if above { width - value_w - 12.0 } else { label_w });
@@ -276,7 +277,7 @@ fn bars(ui: &mut Ui, chart: &Chart, width: f32) {
         painter.galley(pos2(rect.left(), middle - label.size().y * 0.5), label.clone(), p().text);
         for (at, value) in row.values.iter().enumerate() {
             let y = rect.top() + head + (at as f32 + 0.5) * pitch;
-            let end = zero + value.unwrap_or(0.0) as f32 * scale;
+            let end = zero + long(value.unwrap_or(0.0));
             if value.is_some_and(|value| value != 0.0) {
                 let (from, to) = if end >= zero { (zero, end.max(zero + 2.0)) } else { (end.min(zero - 2.0), zero) };
                 let bar = Rect::from_min_max(pos2(rect.left() + from, y - thick * 0.5), pos2(rect.left() + to, y + thick * 0.5));
@@ -467,6 +468,7 @@ mod tests {
         for text in ["n/a", "", "1/2", "10-20", "2026-01-01", "1e5", "1,5", "12 of 40", "v1.2.3", "1234,567"] {
             assert_eq!(number(text), None, "{text}");
         }
+        assert_eq!(number(&format!("17{}", "0".repeat(307))), None, "too big to draw");
     }
 
     #[test]
@@ -528,6 +530,32 @@ mod tests {
         assert_eq!(short(2500.0, 2500.0, Unit::Count, "$9k"), "$2.5k");
         assert_eq!(short(0.0, 20.0, Unit::Count, "4%"), "0%");
         assert_eq!(short(90.0, 30.0, Unit::Time, "2 min"), "1.5 min");
+    }
+
+    #[test]
+    fn huge_and_tiny_numbers_keep_their_shape() {
+        let (huge, tiny) = ("0".repeat(299), "0".repeat(322));
+        for (low, high) in [(-1e300, 1e300), (0.0, 1e300), (0.0, 5e-324)] {
+            let (bottom, top, step) = axis(low, high);
+            assert!(step > 0.0 && top > bottom && ((top - bottom) / step) < 6.0, "{low}..{high}: {bottom}..{top} by {step}");
+        }
+        for code in [format!("a: 9{huge}\nb: -9{huge}\nc: 45{}", &huge[1..]), format!("a: 0.{tiny}5\nb: -0.{tiny}5")] {
+            for form in ["bar", "line"] {
+                let chart = parse(&format!("type: {form}\n{code}")).unwrap();
+                let ctx = egui::Context::default();
+                crate::theme::install(&ctx);
+                let output = ctx.run_ui(Default::default(), |ui| show(ui, &chart, &code, egui::Id::new("chart")));
+                let bars: Vec<Rect> = output.shapes.iter().filter_map(|shape| match &shape.shape {
+                    Shape::Rect(bar) if bar.fill == hue(0) => Some(bar.rect),
+                    _ => None,
+                }).collect();
+                assert_eq!(bars.len(), if form == "bar" { chart.rows.len() } else { 0 });
+                assert!(bars.iter().all(|bar| bar.is_finite() && bar.width() <= WIDEST), "{bars:?}");
+                if let [all, _, half] = bars.as_slice() {
+                    assert!((half.width() * 2.0 - all.width()).abs() < 1.0, "{bars:?}");
+                }
+            }
+        }
     }
 
     #[test]
