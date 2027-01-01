@@ -1911,6 +1911,10 @@ fn opened(core: &Arc<Core>, remote: &Remote, state: &State, signed: [bool; Provi
     out["planOffer"] = plan_offer_json(state, signed, t);
     let open = shown(state, t);
     out["crew"] = state.crew(&t.id).filter(|c| if open { shown(state, c) } else { readable(state, &c.id).is_some() }).map(|c| summary(state, c)).collect();
+    if t.loaded {
+        let met: BTreeSet<&str> = t.items.iter().filter_map(|i| Some(i.peer.as_ref()?.thread.as_str())).collect();
+        out["peers"] = met.into_iter().filter_map(|id| Some(summary(state, readable(state, id)?))).collect();
+    }
     let jobs = jobs_json(core, state, t);
     if !jobs.is_empty() {
         out["jobs"] = json!(jobs);
@@ -2317,7 +2321,7 @@ fn item(provider: Provider, i: &Item, level: Level) -> Value {
     let edit = crate::asked::Edit::on(i).map(crate::asked::Edit::masked);
     let paths = tool_paths(i);
     let live = !i.done && i.is_command() && i.running.is_some_and(|running| running.output);
-    let signed_out = i.kind == Kind::Notice && crate::core::signed_out(&i.text);
+    let signed_out = i.kind == Kind::Notice && i.peer.is_none() && crate::core::signed_out(&i.text);
     let (text, detail) = if signed_out {
         (format!("{} is signed out. Sign in on your Mac.", provider.spoken()), String::new())
     } else if restricted {
@@ -2349,6 +2353,7 @@ fn item(provider: Provider, i: &Item, level: Level) -> Value {
         "attachments": i.attachments.len(),
         "failed": i.kind == Kind::Tool && i.failed(provider),
         "thread": child,
+        "peer": i.peer,
         "reviewBy": review_by,
         "reviewState": review_state,
         "review": review,
@@ -3745,7 +3750,7 @@ fn git_undo(core: &Arc<Core>, remote: &Remote, id: &str, body: &Value, token: &s
     }
     ensure_allowed(core, remote, token, peer.machine_id.as_deref(), Level::Approve)?;
     core.undo(id, item);
-    let said = core.lock().thread(id).and_then(|t| t.items.last()).map(|i| i.text.clone()).unwrap_or_default();
+    let said = core.lock().thread(id).and_then(|t| t.last_own_item()).map(|i| i.text.clone()).unwrap_or_default();
     if said.starts_with("Could not undo") {
         return Err(refused((409, said)));
     }
@@ -7575,6 +7580,48 @@ mod tests {
             gone.join() === "blob:c" && [...mediaCache.keys()].join() === "a,b"
         "#;
         assert!(page_says(format!("{page}{}{check}", page_part("function roomForMedia("))));
+    }
+
+    #[test]
+    fn a_phone_sees_what_another_thread_changed_and_said_while_it_exists() {
+        use crate::state::{Peer, PeerFolder, PeerNote};
+        let r = Running::new();
+        let project = r.core.lock().thread(&r.id).unwrap().project.clone();
+        let fox = r.core.new_thread(&project, Provider::Claude, "default", None);
+        r.core.edit(&fox, |t| t.title = "Add notes".into());
+        let peer = |what: PeerNote| Some(Peer { thread: fox.clone(), art: "fox".into(), who: "Fox".into(), what });
+        let mut changed = Item::new(Kind::Notice, "Note: Fox is also changing `src/orders.py`.");
+        changed.peer = peer(PeerNote::Changed { files: vec!["src/orders.py".into()], folder: PeerFolder::TheirCopy, live: true });
+        r.core.edit(&r.id, |t| t.items.push(changed));
+        r.core.message_peer(&fox, &r.id, "key ghp_abcdefghijklmnop").unwrap();
+        let seen = r.read();
+        let rows: Vec<&Value> = seen["items"].as_array().unwrap().iter().filter(|i| !i["peer"].is_null()).collect();
+        assert_eq!(rows[0]["peer"], json!({"thread": fox, "art": "fox", "who": "Fox", "what": {"Changed": {"files": ["src/orders.py"], "folder": "TheirCopy", "live": true}}}));
+        assert_eq!(rows[1]["peer"]["what"]["Said"], "[redacted: looks like a secret]");
+        assert!(!seen.to_string().contains("ghp_"));
+        let peers = seen["thread"]["peers"].as_array().unwrap();
+        assert_eq!((peers.len(), &peers[0]["id"], &peers[0]["title"]), (1, &json!(fox), &json!("Add notes")));
+        r.core.update(|st| st.threads.retain(|t| t.id != fox));
+        let seen = r.read();
+        assert_eq!(seen["thread"]["peers"], json!([]));
+        assert!(seen["items"].as_array().unwrap().iter().any(|i| i["peer"]["who"] == "Fox"));
+    }
+
+    #[test]
+    fn the_phone_words_a_row_about_another_thread_as_the_mac_does() {
+        let check = r#"
+            const el = (tag, css, text) => `<${tag}>${text}</${tag}>`;
+            const say = (what) => peerLine({ who: "Fox", what }).join("");
+            [
+                say({ Changed: { files: ["src/orders.py"], live: true } }) === "<b>Fox</b> is changing <code>orders.py</code>",
+                say({ Changed: { files: ["src/orders.py", "a", "b"], live: false } }) === "<b>Fox</b> changed <code>orders.py</code> and 2 more",
+                say({ Said: "Hi" }) === "<b>Fox</b> sent a message",
+                say({ Told: "Hi" }) === "Told <b>Fox</b>",
+                peerNames(["a"]) === "`a`",
+                peerNames(["a", "b", "c"]) === "`a`, `b` and `c`",
+            ].every(Boolean)
+        "#;
+        assert!(page_says(format!("{}{}{check}", page_part("function peerLine("), page_part("function peerNames("))));
     }
 
     #[test]
