@@ -814,6 +814,13 @@ impl App {
         self.drawer_shells.discard(&shells);
     }
 
+    pub(super) fn stop_sign_in(&mut self) {
+        self.terminal_cmd = None;
+        self.recheck_on_terminal_exit = false;
+        self.close_sign_in();
+        self.hide_terminal_drawer();
+    }
+
     fn run_first_run(&mut self, ctx: &egui::Context, effect: FirstRunEffect) {
         if effect.uses_terminal() {
             self.close_sign_in();
@@ -834,10 +841,7 @@ impl App {
             FirstRunEffect::GitHubInstall => ctx.open_url(egui::OpenUrl::new_tab("https://cli.github.com")),
             FirstRunEffect::Stop => {
                 self.first_run.waiting = None;
-                self.terminal_cmd = None;
-                self.recheck_on_terminal_exit = false;
-                self.close_sign_in();
-                self.hide_terminal_drawer();
+                self.stop_sign_in();
             }
             FirstRunEffect::Settings => self.open_providers(),
             FirstRunEffect::OpenProject => self.open_project(),

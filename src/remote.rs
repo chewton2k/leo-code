@@ -2197,7 +2197,10 @@ fn item(provider: Provider, i: &Item) -> Value {
         }
         _ => None,
     };
-    let (text, detail) = if open { (i.text.clone(), i.detail.clone()) } else { (truncate(&crate::github::shown(&i.text), TEXT_CAP), truncate(&i.detail, DETAIL_CAP)) };
+    let signed_out = i.kind == Kind::Notice && crate::core::signed_out(&i.text);
+    let (text, detail) = if signed_out {
+        (format!("{} is signed out. Sign in on your Mac.", provider.spoken()), String::new())
+    } else if open { (i.text.clone(), i.detail.clone()) } else { (truncate(&crate::github::shown(&i.text), TEXT_CAP), truncate(&i.detail, DETAIL_CAP)) };
     let detail = if questions.is_some() || opinion.is_some() || review.is_some() { String::new() } else { detail };
     json!({
         "id": i.id,
@@ -6294,6 +6297,8 @@ mod tests {
         codex_ok.done = true;
         codex_ok.detail = "ok\nexit 0".into();
         assert_eq!(item(Provider::Codex, &codex_ok)["failed"], false);
+        let signed_out = Item::new(Kind::Notice, "Claude is signed out. Sign in from Settings, then send again: API Error: 401");
+        assert_eq!(item(Provider::Claude, &signed_out)["text"], "Claude is signed out. Sign in on your Mac.");
     }
 
     #[test]

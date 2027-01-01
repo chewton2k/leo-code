@@ -518,6 +518,18 @@ pub(crate) fn usage_spent(why: &str) -> bool {
 
 const SIGNED_OUT: [&str; 7] = ["signed out", "sign in", "log in", "login", "authentication", "unauthorized", "api key"];
 
+pub(crate) fn provider_missing(why: &str) -> bool {
+    let low = why.to_ascii_lowercase();
+    low.contains("not found on your path") || low.contains("cli not found")
+}
+
+pub(crate) fn signed_out(why: &str) -> bool {
+    let low = why.to_ascii_lowercase();
+    let offline = ["connection", "network", "timed out"].iter().any(|k| low.contains(k));
+    let refused = SIGNED_OUT.iter().any(|k| low.contains(k)) || low.split(|c: char| !c.is_ascii_alphanumeric()).any(|word| word == "401");
+    low.contains(" is signed out") || refused && !offline && !usage_spent(&low) && !provider_missing(&low)
+}
+
 /// A failure of this Mac's setup or of the provider's plan, which says nothing about the task or its tier.
 pub(crate) fn setup_failure(why: &str) -> bool {
     let low = why.to_ascii_lowercase();
@@ -609,6 +621,7 @@ pub struct Core {
     pub(crate) copilot: Mutex<HashMap<String, crate::copilot::Active>>,
     pub(crate) agy: Mutex<HashMap<String, Arc<crate::agy::AgyProc>>>,
     pub(crate) codex: Mutex<Option<Arc<codex::Server>>>,
+    codex_stale: AtomicBool,
     pub(crate) codex_starting: Mutex<()>,
     pub mcp: OnceLock<crate::mcp::Endpoint>,
     pub remote: OnceLock<crate::remote::Remote>,
@@ -768,6 +781,7 @@ impl Core {
             copilot: Mutex::new(HashMap::new()),
             agy: Mutex::new(HashMap::new()),
             codex: Mutex::new(None),
+            codex_stale: AtomicBool::new(false),
             codex_starting: Mutex::new(()),
             mcp: OnceLock::new(),
             remote: OnceLock::new(),
@@ -835,6 +849,29 @@ impl Core {
 
     pub fn take_usage_warnings(&self) -> Vec<(String, f64)> {
         std::mem::take(&mut self.usage_warned.lock().unwrap_or_else(|e| e.into_inner()).1)
+    }
+
+    pub fn codex_stale(&self) -> bool {
+        self.codex_stale.load(Ordering::Acquire)
+    }
+
+    pub fn signed_back_in(self: &Arc<Self>, provider: Provider) {
+        let core = self.clone();
+        if provider != Provider::Codex {
+            std::thread::spawn(move || {
+                let idle: Vec<String> = core.lock().threads.iter().filter(|t| t.provider == provider && t.status == Status::Failed).map(|t| t.id.clone()).collect();
+                idle.iter().for_each(|id| core.kill_agent(id));
+            });
+        } else if !self.codex_stale.swap(true, Ordering::AcqRel) {
+            std::thread::spawn(move || {
+                while core.lock().threads.iter().any(|t| t.provider == provider && t.busy()) {
+                    std::thread::sleep(Duration::from_secs(1));
+                }
+                codex::reap_idle(&core, Duration::ZERO);
+                core.codex_stale.store(false, Ordering::Release);
+                (core.repaint)();
+            });
+        }
     }
 
     pub fn take_steer_notices(&self) -> Vec<(String, String)> {

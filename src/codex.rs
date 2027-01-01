@@ -1440,7 +1440,7 @@ fn turn_error(e: &Value) -> Option<String> {
         "internalServerError" => "internal server error",
         "httpConnectionFailed" | "responseStreamConnectionFailed" | "responseStreamDisconnected" => "connection failed",
         "usageLimitExceeded" => "usage limit",
-        "unauthorized" => "unauthorized",
+        "unauthorized" => return Some(format!("Codex is signed out. Sign in, then send again: {msg}")),
         _ => return Some(msg.to_string()),
     };
     Some(if msg.to_lowercase().contains(label) { msg.to_string() } else { format!("{msg} ({label})") })
@@ -2291,6 +2291,8 @@ mod tests {
         assert!(crate::core::transient(&turn_error(&dropped).unwrap(), None));
         let limit = json!({"message": "You've hit your usage limit", "codexErrorInfo": "usageLimitExceeded"});
         assert_eq!(turn_error(&limit).as_deref(), Some("You've hit your usage limit"));
+        let refused = turn_error(&json!({"message": "Your session has ended", "codexErrorInfo": "unauthorized"})).unwrap();
+        assert!(crate::core::signed_out(&refused) && !crate::core::transient(&refused, None), "{refused}");
         assert_eq!(turn_error(&json!(null)), None);
         assert_eq!(events(&fatal), vec![Ev::Error("dead".into())]);
         let resolved = json!({"method": "serverRequest/resolved", "params": {"threadId": "c", "requestId": 7}});

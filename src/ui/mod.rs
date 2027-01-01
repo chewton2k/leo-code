@@ -249,6 +249,7 @@ pub struct App {
     extras: overview::Extras,
     update_wanted: bool,
     auth_shells: HashSet<u64>,
+    sign_in: composer::SignIn,
     recheck_providers_due: bool,
     first_run: thread::FirstRun,
     focus_composer: bool,
@@ -534,6 +535,7 @@ impl App {
             extras: Default::default(),
             update_wanted: false,
             auth_shells: Default::default(),
+            sign_in: Default::default(),
             recheck_providers_due: false,
             first_run: Default::default(),
             focus_composer: true,
@@ -1647,6 +1649,7 @@ impl eframe::App for App {
         if std::mem::take(&mut self.recheck_providers_due) {
             self.recheck_providers(ctx);
         }
+        self.follow_sign_in();
         if ctx.input(|i| i.viewport().close_requested()) && !self.quitting {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             crate::mac::hide_app();

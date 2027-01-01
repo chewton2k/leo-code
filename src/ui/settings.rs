@@ -891,7 +891,7 @@ fn hidden_models_row(ui: &mut Ui, next: &mut Settings, provider: Provider, model
     });
 }
 
-fn provider_index(provider: Provider) -> usize {
+pub(super) fn provider_index(provider: Provider) -> usize {
     PROVIDERS.iter().position(|(p, _)| *p == provider).unwrap_or(0)
 }
 
@@ -933,6 +933,11 @@ impl App {
             self.core.save_settings(settings);
         }
         self.signed_in
+    }
+
+    pub(super) fn provider_found(&self, provider: Provider) -> Option<ProviderInfo> {
+        let all = self.providers.as_ref()?.lock().unwrap_or_else(|e| e.into_inner());
+        all.as_ref().map(|all| all[provider_index(provider)].clone())
     }
 
     pub(super) fn recheck_provider(&self, ctx: &egui::Context, provider: Provider) -> Option<Job<()>> {
