@@ -1497,6 +1497,7 @@ mod tests {
             provider: Provider::Codex,
             model: "default".into(),
             effort: None,
+            options: Default::default(),
             auto: false,
             tier: None,
             status: Status::Idle,

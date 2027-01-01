@@ -4044,6 +4044,18 @@ main.pairing-screen > .loading-preview {
   font-weight: 500;
 }
 
+.option-row + .option-row,
+#picker-extras .option-row {
+  border-top: 1px solid var(--card-line);
+}
+
+button.option-row {
+  width: 100%;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+}
+
 .select-wrap {
   position: relative;
   display: inline-flex;

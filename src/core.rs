@@ -1364,6 +1364,7 @@ impl Core {
         let pair = uuid::Uuid::new_v4().to_string();
         choices.map(|(provider, model, effort)| {
             let id = self.new_thread(project, provider, model, None);
+            self.use_last_options(&id);
             self.edit(&id, |t| (t.pair, t.effort, t.worktree_pending) = (Some(pair.clone()), Some(effort.to_string()).filter(|e| !e.is_empty()), true));
             id
         })
@@ -2368,6 +2369,28 @@ impl Core {
         })
     }
 
+    pub fn use_last_options(&self, thread: &str) {
+        self.update(|st| {
+            let Some(model) = st.thread(thread).filter(|t| !t.auto).map(|t| t.model.clone()) else { return };
+            let picks = st.last_picks(&model);
+            if let Some(t) = st.thread_mut(thread) {
+                t.options = picks;
+            }
+        });
+    }
+
+    pub fn set_option(&self, thread: &str, option: &str, value: &str) -> bool {
+        self.update(|st| {
+            let offered = st.thread(thread).is_some_and(|t| !t.auto && st.extras_for(t).iter().any(|e| e.id == option && e.accepts(value)));
+            let Some(t) = st.thread_mut_if(thread, |t| offered && !t.busy()) else { return false };
+            t.options.insert(option.into(), value.into());
+            self.kill_agent(thread);
+            self.save_thread(t);
+            self.store.save_meta(st);
+            true
+        })
+    }
+
     /// The move an Auto thread set to ask is waiting on.
     pub fn auto_offer(&self, thread: &str) -> Option<(Provider, String)> {
         let st = self.lock();
@@ -3030,14 +3053,14 @@ impl Core {
                 (before.queue, before.touched_paths) = (vec![], vec![]);
             }
             before.items.drain(..floor.min(before.items.len()));
-            (t.project.clone(), t.provider, t.model.clone(), t.effort.clone(), t.cwd.clone(), t.walled, t.auto, st.told_to_ask(t), handoff_body(&before, None))
+            (t.project.clone(), t.provider, t.model.clone(), (t.effort.clone(), t.options.clone()), t.cwd.clone(), t.walled, t.auto, st.told_to_ask(t), handoff_body(&before, None))
         };
         Some(self.update(|st| {
             if let Some(id) = taken(st) {
                 return id;
             }
             let t = blank_thread(st, &project, provider, &model, None);
-            (t.effort, t.cwd, t.handoff) = (effort, cwd, Some(wrap_handoff(provider, &carried)));
+            ((t.effort, t.options), t.cwd, t.handoff) = (effort, cwd, Some(wrap_handoff(provider, &carried)));
             (t.walled, t.auto, t.last_active) = (walled, auto, unix_now());
             t.approvals = asks.then_some(false);
             t.inherited = (!carried.is_empty()).then_some(carried);
@@ -4104,6 +4127,7 @@ pub(crate) fn blank_thread<'a>(st: &'a mut State, project: &str, provider: Provi
         provider,
         model,
         effort: None,
+        options: Default::default(),
         auto,
         cwd: None,
         worktree_pending: false,

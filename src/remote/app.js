@@ -95,6 +95,7 @@ const pickerSearch = byId("picker-search");
 const pickerModels = byId("picker-models");
 const pickerOptions = byId("picker-options");
 const pickerEffort = byId("picker-effort");
+const pickerExtras = byId("picker-extras");
 const projectSheet = byId("project-sheet");
 const projectBackdrop = byId("project-backdrop");
 const projectList = byId("project-list");
@@ -1788,6 +1789,24 @@ function forModel(prov, modelId) {
   return model?.efforts ? { ...prov, efforts: model.efforts, defaultEffort: model.defaultEffort } : prov;
 }
 
+function offeredOptions(providerId, modelId) {
+  return providerInfo(providerId)?.models.find((m) => m.id === modelId)?.options || [];
+}
+
+function pickedOptions(providerId, modelId, picks) {
+  const offered = offeredOptions(providerId, modelId);
+  if (!offered.length) return undefined;
+  const valid = (option, value) => (option.choices.length ? option.choices.some((c) => c.id === value) : value === "on" || value === "");
+  return Object.fromEntries(offered.map((option) => [option.id, valid(option, picks?.[option.id]) ? picks[option.id] : picks ? option.default : option.value]));
+}
+
+function optionWords(choice) {
+  if (choice.model === "auto") return "";
+  const picks = pickedOptions(choice.provider, choice.model, choice.options) || {};
+  const changed = offeredOptions(choice.provider, choice.model).filter((option) => picks[option.id] !== option.default);
+  return changed.map((option) => option.choices.find((c) => c.id === picks[option.id])?.label || option.label).join(" · ");
+}
+
 function defaultChoiceFor(projectId) {
   const cat = currentCatalog();
   const saved = newChoices.get(isRemoteMac(activeMac()) ? `${activeMac()}:${projectId}` : projectId);
@@ -1817,6 +1836,7 @@ function currentChoice() {
       provider: activeThread.engine,
       model: activeThread.auto ? "auto" : activeThread.model,
       effort: activeThread.effort || "",
+      options: activeThread.options || {},
       modelLabel: activeThread.modelLabel,
       effortLabel: activeThread.effortLabel,
     };
@@ -1896,14 +1916,16 @@ function updateComposerControls(animateLayout) {
     const prov = providerInfo(choice.provider);
     const modelText = labelForModel(choice.provider, choice.model, choice.modelLabel);
     const effortText = choice.model === "auto" ? "" : labelForEffort(choice.provider, choice.effort, choice.effortLabel, choice.model);
-    const chipLabel = `Model: ${prov?.short || choice.provider} ${modelText} ${effortText}`.trim();
-    const chipSig = `${macId}|${choice.provider}|${modelText}|${effortText}|${Boolean(current && busy)}|${pickerOpen}`;
+    const extraText = optionWords(choice);
+    const chipLabel = `Model: ${prov?.short || choice.provider} ${modelText} ${effortText} ${extraText}`.trim();
+    const chipSig = `${macId}|${choice.provider}|${modelText}|${effortText}|${extraText}|${Boolean(current && busy)}|${pickerOpen}`;
     if (modelChip.dataset.sig !== chipSig) {
       modelChip.dataset.sig = chipSig;
       modelChip.replaceChildren();
       if (choice.provider) modelChip.append(choice.model === "auto" ? icon("shuffle") : logo(choice.provider));
       modelChip.append(el("span", "chip-model", modelText));
       if (effortText && choice.provider) modelChip.append(el("span", "chip-effort", effortText));
+      if (extraText) modelChip.append(icon("bolt"));
       modelChip.append(el("span", "caret"));
       modelChip.disabled = (inThread && busy) || (!catalogLoaded && !choice.provider);
       modelChip.setAttribute("aria-label", chipLabel);
@@ -2593,6 +2615,7 @@ async function flushModelQueue(threadId) {
   pendingModelQueue.delete(threadId);
   const body = { provider: next.provider, model: next.model };
   if (next.effort) body.effort = next.effort;
+  if (next.options) body.options = next.options;
   const done = await act(threadId, "model", body, key, {
     400: "That model or effort is not available.",
     409: "Change the model after this turn finishes.",
@@ -2608,7 +2631,7 @@ async function flushModelQueue(threadId) {
   }
 }
 
-function applyModelChoice(providerId, modelId, effortId) {
+function applyModelChoice(providerId, modelId, effortId, picks = currentChoice().options) {
   const prov = forModel(providerInfo(providerId), modelId);
   if (!prov) return;
   const effort = prov.efforts.some((e) => e.id === effortId)
@@ -2618,8 +2641,9 @@ function applyModelChoice(providerId, modelId, effortId) {
       : prov.efforts.some((e) => e.id === "high")
         ? "high"
         : prov.efforts[0]?.id || "";
+  const options = pickedOptions(providerId, modelId, picks);
   if (view.name === "new") {
-    newChoices.set(isRemoteMac(activeMac()) ? `${activeMac()}:${view.arg}` : view.arg, { provider: providerId, model: modelId, effort });
+    newChoices.set(isRemoteMac(activeMac()) ? `${activeMac()}:${view.arg}` : view.arg, { provider: providerId, model: modelId, effort, options });
     updateComposerControls(false);
     renderPicker();
     return;
@@ -2631,8 +2655,8 @@ function applyModelChoice(providerId, modelId, effortId) {
   }
   if (!current) return;
   const threadId = current;
-  optimisticModels.set(threadId, { provider: providerId, model: modelId, effort });
-  pendingModelQueue.set(threadId, { provider: providerId, model: modelId, effort });
+  optimisticModels.set(threadId, { provider: providerId, model: modelId, effort, options });
+  pendingModelQueue.set(threadId, { provider: providerId, model: modelId, effort, options });
   updateComposerControls(false);
   renderPicker();
   flushModelQueue(threadId);
@@ -2666,7 +2690,7 @@ function renderPicker() {
   const choice = currentChoice();
   const searching = pickerQuery.trim().length > 0;
   const query = pickerQuery.trim().toLowerCase();
-  const sig = JSON.stringify([providers, choice.provider, choice.model, choice.effort, catalog.favorites, pickerTab, pickerQuery]);
+  const sig = JSON.stringify([providers, choice.provider, choice.model, choice.effort, choice.options, catalog.favorites, pickerTab, pickerQuery]);
   if (sig === lastPickerSig) return;
   lastPickerSig = sig;
 
@@ -2784,9 +2808,11 @@ function renderPicker() {
   if (!activeProv?.efforts?.length) {
     pickerOptions.hidden = true;
     pickerEffort.replaceChildren();
+    pickerExtras.replaceChildren();
     return;
   }
   pickerOptions.hidden = false;
+  pickerExtras.replaceChildren(...extraRows(choice));
   const activeEffort = activeProv.efforts.some((e) => e.id === choice.effort)
     ? choice.effort
     : activeProv.defaultEffort && activeProv.efforts.some((e) => e.id === activeProv.defaultEffort)
@@ -2807,6 +2833,37 @@ function renderPicker() {
   }
   pickerEffort.replaceChildren(...opts);
   pickerEffort.value = choice.model === "auto" ? "" : activeEffort;
+}
+
+function extraRows(choice) {
+  if (view.name === "setting" || choice.model === "auto") return [];
+  const picks = pickedOptions(choice.provider, choice.model, choice.options) || {};
+  const pick = (id, value) => applyModelChoice(choice.provider, choice.model, choice.effort, { ...picks, [id]: value });
+  const own = view.name !== "new" && activeThread?.model === choice.model && activeThread.options;
+  return offeredOptions(choice.provider, choice.model).filter((option) => !own || option.id in own).map((option) => {
+    if (!option.choices.length) {
+      const on = picks[option.id] === "on";
+      const row = button("", "option-row", () => pick(option.id, on ? "" : "on"));
+      row.setAttribute("role", "switch");
+      row.setAttribute("aria-checked", String(on));
+      row.append(el("span", "", option.label), el("span", "switch"));
+      return row;
+    }
+    const row = el("label", "option-row");
+    const wrap = el("span", "select-wrap");
+    const select = el("select");
+    select.setAttribute("aria-label", option.label);
+    select.append(...option.choices.map((c) => {
+      const opt = el("option", "", c.label);
+      opt.value = c.id;
+      return opt;
+    }));
+    select.value = picks[option.id];
+    select.addEventListener("change", () => pick(option.id, select.value));
+    wrap.append(select, pickerEffort.nextElementSibling.cloneNode(true));
+    row.append(el("span", "", option.label), wrap);
+    return row;
+  });
 }
 
 function effortProvider(providers, choice) {
@@ -7687,7 +7744,7 @@ function openThreadActionsSheet() {
     const prov = providerInfo(choice.provider);
     const modelText = labelForModel(choice.provider, choice.model, choice.modelLabel);
     const effortText = choice.model === "auto" ? "" : labelForEffort(choice.provider, choice.effort, choice.effortLabel, choice.model);
-    const modelSummary = [prov ? providerDisplayName(prov) : "", modelText, effortText].filter(Boolean).join(" · ");
+    const modelSummary = [prov ? providerDisplayName(prov) : "", modelText, effortText, optionWords(choice)].filter(Boolean).join(" · ");
     const busy = Boolean(thread.busy);
     const row = button("", "row", () => {
       closeActionSheet(false);
@@ -13259,6 +13316,7 @@ composer.addEventListener("submit", async (event) => {
     const body = { provider: choice.provider, model: choice.model, text, id: draftId(JSON.stringify([key, choice, worktree]), text, attachments) };
     if (worktree !== undefined) body.worktree = worktree;
     if (choice.effort) body.effort = choice.effort;
+    if (choice.options) body.options = choice.options;
     if (!remote && attachments.length) body.attachments = attachments;
     sending.add("send" + key);
     updateComposerControls(false);

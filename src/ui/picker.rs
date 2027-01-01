@@ -1,4 +1,5 @@
 use super::*;
+use crate::options::{self, Choice, Extra};
 use egui::{AtomExt as _, Button, Label, Modifiers};
 
 const WIDTH: f32 = 616.0;
@@ -6,7 +7,9 @@ const LEVELS: f32 = 156.0;
 const BESIDE: f32 = 470.0;
 const GUTTER: f32 = 24.0;
 const ONE_LINE: f32 = 580.0;
-const HEIGHT: f32 = 264.0;
+const HEIGHT: f32 = 304.0;
+const STACKED: f32 = 176.0;
+const LEVEL_ROW: f32 = 32.0;
 const RAIL: f32 = 36.0;
 pub(super) const KEYS: [Key; 9] = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8, Key::Num9];
 
@@ -110,12 +113,16 @@ impl App {
             parts.push_right(name);
             parts.push_right(RichText::new(effort_label(&self.effort)).color(p().muted));
         }
+        let on = self.options_on(approve);
+        for (glyph, _) in &on {
+            parts.push_right(ico(glyph).color(p().muted));
+        }
         if let Some(word) = word {
             parts.push_right(RichText::new(word).color(p().faint));
         }
         parts.push_right(caret);
         let chip = ui.add(Button::new(parts).truncate().frame_when_inactive(false).corner_radius(8));
-        chip.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, chip.enabled(), format!("Choose model · {label}{}", word.map(|w| format!(" · {w}")).unwrap_or_default())));
+        chip.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, chip.enabled(), format!("Choose model · {label}{}{}", on.iter().map(|(_, name)| format!(" · {name}")).collect::<String>(), word.map(|w| format!(" · {w}")).unwrap_or_default())));
         self.hot.insert("model-chip", chip.rect);
         if chip.clicked() {
             let view = View { auto: self.model == AUTO, tab: Some(self.provider), focus: true, ..Default::default() };
@@ -158,11 +165,12 @@ impl App {
         menu_rows(ui);
         let width = (ui.ctx().content_rect().width() - 48.0).clamp(240.0, WIDTH);
         ui.set_width(width);
-        let beside = width >= BESIDE && self.levels_for(&models, &settings, &view).is_some();
+        let leveled = self.levels_for(&models, &settings, &view).is_some();
+        let (beside, stacked) = (width >= BESIDE && leveled, width < BESIDE && leveled);
         let side = if beside { LEVELS + GUTTER } else { 0.0 };
         let choose = ui.add_enabled_ui(!busy, |ui| {
             ui.horizontal_top(|ui| {
-                ui.set_height(HEIGHT);
+                ui.set_height(if stacked { STACKED } else { HEIGHT });
                 ui.vertical(|ui| {
                     ui.set_width(RAIL);
                     self.picker_rail(ui, &settings, &mut view);
@@ -184,9 +192,9 @@ impl App {
             });
             if let Some(provider) = self.levels_for(&models, &settings, &view).filter(|_| !beside) {
                 ui.separator();
-                ui.add_space(2.0);
-                ui.horizontal(|ui| self.picker_efforts(ui, &models, &settings, provider));
+                ui.allocate_ui(egui::vec2(width, HEIGHT - STACKED + 2.0 * LEVEL_ROW), |ui| self.picker_levels(ui, &models, &settings, provider));
             }
+            self.picker_options(ui, approve, width);
         });
         choose.response.on_disabled_hover_text("Change the model after this turn");
         if approve != Approve::Hidden {
@@ -502,45 +510,44 @@ impl App {
         }
     }
 
-    fn level_list(&self, settings: &crate::state::Settings, provider: Provider, model: &str) -> (Vec<String>, String) {
+    fn level_list(&self, settings: &crate::state::Settings, provider: Provider, model: &str) -> (Vec<Choice>, String) {
         let own = &settings.prefs(provider).effort;
         let own = if own.is_empty() && provider == settings.provider() { &settings.effort } else { own };
         let st = self.core.lock();
-        let default = if provider == Provider::Copilot { st.fit_effort(provider, model, own) } else { own.clone() };
-        (st.efforts(provider, model), default)
-    }
-
-    fn levels_heading(ui: &mut Ui, default: &str) {
-        ui.add_space(8.0);
-        let heading = ui.add(text("Reasoning", p().muted));
-        if !default.is_empty() {
-            heading.on_hover_text(format!("Default: {}", effort_label(default)));
-        }
+        (st.offer(provider, model).efforts, st.fit_effort(provider, model, own))
     }
 
     fn picker_levels(&mut self, ui: &mut Ui, models: &[Model], settings: &crate::state::Settings, provider: Provider) {
         let model = self.effort_model(models, settings, provider);
         let (efforts, default) = self.level_list(settings, provider, &model);
-        ui.horizontal(|ui| Self::levels_heading(ui, &default));
+        ui.horizontal(|ui| {
+            ui.add_space(8.0);
+            ui.add(text("Reasoning", p().muted));
+        });
         ui.separator();
         let mut chosen = None;
         egui::ScrollArea::vertical().id_salt("picker-levels").auto_shrink(false).max_height(ui.available_height()).show(ui, |ui| {
             let area = ui.scope(|ui| {
                 for effort in &efforts {
-                    let on = self.model != AUTO && self.effort == *effort;
-                    let label = effort_label(effort);
-                    let row = row_of(ui, 32.0, &label, on, 0.0, |ui| {
+                    let on = self.model != AUTO && self.effort == effort.id;
+                    let mut row = row_of(ui, LEVEL_ROW, &effort.label, on, 0.0, |ui| {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if on {
                                 ui.add(Label::new(ico(icon::CHECK).color(p().muted)).selectable(false));
                             }
                             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                                ui.add(text(&label, p().text).truncate());
+                                ui.add(text(&effort.label, p().text).truncate());
+                                if effort.id == default {
+                                    ui.add(text("Default", p().faint).truncate());
+                                }
                             });
                         });
                     });
+                    if !effort.note.is_empty() {
+                        row = row.on_hover_text(&effort.note);
+                    }
                     if row.clicked() && !on {
-                        chosen = Some(effort.clone());
+                        chosen = Some(effort.id.clone());
                     }
                 }
             });
@@ -551,21 +558,114 @@ impl App {
         }
     }
 
-    fn picker_efforts(&mut self, ui: &mut Ui, models: &[Model], settings: &crate::state::Settings, provider: Provider) {
-        let model = self.effort_model(models, settings, provider);
-        let (efforts, default) = self.level_list(settings, provider, &model);
-        let labels: Vec<String> = efforts.iter().map(|effort| effort_label(effort)).collect();
-        let options: Vec<(&str, &str)> = efforts.iter().map(String::as_str).zip(labels.iter().map(String::as_str)).collect();
-        let mut chosen = efforts.iter().map(String::as_str).find(|&effort| self.model != AUTO && self.effort == effort).unwrap_or("");
-        Self::levels_heading(ui, &default);
-        let changed = ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let area = ui.scope(|ui| segmented(ui, &mut chosen, &options, Some("Reasoning")));
-            self.hot.insert("picker-efforts", area.response.rect);
-            area.inner
-        }).inner;
-        if changed {
-            self.pick_level(ui, models, provider, &model, chosen.to_string());
+    fn offered(&self, approve: Approve) -> Vec<(Extra, String)> {
+        if self.model == AUTO {
+            return vec![];
         }
+        let st = self.core.lock();
+        let (extras, picks) = match approve {
+            Approve::Draft => (st.offer(self.provider, &self.model).extras, st.last_picks(&self.model)),
+            Approve::Thread(id) => match st.thread(id).filter(|t| t.provider == self.provider && t.model == self.model) {
+                Some(t) => (st.extras_for(t), t.options.clone()),
+                None => return vec![],
+            },
+            _ => return vec![],
+        };
+        extras
+            .into_iter()
+            .map(|extra| {
+                let value = extra.value(&picks);
+                (extra, value)
+            })
+            .collect()
+    }
+
+    fn options_on(&self, approve: Approve) -> Vec<(&'static str, String)> {
+        let marks = self.offered(approve).into_iter().filter(|(extra, value)| *value != extra.default);
+        marks
+            .filter_map(|(extra, value)| match extra.id.as_str() {
+                options::SPEED => Some((icon::LIGHTNING, extra.choices.iter().find(|c| c.id == value)?.label.clone())),
+                options::ULTRACODE => Some((icon::TREE_STRUCTURE, extra.label)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn option_name(ui: &mut Ui, extra: &Extra) {
+        ui.add(text(&extra.label, p().muted));
+        let choices = extra.choices.iter().filter(|c| !c.note.is_empty()).map(|c| format!("{}: {}", c.label, c.note));
+        let notes: Vec<String> = Some(extra.note.clone()).filter(|note| !note.is_empty()).into_iter().chain(choices).collect();
+        if !notes.is_empty() {
+            info(ui, &notes.join("\n"));
+        }
+    }
+
+    fn option_control(&mut self, ui: &mut Ui, extra: &Extra, value: &str) -> Option<String> {
+        let mut chosen = value;
+        let area = ui.scope(|ui| match extra.choices.as_slice() {
+            [] => {
+                let mut on = value == options::ON;
+                let changed = switch(ui, &extra.label, &mut on);
+                chosen = if on { options::ON } else { "" };
+                changed
+            }
+            [only] => {
+                ui.add(text(&only.label, p().text));
+                false
+            }
+            choices => {
+                let list: Vec<(&str, &str)> = choices.iter().map(|c| (c.id.as_str(), c.label.as_str())).collect();
+                segmented(ui, &mut chosen, &list, Some(&extra.label))
+            }
+        });
+        if let Some(name) = option_hot(&extra.id) {
+            self.hot.insert(name, area.response.rect);
+        }
+        area.inner.then(|| chosen.to_string())
+    }
+
+    fn picker_options(&mut self, ui: &mut Ui, approve: Approve, width: f32) {
+        let offered = self.offered(approve);
+        if offered.is_empty() {
+            return;
+        }
+        ui.separator();
+        ui.add_space(2.0);
+        let mut picked = None;
+        if width >= ONE_LINE {
+            ui.horizontal(|ui| {
+                ui.add_space(8.0);
+                for (at, (extra, value)) in offered.iter().enumerate() {
+                    if at > 0 {
+                        ui.add_space(GUTTER);
+                    }
+                    Self::option_name(ui, extra);
+                    picked = self.option_control(ui, extra, value).map(|value| (extra.id.clone(), value)).or(picked.take());
+                }
+            });
+        } else {
+            for (extra, value) in &offered {
+                ui.horizontal(|ui| {
+                    ui.add_space(8.0);
+                    Self::option_name(ui, extra);
+                    let changed = ui.with_layout(Layout::right_to_left(Align::Center), |ui| self.option_control(ui, extra, value)).inner;
+                    picked = changed.map(|value| (extra.id.clone(), value)).or(picked.take());
+                });
+            }
+        }
+        if let Some((option, value)) = picked {
+            self.pick_option(approve, option, value);
+        }
+    }
+
+    fn pick_option(&mut self, approve: Approve, option: String, value: String) {
+        if let Approve::Thread(id) = approve
+            && !self.core.set_option(id, &option, &value)
+        {
+            return;
+        }
+        let model = self.model.clone();
+        self.change_settings(|s| drop(s.model_options.entry(model).or_default().insert(option, value)));
     }
 
     fn pick_level(&mut self, ui: &Ui, models: &[Model], provider: Provider, model: &str, effort: String) {
@@ -597,6 +697,16 @@ impl App {
         change(&mut settings);
         self.core.save_settings(settings);
     }
+}
+
+fn option_hot(id: &str) -> Option<&'static str> {
+    Some(match id {
+        options::SPEED => "picker-speed",
+        options::ULTRACODE => "picker-ultracode",
+        options::CYBER => "picker-cyber",
+        options::CONTEXT => "picker-context",
+        _ => return None,
+    })
 }
 
 #[cfg(test)]
@@ -677,7 +787,7 @@ mod tests {
             self.time += 0.05;
             let screen = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 900.0)));
             let input = egui::RawInput { screen_rect: screen, time: Some(self.time), predicted_dt: 0.05, events, focused: true, ..Default::default() };
-            self.app.hot.remove("picker-efforts");
+            self.app.hot.retain(|name, _| !["picker-efforts", "picker-speed", "picker-ultracode"].contains(name));
             let app = &mut self.app;
             let mut out = self.ctx.run_ui(input, |ui| eframe::App::ui(app, ui, &mut eframe::Frame::_new_kittest()));
             out.textures_delta.clear();
@@ -750,6 +860,40 @@ mod tests {
         picker.settle();
         picker.click_at(free.center());
         assert!(picker.app.approval_picks.is_empty(), "a project that asks first cannot be loosened");
+    }
+
+    #[test]
+    fn the_options_follow_the_model_and_are_remembered_for_it() {
+        let mut picker = Picker::new();
+        let offer = crate::options::Offer {
+            efforts: ["low", "max", "ultra", "persistent"].map(|id| Choice::level(id, "")).into(),
+            default: "low".into(),
+            extras: vec![Extra { id: options::SPEED.into(), label: "Speed".into(), choices: vec![Choice::new("default", "Standard", ""), Choice::new("priority", "Fast", "")], default: "default".into(), ..Default::default() }],
+        };
+        picker.app.core.update(|st| {
+            st.codex_models = vec![("astra".into(), "Astra".into())];
+            st.offers.insert("astra".into(), offer);
+        });
+        (picker.app.provider, picker.app.model, picker.app.effort) = (Provider::Codex, "astra".into(), "persistent".into());
+        picker.settle();
+        picker.click("model-chip");
+        assert_eq!(picker.app.effort, "persistent", "a level only this model has is kept");
+        assert!(!picker.app.hot.contains_key("picker-ultracode"));
+        let speed = picker.app.hot["picker-speed"];
+        picker.click_at(speed.right_center() - egui::vec2(16.0, 0.0));
+        let last = |picker: &Picker| picker.app.core.lock().last_picks("astra");
+        assert_eq!(last(&picker).get(options::SPEED).map(String::as_str), Some("priority"));
+        let project = picker.app.project.clone().unwrap();
+        let id = picker.app.core.new_thread(&project, Provider::Codex, "astra", None);
+        picker.app.core.use_last_options(&id);
+        let kept = picker.app.core.lock().thread(&id).unwrap().options.clone();
+        assert_eq!(kept, last(&picker));
+        assert!(!picker.app.core.set_option(&id, options::ULTRACODE, options::ON), "Codex has no Ultracode");
+        (picker.app.provider, picker.app.model) = (Provider::Claude, "claude-opus-5-6".into());
+        picker.settle();
+        assert!(!picker.app.hot.contains_key("picker-speed") && picker.app.hot.contains_key("picker-ultracode"));
+        picker.click("picker-ultracode");
+        assert_eq!(picker.app.core.lock().last_picks("claude-opus-5-6").get(options::ULTRACODE).map(String::as_str), Some(options::ON));
     }
 
     #[test]

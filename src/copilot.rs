@@ -1,5 +1,6 @@
 use crate::core::{Core, TurnEnd, unix_now};
-use crate::state::{Item, Kind, Provider, QUESTION, Question, ShellCommand, State, Status, Step, StepStatus, Thread, WallPlan, thread_dir, truncate};
+use crate::options::{self, Choice, Extra, Offer};
+use crate::state::{Item, Kind, Provider, QUESTION, Question, ShellCommand, State, Status, Step, StepStatus, Thread, WallPlan, short_tokens, thread_dir, truncate};
 use copilot_sdk::{self as sdk, Client, ClientMode, CreateSessionOptions, ResumeSessionOptions, SessionId, session::Session};
 use serde_json::{Value, json};
 use std::{
@@ -38,6 +39,15 @@ pub struct Account {
     vision: Vec<String>,
     tiers: Vec<String>,
     efforts: HashMap<String, Reasoning>,
+    contexts: HashMap<String, Contexts>,
+}
+
+const LONG: &str = "long_context";
+
+struct Contexts {
+    usual: u64,
+    long: u64,
+    dearer: bool,
 }
 
 pub type Reasoning = (Vec<String>, Option<String>);
@@ -50,6 +60,36 @@ fn listed_reasoning(efforts: Option<Vec<String>>, default: Option<String>) -> Op
 
 pub fn reasoning<'a>(st: &'a State, model: &str) -> Option<&'a Reasoning> {
     st.copilot.as_ref()?.efforts.get(model.strip_prefix("copilot:").unwrap_or(model))
+}
+
+fn contexts(prices: &sdk::rpc::ModelBillingTokenPrices) -> Option<Contexts> {
+    let long = prices.long_context.as_ref()?;
+    let size = |tokens: Option<i64>| tokens.and_then(|n| u64::try_from(n).ok()).filter(|n| *n > 0);
+    let (usual, most) = (size(prices.max_prompt_tokens)?, size(long.max_prompt_tokens)?);
+    let same = (prices.input_price, prices.output_price, prices.cache_read_price, prices.cache_write_price, prices.cache_write1h_price)
+        == (long.input_price, long.output_price, long.cache_read_price, long.cache_write_price, long.cache_write1h_price);
+    (most > usual).then_some(Contexts { usual, long: most, dearer: !same })
+}
+
+pub fn offer(st: &State, model: &str) -> Offer {
+    let (listed, default) = reasoning(st, model).cloned().unwrap_or_default();
+    let window = st.copilot.as_ref().and_then(|a| a.contexts.get(model.strip_prefix("copilot:").unwrap_or(model)));
+    let extras = window.map(|w| {
+        let note = if w.dearer { "Reads more at once. Costs more per token." } else { "Reads more at once" };
+        Extra {
+            id: options::CONTEXT.into(),
+            label: "Context window".into(),
+            choices: vec![Choice::new("default", &short_tokens(w.usual), ""), Choice::new(LONG, &short_tokens(w.long), note)],
+            default: if w.dearer { "default" } else { LONG }.into(),
+            ..Default::default()
+        }
+    });
+    Offer { efforts: listed.iter().map(|id| Choice::level(id, "")).collect(), default: default.unwrap_or_default(), extras: extras.into_iter().collect() }
+}
+
+async fn set_context(session: &Session, model: &str, effort: Option<String>, context: &str) -> Result<(), String> {
+    let context_tier = Some(if context == LONG { sdk::types::ContextTier::LongContext } else { sdk::types::ContextTier::Default });
+    session.set_model(model, Some(sdk::types::SetModelOptions { reasoning_effort: effort, context_tier, ..Default::default() })).await.map_err(rpc("session.setModel"))
 }
 
 impl Account {
@@ -295,6 +335,7 @@ async fn account(client: &Client, session: &Session, login: String) -> Result<Ac
     let mut windows = HashMap::new();
     let mut vision = vec![];
     let mut efforts = HashMap::new();
+    let mut windows_offered = HashMap::new();
     for m in catalog.models {
         let id = m.id;
         if id.is_empty() || id.contains(['/', ':']) || m.policy.is_some_and(|p| p.state == Policy::Disabled) {
@@ -307,6 +348,9 @@ async fn account(client: &Client, session: &Session, login: String) -> Result<Ac
             vision.push(id.clone());
         }
         if id != "auto" {
+            if let Some(offered) = m.billing.and_then(|b| b.token_prices).as_ref().and_then(contexts) {
+                windows_offered.insert(id.clone(), offered);
+            }
             if let Some(listed) = listed_reasoning(m.supported_reasoning_efforts, m.default_reasoning_effort) {
                 efforts.insert(id.clone(), listed);
             }
@@ -327,7 +371,7 @@ async fn account(client: &Client, session: &Session, login: String) -> Result<Ac
             (0.0, 0, 0, Some(why))
         }
     };
-    Ok(Account { login, models, credits, reset, left, observed, paid, unverified, windows, vision, tiers, efforts })
+    Ok(Account { login, models, credits, reset, left, observed, paid, unverified, windows, vision, tiers, efforts, contexts: windows_offered })
 }
 
 async fn set_effort(session: &Session, effort: Option<String>) -> Result<(), String> {
@@ -1299,6 +1343,7 @@ impl Host {
             let floor = if t.harness.self_started || t.harness.pokes > 0 { 10.0 } else { 5.0 };
             let admission = q.admit(t.interactive_turn == Some(self.turn) && !t.is_worker() && !t.harness.self_started, consent.as_deref(), floor);
             let effort = q.effort(model, t.run_effort().map(String::as_str), t.session.is_some());
+            let window = q.contexts.get(model).map(|w| (w.usual, w.long));
             remember(&self.core, Ok(q));
             admission?;
             if !verified {
@@ -1313,7 +1358,24 @@ impl Host {
                     return Err(format!("Copilot did not accept the Auto tier: {:?}", changed.status));
                 }
             }
-            set_effort(&session, effort).await?;
+            let context = window.and_then(|sizes| Some((sizes, self.core.lock().picks_for(t).remove(options::CONTEXT)?)));
+            let current = serde_json::to_value(&current.context_tier).ok().and_then(|tier| tier.as_str().map(String::from)).unwrap_or_else(|| "default".into());
+            match context {
+                Some(((usual, long), wanted)) => {
+                    let held = if wanted == current {
+                        set_effort(&session, effort).await?;
+                        wanted
+                    } else if let Err(why) = set_context(&session, model, effort.clone(), &wanted).await {
+                        self.core.notice(&self.id, format!("Copilot kept its usual context window: {why}"));
+                        set_effort(&session, effort).await?;
+                        current
+                    } else {
+                        wanted
+                    };
+                    self.core.edit_turn(&self.id, self.turn, |t| t.context_window = if held == LONG { long } else { usual });
+                }
+                None => set_effort(&session, effort).await?,
+            }
             Ok(session)
         };
         let session = timeout(WAIT, setup).await.map_err(|_| {
@@ -1829,7 +1891,19 @@ pub(crate) mod tests {
             vision: vec![],
             tiers: vec![],
             efforts: HashMap::new(),
+            contexts: HashMap::new(),
         }
+    }
+
+    #[test]
+    fn a_longer_context_is_the_default_only_when_it_costs_the_same() {
+        let prices = |long: f64| serde_json::from_value(json!({"inputPrice": 2.0, "outputPrice": 8.0, "maxPromptTokens": 128_000, "longContext": {"inputPrice": long, "outputPrice": 8.0, "maxPromptTokens": 1_000_000}})).unwrap();
+        for (price, default) in [(2.0, LONG), (4.0, "default")] {
+            let st = State { copilot: Some(Account { contexts: HashMap::from([("m".to_string(), contexts(&prices(price)).unwrap())]), ..quota() }), ..Default::default() };
+            let extra = offer(&st, "copilot:m").extras.remove(0);
+            assert_eq!((extra.default.as_str(), extra.choices[0].label.as_str(), extra.choices[1].label.as_str()), (default, "128K", "1.0M"));
+        }
+        assert!(contexts(&serde_json::from_value(json!({"maxPromptTokens": 128_000})).unwrap()).is_none());
     }
 
     #[test]

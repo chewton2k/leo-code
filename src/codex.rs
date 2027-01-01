@@ -1,4 +1,5 @@
 use crate::core::{Core, TurnEnd, spawn, with_stderr};
+use crate::options::{self, Choice, Extra, Offer, Picks};
 use crate::state::*;
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -233,17 +234,43 @@ fn refresh_models(core: &Core, server: &Server) {
         .filter_map(|m| Some((m["id"].as_str()?.to_string(), m["displayName"].as_str().or(m["id"].as_str())?.to_string())))
         .collect();
     if !listed.is_empty() {
-        let efforts = model_efforts(&models);
-        core.update(|st| (st.codex_models, st.codex_efforts) = (listed, efforts));
+        let offers = model_offers(&models);
+        core.update(|st| {
+            st.codex_models = listed;
+            st.offers.extend(offers);
+        });
     }
 }
 
-fn model_efforts(models: &Value) -> HashMap<String, Vec<String>> {
-    let efforts = |m: &Value| -> Vec<String> {
-        m["supportedReasoningEfforts"].as_array().into_iter().flatten().filter_map(|e| Some(e["reasoningEffort"].as_str()?.to_string())).collect()
+fn model_offers(models: &Value) -> Vec<(String, Offer)> {
+    let list = |v: &Value| v.as_array().cloned().unwrap_or_default();
+    let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
+    let offer = |m: &Value| {
+        let efforts: Vec<Choice> = list(&m["supportedReasoningEfforts"])
+            .iter()
+            .filter_map(|e| Some(Choice::level(e["reasoningEffort"].as_str()?, e["description"].as_str().unwrap_or_default())))
+            .collect();
+        let mut extras = vec![];
+        let tiers: Vec<Choice> =
+            list(&m["serviceTiers"]).iter().filter_map(|t| Some(Choice::new(t["id"].as_str()?, t["name"].as_str()?, t["description"].as_str().unwrap_or_default()))).collect();
+        if !tiers.is_empty() {
+            let choices = std::iter::once(Choice::new("default", "Standard", "")).chain(tiers.into_iter().filter(|t| t.id != "default")).collect();
+            extras.push(Extra { id: options::SPEED.into(), label: "Speed".into(), choices, default: "default".into(), ..Default::default() });
+        }
+        let access: Vec<Choice> = list(&m["availableAccessPrograms"]["cyber"]).iter().filter_map(Value::as_str).map(|id| Choice::new(id, &access_label(id), "")).collect();
+        if let Some(first) = access.first() {
+            let default = access.iter().find(|c| c.id == "standard").unwrap_or(first).id.clone();
+            let note = "How much security work Codex will do. Your OpenAI account decides what is listed.".into();
+            extras.push(Extra { id: options::CYBER.into(), label: "Cyber access".into(), note, choices: access, default });
+        }
+        Offer { efforts, default: text(&m["defaultReasoningEffort"]), extras }
     };
-    let all = models["data"].as_array().into_iter().flatten();
-    all.filter_map(|m| Some((m["id"].as_str()?.to_string(), efforts(m)))).filter(|(_, efforts)| !efforts.is_empty()).collect()
+    list(&models["data"]).iter().filter_map(|m| Some((m["id"].as_str()?.to_string(), offer(m)))).filter(|(_, offer)| !offer.efforts.is_empty()).collect()
+}
+
+fn access_label(id: &str) -> String {
+    let words = id.split(['_', '-']).filter(|word| !word.is_empty()).map(effort_label);
+    words.collect::<Vec<_>>().join(" ")
 }
 
 fn server_exited(core: &Arc<Core>, srv: &Arc<Server>, stderr: &Mutex<String>) {
@@ -392,6 +419,9 @@ fn thread_params(t: &Thread, cwd: &str, mcp: Option<&crate::mcp::Endpoint>, user
     p["config"]["permissions"] = json!({"leo": {"extends": if t.scout { ":read-only" } else { ":workspace" }, "filesystem": files}});
     if t.model != "default" {
         p["model"] = json!(t.model);
+    }
+    if let Some(effort) = t.run_effort() {
+        p["config"]["model_reasoning_effort"] = json!(effort);
     }
     p
 }
@@ -615,13 +645,19 @@ pub fn send(core: &Arc<Core>, id: &str, number: u64, text: &str, images: &[Strin
         .and_then(|listed| skill_item(text, &listed));
     let prompt = mentioned_files(text, &cwd).map_or(text.to_string(), |files| format!("{text}\n\n{files}"));
     let prompt = if State::starts_fresh_captain(&t) { core.with_journal(id, prompt) } else { prompt };
-    submit_turn(core, &srv, id, number, &codex_id, turn_params(&t, &codex_id, turn_input(&prompt, skill, images), core.runs_foreign_code(id)))
+    submit_turn(core, &srv, id, number, &codex_id, turn_params(&t, &codex_id, turn_input(&prompt, skill, images), core.runs_foreign_code(id), &core.lock().picks_for(&t)))
 }
 
-fn turn_params(t: &Thread, codex_id: &str, input: Value, foreign: bool) -> Value {
+fn turn_params(t: &Thread, codex_id: &str, input: Value, foreign: bool, picks: &Picks) -> Value {
     let mut turn = json!({"threadId": codex_id, "input": input, "approvalsReviewer": "user"});
     if let Some(e) = t.run_effort() {
         turn["effort"] = json!(e);
+    }
+    if let Some(tier) = picks.get(options::SPEED) {
+        turn["serviceTier"] = json!(tier);
+    }
+    if let Some(access) = picks.get(options::CYBER).filter(|_| t.options.contains_key(options::CYBER)) {
+        turn["cyberAccessProgram"] = json!(access);
     }
     // A model picked mid-thread applies from this turn on, in the same session.
     if t.run_model() != "default" {
@@ -2520,6 +2556,7 @@ mod tests {
             provider: Provider::Codex,
             model: "default".into(),
             effort: None,
+            options: Default::default(),
             auto: false,
             cwd: None,
             worktree_pending: false,
@@ -2908,7 +2945,7 @@ mod tests {
         assert!(denies, "without a denied path Codex runs what its allow rules name outside the sandbox");
         assert_eq!((&params["config"]["web_search"], &params["config"]["projects"]["/tmp"]["trust_level"]), (&json!("disabled"), &json!("untrusted")));
         plain.scout = true;
-        assert!(turn_params(&plain, "s", json!([]), false).get("sandboxPolicy").is_none(), "it would replace the profile and its denied paths");
+        assert!(turn_params(&plain, "s", json!([]), false, &Picks::new()).get("sandboxPolicy").is_none(), "it would replace the profile and its denied paths");
         let fix = thread_config(&plain, None, &user);
         assert_eq!((&fix["mcp_servers"]["github"]["enabled"], &fix["features"]["apps"], &fix["features"]["multi_agent"]), (&json!(false), &json!(false), &json!(false)));
         assert_eq!((&fix["features"]["memories"], &fix["memories"]["generate_memories"]), (&json!(false), &json!(false)));
@@ -2919,15 +2956,37 @@ mod tests {
     }
 
     #[test]
+    fn each_model_lists_its_own_levels_speeds_and_access() {
+        let listed = json!({"data": [
+            {"id": "astra", "supportedReasoningEfforts": [{"reasoningEffort": "low", "description": ""}, {"reasoningEffort": "persistent", "description": "Keep working"}], "defaultReasoningEffort": "low",
+             "serviceTiers": [{"id": "priority", "name": "Fast", "description": "2x speed"}], "availableAccessPrograms": {"cyber": ["standard", "daybreak_blue"]}},
+            {"id": "plain", "supportedReasoningEfforts": [{"reasoningEffort": "high"}]},
+        ]});
+        let mut st = State { offers: model_offers(&listed).into_iter().collect(), ..Default::default() };
+        let astra = st.offer(Provider::Codex, "astra");
+        let labels = |choices: &[Choice]| choices.iter().map(|c| c.label.clone()).collect::<Vec<_>>();
+        assert_eq!((labels(&astra.efforts), astra.efforts[1].note.as_str()), (vec!["Low".to_string(), "Persistent".into()], "Keep working"));
+        assert_eq!((labels(&astra.extras[0].choices), labels(&astra.extras[1].choices)), (vec!["Standard".to_string(), "Fast".into()], vec!["Standard".to_string(), "Daybreak Blue".into()]));
+        assert!(st.offer(Provider::Codex, "plain").extras.is_empty());
+        let mut t: Thread = serde_json::from_value(json!({"id": "t", "project": "p", "title": "t", "provider": "codex", "model": "astra", "status": "Idle"})).unwrap();
+        let turn = |st: &State, t: &Thread| turn_params(t, "s", json!([]), false, &st.picks_for(t));
+        assert_eq!((&turn(&st, &t)["serviceTier"], turn(&st, &t).get("cyberAccessProgram")), (&json!("default"), None));
+        t.options = [("speed", "priority"), ("cyber", "daybreak_blue")].map(|(id, value)| (id.to_string(), value.to_string())).into();
+        assert_eq!((&turn(&st, &t)["serviceTier"], &turn(&st, &t)["cyberAccessProgram"]), (&json!("priority"), &json!("daybreak_blue")));
+        st.offers.clear();
+        assert!(turn(&st, &t).get("serviceTier").is_none(), "nothing is asked of a model that does not list it");
+    }
+
+    #[test]
     fn scouts_ask_for_a_read_only_sandbox_per_turn_and_a_hung_server_is_retried() {
         let dir = TestDir::new();
         let (core, id) = thread(&dir);
         let mut t = core.lock().thread(&id).unwrap().summary();
         t.effort = Some("high".into());
-        assert_eq!(turn_params(&t, "s", json!([]), false), json!({"threadId": "s", "input": [], "effort": "high", "approvalsReviewer": "user"}));
+        assert_eq!(turn_params(&t, "s", json!([]), false, &Picks::new()), json!({"threadId": "s", "input": [], "effort": "high", "approvalsReviewer": "user"}));
         t.scout = true;
-        assert_eq!(turn_params(&t, "s", json!([]), false)["sandboxPolicy"], json!({"type": "readOnly"}));
-        assert!(turn_params(&t, "s", json!([]), true).get("sandboxPolicy").is_none(), "a fork's files keep the profile");
+        assert_eq!(turn_params(&t, "s", json!([]), false, &Picks::new())["sandboxPolicy"], json!({"type": "readOnly"}));
+        assert!(turn_params(&t, "s", json!([]), true, &Picks::new()).get("sandboxPolicy").is_none(), "a fork's files keep the profile");
         let hung = format!("{TIMED_OUT}thread/start");
         assert!(crate::core::transient(&hung, None) && !thread_missing(&hung));
     }

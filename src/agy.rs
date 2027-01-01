@@ -5,6 +5,7 @@ use crate::claude::NEEDS_APPROVAL;
 use crate::confine::Confine;
 use crate::core::{Core, TurnEnd, kill_group, kill_group_and_wait};
 use crate::gate::Verdict;
+use crate::options::{Choice, Offer};
 use crate::state::{Helper, HelperStatus, Item, Kind, Provider, QUESTION, Question, Settings, ShellCommand, State, Status, Step, StepStatus, Thread, thread_dir, truncate};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -212,6 +213,20 @@ fn families(listed: Vec<(String, String)>) -> Vec<(String, String)> {
             out.push((base.to_string(), name.to_string()));
         }
     }
+    out
+}
+
+fn model_offers(listed: &[(String, String)]) -> Vec<(String, Offer)> {
+    let mut out: Vec<(String, Offer)> = vec![];
+    for (id, _) in listed {
+        let base = family(id);
+        let levels = |offer: &Offer| Provider::Agy.efforts().iter().filter(|level| offer.efforts.iter().any(|e| e.id == **level) || id[base.len()..].strip_prefix('-') == Some(level)).map(|level| Choice::level(level, "")).collect::<Vec<_>>();
+        match out.iter_mut().find(|(known, _)| known == base) {
+            Some((_, offer)) => offer.efforts = levels(offer),
+            None => out.push((base.to_string(), Offer { efforts: levels(&Offer::default()), ..Default::default() })),
+        }
+    }
+    out.retain(|(_, offer)| !offer.efforts.is_empty());
     out
 }
 
@@ -535,9 +550,14 @@ pub fn load_models(core: &Arc<Core>) {
         ) && out.success()
         {
             let text = String::from_utf8_lossy(&stdout);
-            let parsed = families(parse_models(&text));
+            let listed = parse_models(&text);
+            let offers = model_offers(&listed);
+            let parsed = families(listed);
             if !parsed.is_empty() {
-                core.update(|st| st.agy_models = parsed);
+                core.update(|st| {
+                    st.agy_models = parsed;
+                    st.offers.extend(offers);
+                });
             }
         }
         core.load_usage([false, false, true, false]);
@@ -2385,6 +2405,8 @@ read -r line; ok '{"stopReason":"end_turn","usage":{}}'; next
     fn effort_levels_are_not_listed_or_saved_as_models() {
         let listed = parse_models("gemini-helium-high\tGemini Helium (High)\ngemini-helium-low\tGemini Helium (Low)\ngemini-4-hydrogen-xhigh\tGemini Hydrogen (XHigh)\ngemini-carbon\tGemini Carbon (Preview)\n");
         let pair = |id: &str, name: &str| (id.to_string(), name.to_string());
+        let levels: Vec<(String, Vec<String>)> = model_offers(&listed).into_iter().map(|(id, offer)| (id, offer.efforts.into_iter().map(|e| e.label).collect())).collect();
+        assert_eq!(levels, [("gemini-helium".to_string(), vec!["Low".to_string(), "High".into()]), ("gemini-4-hydrogen".into(), vec!["Extra High".into()])]);
         assert_eq!(families(listed), [pair("gemini-helium", "Gemini Helium"), pair("gemini-4-hydrogen", "Gemini Hydrogen"), pair("gemini-carbon", "Gemini Carbon (Preview)")]);
 
         let dir = crate::core::tests::TestDir::new();

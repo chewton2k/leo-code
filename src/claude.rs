@@ -1,4 +1,5 @@
 use crate::core::{Core, LOST_SESSION, TurnEnd, kill_group, spawn, with_stderr};
+use crate::options;
 use crate::state::*;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -203,6 +204,13 @@ pub fn args(t: &Thread, prefs: &Settings, mcp_config: Option<&std::path::Path>, 
     }
     if let Some(effort) = t.run_effort() {
         a.extend(["--effort".into(), effort.clone()]);
+    }
+    for (option, value) in options::picks(t, options::claude(t.run_model())) {
+        match option.as_str() {
+            options::SPEED => settings["fastMode"] = json!(value == options::FAST),
+            options::ULTRACODE if !fence.foreign => settings["ultracode"] = json!(value == options::ON),
+            _ => {}
+        }
     }
     if let Some(hints) = system_hints(prefs.terse_replies, t.is_worker()) {
         a.extend(["--append-system-prompt".into(), hints]);
@@ -1792,6 +1800,7 @@ pub(crate) mod tests {
             provider: Provider::Claude,
             model: "haiku".into(),
             effort: Some("medium".into()),
+            options: Default::default(),
             auto: false,
             cwd: None,
             worktree_pending: false,
@@ -1846,6 +1855,23 @@ pub(crate) mod tests {
             loaded: true,
             touched: None,
         }
+    }
+
+    #[test]
+    fn speed_and_ultracode_follow_the_pick_and_never_reach_a_confined_thread() {
+        let mut t = Thread { parent: None, tier: None, model: "claude-opus-5-5".into(), ..worker() };
+        let sent = |t: &Thread, fence: &Fence| -> (Value, Value) {
+            let settings: Value = serde_json::from_str(args(t, &Settings::default(), None, None, fence, true).last().unwrap()).unwrap();
+            (settings["fastMode"].clone(), settings["ultracode"].clone())
+        };
+        assert_eq!(sent(&t, &Fence::default()), (json!(false), json!(false)));
+        t.options = [(options::SPEED, options::FAST), (options::ULTRACODE, options::ON)].map(|(id, value)| (id.to_string(), value.to_string())).into();
+        assert_eq!(sent(&t, &Fence::default()), (json!(true), json!(true)));
+        assert_eq!(sent(&t, &Fence { foreign: true, ..Default::default() }).1, Value::Null);
+        t.model = "claude-opus-5-6".into();
+        assert_eq!(sent(&t, &Fence::default()), (Value::Null, json!(true)), "this model has no fast speed");
+        t.walled = true;
+        assert_eq!(sent(&t, &Fence::default()).1, Value::Null);
     }
 
     #[test]

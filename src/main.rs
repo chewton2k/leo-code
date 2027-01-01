@@ -21,6 +21,7 @@ mod mac;
 mod machine;
 mod mcp;
 mod memory;
+mod options;
 mod remote;
 mod gate;
 mod graph;

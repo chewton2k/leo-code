@@ -1072,6 +1072,7 @@ impl App {
             None => {
                 let t = if project.is_empty() { self.core.new_chat(self.provider, &self.model) } else { self.core.new_thread(&project, self.provider, &self.model, None) };
                 let effort = self.effort.clone();
+                self.core.use_last_options(&t);
                 self.core.edit(&t, |x| {
                     x.effort = Some(effort).filter(|e| !e.is_empty());
                     x.worktree_pending = self.worktree && copies;

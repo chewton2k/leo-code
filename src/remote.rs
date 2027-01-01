@@ -5,6 +5,7 @@ mod push;
 mod settings;
 
 use crate::core::{Core, snooze};
+use crate::options::Picks;
 use crate::state::*;
 pub use devices::Level;
 #[cfg(test)]
@@ -1418,15 +1419,12 @@ fn providers_json(state: &State) -> Vec<Value> {
             let models = valid_models(state, p);
             let default_model = default_model_for(state, p, &models);
             let default_effort = default_effort_for(state, p, &default_model);
-            let rows = |model: &str| -> Vec<Value> { state.efforts(p, model).iter().map(|e| json!({"id": e, "label": effort_label(e)})).collect() };
+            let rows = |model: &str| -> Vec<Value> { state.offer(p, model).efforts.iter().map(|e| json!({"id": e.id, "label": e.label})).collect() };
             let model_rows: Vec<Value> = models
                 .iter()
                 .map(|(id, label)| {
-                    let mut row = match p {
-                        Provider::Copilot => json!({"id": id, "label": label, "efforts": rows(id),
-                            "defaultEffort": default_effort_for(state, p, id).or_else(|| crate::copilot::reasoning(state, id)?.1.clone())}),
-                        _ => json!({"id": id, "label": label}),
-                    };
+                    let default = Some(state.fit_effort(p, id, default_effort_for(state, p, id).as_deref().unwrap_or_default())).filter(|e| !e.is_empty());
+                    let mut row = json!({"id": id, "label": label, "efforts": rows(id), "defaultEffort": default, "options": options_json(state, p, id)});
                     if state.settings.left_out(p, id) {
                         row["hidden"] = json!(true);
                     }
@@ -1448,6 +1446,26 @@ fn providers_json(state: &State) -> Vec<Value> {
             })
         })
         .collect()
+}
+
+fn options_json(state: &State, provider: Provider, model: &str) -> Vec<Value> {
+    let last = state.last_picks(model);
+    let extras = state.offer(provider, model).extras.into_iter().filter(|extra| extra.choices.len() != 1);
+    extras
+        .map(|extra| {
+            let value = extra.value(&last);
+            let choices: Vec<Value> = extra.choices.iter().map(|c| json!({"id": c.id, "label": c.label})).collect();
+            json!({"id": extra.id, "label": extra.label, "choices": choices, "default": extra.default, "value": value})
+        })
+        .collect()
+}
+
+fn validate_options(state: &State, provider: Provider, model: &str, options: Option<&Value>) -> Result<Option<Picks>, u16> {
+    let Some(options) = options.filter(|v| !v.is_null()) else { return Ok(None) };
+    let picks: Picks = serde_json::from_value(options.clone()).map_err(|_| 400u16)?;
+    let extras = state.offer(provider, model).extras;
+    let known = picks.iter().all(|(id, value)| extras.iter().any(|extra| extra.id == *id && extra.accepts(value)));
+    known.then_some(Some(picks)).ok_or(400)
 }
 
 fn validate_choice(state: &State, provider: Provider, model: Option<&str>, effort: Option<&Value>, require_model: bool) -> Result<(String, Option<String>), u16> {
@@ -1477,7 +1495,7 @@ fn summary(state: &State, t: &Thread) -> Value {
     let (group, status_label) = crate::ui::agent_classify(state, t);
     let progress = t.harness.progress();
     let (now, until) = (crate::core::unix_now(), t.snooze.map(|s| s.until));
-    json!({
+    let mut row = json!({
         "id": t.id,
         "parent": t.parent,
         "home": captain.and_then(|c| c.home.as_deref()),
@@ -1524,7 +1542,9 @@ fn summary(state: &State, t: &Thread) -> Value {
         "turn": t.turn,
         "keepWorking": keep_working_eligible(state, t).then(|| thread_keep_mode(t)).flatten(),
         "keepWorkingAt": keep_working_eligible(state, t).then(|| t.harness.until.as_ref().map(|u| u.at)).flatten(),
-    })
+    });
+    row["options"] = json!(state.picks_for(t));
+    row
 }
 
 fn keep_working_eligible(state: &State, t: &Thread) -> bool {
@@ -5015,7 +5035,7 @@ fn act(core: &Arc<Core>, remote: &Remote, id: &str, action: &[&str], body: &Valu
             "later"
         }
         ["model"] => {
-            let (provider, model, effort) = {
+            let (provider, model, effort, options) = {
                 let state = core.lock();
                 let t = visible(&state, id).ok_or(404u16)?;
                 if t.busy() {
@@ -5024,10 +5044,14 @@ fn act(core: &Arc<Core>, remote: &Remote, id: &str, action: &[&str], body: &Valu
                 let provider: Provider = serde_json::from_value(body["provider"].clone()).map_err(|_| 400u16)?;
                 let model = body["model"].as_str().ok_or(400u16)?;
                 let (model, effort) = validate_choice(&state, provider, Some(model), body.get("effort"), true)?;
-                (provider, model, effort)
+                let options = validate_options(&state, provider, &model, body.get("options"))?;
+                (provider, model, effort, options)
             };
             if !core.set_model(id, provider, &model, effort.as_deref()) {
                 return Err(409);
+            }
+            for (option, value) in options.into_iter().flatten() {
+                core.set_option(id, &option, &value);
             }
             core.log_event("remote", id, json!({"action": "model", "provider": provider.name(), "model": model, "effort": effort, "peer": peer.to_string()}));
             return Ok(());
@@ -5311,7 +5335,7 @@ fn begin(core: &Arc<Core>, remote: &Remote, project: &str, body: &Value, peer: I
     let (images, refs) = resolve_attachments(core, remote, body)?;
     let text = compose_message(body, &refs, !images.is_empty())?;
     let loose = project == NO_PROJECT_ID;
-    let (provider, model, effort, worktree) = {
+    let (provider, model, effort, options, worktree) = {
         let state = core.lock();
         let project = (!loose).then(|| state.project(project).filter(|p| !p.archived).ok_or(404u16)).transpose()?;
         let worktree = match body.get("worktree") {
@@ -5326,14 +5350,15 @@ fn begin(core: &Arc<Core>, remote: &Remote, project: &str, body: &Value, peer: I
             Some(_) => return Err(400),
         };
         let (model, effort) = validate_choice(&state, provider, model_opt, body.get("effort"), false)?;
-        (provider, model, effort, worktree)
+        let options = validate_options(&state, provider, &model, body.get("options"))?.unwrap_or_else(|| state.last_picks(&model));
+        (provider, model, effort, options, worktree)
     };
     if remote.repeated(&format!("new {project}"), body) {
         return Ok(json!({}));
     }
     mark_uploads_sent(remote, body);
     let id = if loose { core.new_chat(provider, &model) } else { core.new_thread(project, provider, &model, None) };
-    core.edit(&id, |t| (t.effort, t.worktree_pending) = (effort, worktree));
+    core.edit(&id, |t| (t.effort, t.options, t.worktree_pending) = (effort, options, worktree));
     core.send_with(&id, &text, images);
     core.log_event("remote", &id, json!({"action": "new thread", "peer": peer.to_string()}));
     Ok(json!({"thread": id}))
@@ -6716,6 +6741,16 @@ mod tests {
             let t = st.thread(&r.id).unwrap();
             assert_eq!((t.provider, t.model.as_str(), t.effort.as_deref()), (Provider::Claude, "claude-sonnet-5-6", Some("high")));
         }
+        let choose = |options: Value| r.post("model", json!({"provider": "claude", "model": "claude-sonnet-5-6", "effort": "high", "options": options}));
+        for bad in [json!({"ultracode": "yes"}), json!({"speed": "fast"}), json!({"made-up": "on"}), json!("on"), json!({"ultracode": true})] {
+            assert_eq!(choose(bad.clone()), 400, "{bad}");
+        }
+        assert_eq!(choose(json!({"ultracode": "on"})), 202);
+        assert_eq!(r.core.lock().thread(&r.id).unwrap().options["ultracode"], "on");
+        assert_eq!(r.read()["thread"]["options"]["ultracode"], "on");
+        let listed = r.get("/api/threads").1;
+        let sonnet = listed["providers"].as_array().unwrap().iter().flat_map(|p| p["models"].as_array().unwrap()).find(|m| m["id"] == "claude-sonnet-5-6").unwrap().clone();
+        assert_eq!((&sonnet["options"][0]["id"], &sonnet["options"][0]["value"], &sonnet["defaultEffort"]), (&json!("ultracode"), &json!(""), &json!("high")));
 
         let project = r.core.lock().thread(&r.id).unwrap().project.clone();
         let (code, made) = r.send(&format!("/api/projects/{project}/threads"), json!({"provider": "codex", "model": "nope", "text": "hi"}));

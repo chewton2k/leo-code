@@ -489,7 +489,7 @@ mod tests {
             "type: radar\na: 1", "series: A, B\na: 1", "just words", "a: 10-20", &many] {
             assert_eq!(parse(code), None, "{code}");
         }
-        let nine = format!("type: split\n{}", &(0..9).map(|n| format!("row {n}: 1\n")).collect::<String>());
+        let nine = format!("type: split\n{}", (0..9).map(|n| format!("row {n}: 1\n")).collect::<String>());
         assert_eq!(parse(&nine).unwrap().form, Form::Bar);
     }
 

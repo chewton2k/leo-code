@@ -148,25 +148,20 @@ impl WallPlan {
 
 impl State {
     pub fn efforts(&self, provider: Provider, model: &str) -> Vec<String> {
-        match provider {
-            Provider::Copilot => crate::copilot::reasoning(self, model).map(|r| r.0.clone()).unwrap_or_default(),
-            Provider::Codex if self.codex_efforts.contains_key(model) => self.codex_efforts[model].clone(),
-            _ => provider.efforts().iter().map(|e| e.to_string()).collect(),
-        }
+        self.offer(provider, model).efforts.into_iter().map(|e| e.id).collect()
     }
 
     pub fn fit_effort(&self, provider: Provider, model: &str, effort: &str) -> String {
         let unread = provider == Provider::Copilot && self.copilot.is_none();
-        if unread || self.efforts(provider, model).iter().any(|e| e == effort) {
+        let offer = self.offer(provider, model);
+        let has = |id: &str| offer.efforts.iter().any(|e| e.id == id);
+        if unread || has(effort) {
             return effort.into();
         }
-        match provider {
-            Provider::Copilot => crate::copilot::reasoning(self, model).and_then(|r| r.1.clone()).unwrap_or_default(),
-            _ => {
-                let listed = self.efforts(provider, model);
-                listed.iter().find(|e| *e == "high").or(listed.last()).cloned().unwrap_or_default()
-            }
+        if provider == Provider::Copilot || !has("high") && has(&offer.default) {
+            return offer.default;
         }
+        if has("high") { "high".into() } else { offer.efforts.last().map(|e| e.id.clone()).unwrap_or_default() }
     }
 }
 
@@ -176,7 +171,7 @@ pub fn compacted_notice(text: &str) -> bool {
     text.starts_with(COMPACTED) || text == "Compacted the earlier conversation" || text.starts_with("Compacted ") && text.ends_with(" tokens")
 }
 
-fn short_tokens(n: u64) -> String {
+pub fn short_tokens(n: u64) -> String {
     match n {
         0..1000 => n.to_string(),
         1000..999_500 => format!("{}K", (n + 500) / 1000),
@@ -186,7 +181,7 @@ fn short_tokens(n: u64) -> String {
 
 pub fn effort_label(effort: &str) -> String {
     match effort {
-        "xhigh" => "XHigh".into(),
+        "xhigh" => "Extra High".into(),
         e => {
             let mut rest = e.chars();
             rest.next().into_iter().flat_map(char::to_uppercase).collect::<String>() + rest.as_str()
@@ -952,6 +947,8 @@ pub struct Thread {
     pub model: String,
     #[serde(default)]
     pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub options: crate::options::Picks,
     /// The person chose Auto: `provider` and `model` are what it is using now.
     #[serde(default)]
     pub auto: bool,
@@ -1392,6 +1389,7 @@ impl Thread {
             provider: self.provider,
             model: self.model.clone(),
             effort: self.effort.clone(),
+            options: self.options.clone(),
             auto: self.auto,
             cwd: self.cwd.clone(),
             worktree_pending: self.worktree_pending,
@@ -1616,7 +1614,7 @@ pub struct State {
     #[serde(default)]
     pub codex_models: Vec<(String, String)>,
     #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
-    pub codex_efforts: std::collections::HashMap<String, Vec<String>>,
+    pub offers: std::collections::HashMap<String, crate::options::Offer>,
     #[serde(default)]
     pub agy_models: Vec<(String, String)>,
     #[serde(skip)]
@@ -1654,6 +1652,8 @@ pub struct Settings {
     /// Model and effort a new thread starts with.
     pub model: String,
     pub effort: String,
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub model_options: std::collections::BTreeMap<String, crate::options::Picks>,
     /// "system", "light" or "dark".
     pub theme: String,
     pub background: String,
@@ -1826,6 +1826,7 @@ impl Default for Settings {
         Settings {
             model: "claude-opus-5-6".into(),
             effort: "high".into(),
+            model_options: Default::default(),
             theme: "system".into(),
             background: "constellation".into(),
             background_strength: "normal".into(),
@@ -2641,7 +2642,7 @@ mod tests {
 
     #[test]
     fn effort_labels_accept_any_saved_text() {
-        for (effort, label) in [("high", "High"), ("xhigh", "XHigh"), ("", ""), ("élevé", "Élevé")] {
+        for (effort, label) in [("high", "High"), ("xhigh", "Extra High"), ("", ""), ("élevé", "Élevé")] {
             assert_eq!(super::effort_label(effort), label);
         }
     }
@@ -2886,6 +2887,7 @@ mod tests {
             provider: Provider::Codex,
             model: "default".into(),
             effort: None,
+            options: Default::default(),
             auto: false,
             cwd: None,
             worktree_pending: false,
@@ -3024,6 +3026,7 @@ mod tests {
                 provider: Provider::Codex,
                 model: "default".into(),
                 effort: None,
+                options: Default::default(),
                 auto: false,
                 cwd: None,
                 worktree_pending: false,

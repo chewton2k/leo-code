@@ -418,6 +418,7 @@ impl App {
     fn start_asked(&mut self, project: &str, picked: Picked, ask: Ask) {
         let (provider, model, effort) = self.choice_for(project);
         let (id, here) = (self.core.new_thread(project, provider, &model, None), picked.here);
+        self.core.use_last_options(&id);
         self.core.edit(&id, |t| {
             t.effort = Some(effort).filter(|e| !e.is_empty());
             (t.title, t.worktree_pending, t.harness.from) = (picked.title, !here, Some(picked.from));
