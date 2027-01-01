@@ -1816,8 +1816,10 @@ pub(crate) fn remove_finished_worktree(repo: &str, path: &str, head: &str, merge
     }
     git(repo, &["worktree", "remove", "--", path])?;
     if git(repo, &["rev-parse", "--verify", &format!("refs/heads/{branch}")]).is_ok_and(|oid| oid.trim_end() == head) {
-        let in_main = origin_main(repo).is_some_and(|main| git_timed(repo, &["merge-base", "--is-ancestor", head, &main], READ_TIMEOUT).is_ok());
-        let _ = git(repo, &["branch", if in_main { "-D" } else { "-d" }, "--", &branch]);
+        let kept_by = |base: &str| git_timed(repo, &["merge-base", "--is-ancestor", head, base], READ_TIMEOUT).is_ok();
+        if kept_by("HEAD") || origin_main(repo).is_some_and(|main| kept_by(&main)) {
+            let _ = git(repo, &["branch", "-D", "--", &branch]);
+        }
     }
     Ok(())
 }

@@ -656,6 +656,7 @@ pub struct Core {
     steer_notes: Mutex<Vec<(String, String)>>,
     reviews: Mutex<HashSet<String>>,
     checking: Mutex<HashMap<String, String>>,
+    merges: Mutex<HashMap<String, copies::Merge>>,
     pr_helpers: Mutex<pr_helper::Sessions>,
     signed_in: Mutex<[bool; Provider::ALL.len()]>,
     plan_ran: Mutex<HashSet<(Provider, String)>>,
@@ -798,6 +799,7 @@ impl Core {
             steer_notes: Mutex::default(),
             reviews: Mutex::default(),
             checking: Mutex::default(),
+            merges: Mutex::default(),
             pr_helpers: Mutex::default(),
             signed_in: Mutex::new([false; Provider::ALL.len()]),
             plan_ran: Mutex::default(),
@@ -1155,7 +1157,7 @@ impl Core {
             }
             if reclaim {
                 let copy = copies::Removal { repo: &repo, path: &path, command: self.cleanup_of(&repo), clear, merged: None, keep_record: true };
-                self.remove_copy(&copy, &|| !self.copy_busy(&self.lock(), &path));
+                let _ = self.remove_copy(&copy, &|| !self.copy_busy(&self.lock(), &path));
                 (self.repaint)();
             } else if clear {
                 crate::git::clear_build_files(&repo, &path);
@@ -3498,7 +3500,7 @@ impl Core {
                     if !force {
                         // Setup installs what would otherwise keep the folder from counting as clean.
                         let copy = copies::Removal { repo: &repo, path: &path, command, clear: true, merged: None, keep_record: false };
-                        core.remove_copy(&copy, &|| !core.lock().threads.iter().any(|t| t.cwd.as_deref() == Some(path.as_str())));
+                        let _ = core.remove_copy(&copy, &|| !core.lock().threads.iter().any(|t| t.cwd.as_deref() == Some(path.as_str())));
                         continue;
                     }
                     let ran = core.run_cleanup(&repo, &path, &command);
@@ -5973,6 +5975,90 @@ pub(crate) mod tests {
         clean_up_with(&core, "echo new > new.txt");
         assert_eq!(core.keep(&winner).unwrap().1.as_deref(), Some(copies::CHANGED));
         assert_eq!(std::fs::read_to_string(Path::new(&other).join("work")).unwrap(), "loser");
+    }
+
+    fn merged_copy(dir: &TestDir) -> (Arc<Core>, String, String, String) {
+        let (core, lead, id, path) = isolated_worker(dir);
+        core.edit(&id, |t| (t.parent, t.last_active) = (None, unix_now()));
+        std::fs::write(Path::new(&path).join("work.txt"), "work").unwrap();
+        git_in(Path::new(&path), &["add", "."]);
+        git_in(Path::new(&path), &["commit", "-qm", "work"]);
+        let head = crate::git::head_commit(&path).unwrap();
+        core.merges.lock().unwrap().insert(path.clone(), copies::Merge { head, asked: unix_now(), ended: Some(100) });
+        (core, lead, id, path)
+    }
+
+    #[test]
+    fn a_merged_copy_is_offered_removed_and_brought_back_with_its_commit() {
+        let dir = TestDir::new();
+        let (core, _, id, path) = merged_copy(&dir);
+        let head = crate::git::head_commit(&path).unwrap();
+        core.clean_worktrees(unix_now(), false);
+        assert!(Path::new(&path).exists(), "the automatic cleaner leaves an unsettled thread's copy");
+        let found = core.finished_copies(&[]);
+        assert_eq!(found.iter().map(|c| (c.path.as_str(), c.thread.as_str(), c.merged_at)).collect::<Vec<_>>(), [(path.as_str(), id.as_str(), Some(100))]);
+        assert_eq!(core.remove_finished(&found, &[]), [path.clone()]);
+        assert!(!Path::new(&path).exists());
+        assert_eq!(core.take_cleanup_notes(), [copies::CleanupNote::Removed { copies: 1, bytes: 0, in_use: 0 }]);
+        assert!(core.finished_copies(&[]).is_empty());
+        assert_eq!(core.store.load().reclaimed_worktrees.get(&path), Some(&head));
+        git_in(&dir.0.join("repo"), &["gc", "-q", "--prune=now"]);
+        core.restore_thread_worktree(&id).unwrap();
+        assert_eq!(crate::git::head_commit(&path), Some(head));
+        assert_eq!(std::fs::read_to_string(Path::new(&path).join("work.txt")).unwrap(), "work");
+    }
+
+    #[test]
+    fn a_copy_with_work_of_its_own_or_in_use_is_neither_offered_nor_removed() {
+        type Spoil = fn(&Arc<Core>, &str, &str, &str);
+        let spoils: &[(&str, Spoil)] = &[
+            ("a new file", |_, _, _, path| std::fs::write(Path::new(path).join("new.txt"), "").unwrap()),
+            ("an edit", |_, _, _, path| std::fs::write(Path::new(path).join("work.txt"), "edited").unwrap()),
+            ("a commit after the merge", |_, _, _, path| git_in(Path::new(path), &["commit", "-q", "--allow-empty", "-m", "later"])),
+            ("another branch", |_, _, _, path| git_in(Path::new(path), &["switch", "-qc", "side"])),
+            ("a merge under way", |_, _, _, path| {
+                let dir = crate::git::worktree_git_dir(Path::new(path).ancestors().nth(3).unwrap().to_str().unwrap(), path).unwrap();
+                std::fs::write(dir.join("MERGE_HEAD"), "").unwrap();
+            }),
+            ("a running agent", |core, _, id, _| core.edit(id, |t| t.status = Status::Running)),
+            ("a busy lead", |core, lead, id, _| {
+                core.edit(id, |t| t.parent = Some(lead.to_string()));
+                core.edit(lead, |t| t.status = Status::WaitingApproval);
+            }),
+            ("a queued message", |core, _, id, _| core.edit(id, |t| t.queue.push("next".into()))),
+            ("a later resume", |core, _, id, _| core.edit(id, |t| t.resume_at = Some(i64::MAX))),
+            ("an unpushed fix", |core, _, id, _| core.edit(id, |t| t.harness.pull.made = Some(Default::default()))),
+            ("an unread fix", |core, _, _, path| core.update(|st| { st.unread_fixes.insert(path.to_string()); })),
+            ("a pin", |core, _, id, _| core.edit(id, |t| t.pinned = true)),
+            ("an undecided pair", |core, _, id, _| core.edit(id, |t| t.pair = Some("pair".into()))),
+            ("running checks", |core, _, id, _| { core.checking.lock().unwrap().insert(id.to_string(), String::new()); }),
+            ("a schedule", |core, _, id, _| core.update(|st| {
+                let task = json!({"id": "s", "name": "s", "project": st.projects[0].id, "prompt": "go", "enabled": true, "cadence": Cadence::Hours(1), "provider": "codex", "model": "default", "target": id});
+                st.schedules.push(serde_json::from_value(task).unwrap());
+            })),
+        ];
+        for (what, spoil) in spoils {
+            let dir = TestDir::new();
+            let (core, lead, id, path) = merged_copy(&dir);
+            let offered = core.finished_copies(&[]);
+            assert_eq!(offered.len(), 1, "{what}");
+            spoil(&core, &lead, &id, &path);
+            assert!(core.finished_copies(&[]).is_empty(), "{what}");
+            assert!(core.remove_finished(&offered, &[]).is_empty(), "{what}");
+            assert!(Path::new(&path).is_dir(), "{what}");
+            assert_eq!(core.take_cleanup_notes(), [copies::CleanupNote::Removed { copies: 0, bytes: 0, in_use: 1 }], "{what}");
+        }
+        let dir = TestDir::new();
+        let (core, _, _, path) = merged_copy(&dir);
+        let offered = core.finished_copies(&[]);
+        let open = [Path::new(&path).join("src")];
+        assert!(core.finished_copies(&open).is_empty() && core.remove_finished(&offered, &open).is_empty(), "a file open in Leo");
+        core.terminals.attach(&egui::Context::default());
+        let shell = core.terminals.open(&path).unwrap();
+        assert!(core.remove_finished(&offered, &[]).is_empty() && Path::new(&path).is_dir(), "a terminal");
+        assert!(core.terminals.close(shell));
+        core.merges.lock().unwrap().clear();
+        assert!(core.finished_copies(&[]).is_empty(), "nobody said it was merged");
     }
 
     #[test]

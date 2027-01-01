@@ -323,6 +323,12 @@ impl CodeEditor {
         self.open_path.is_some() && self.load_job.is_none() && !self.load_error && self.buffer != self.saved
     }
 
+    pub(super) fn unsaved_roots(&self) -> Vec<PathBuf> {
+        let open = self.root.as_ref().filter(|_| self.is_dirty());
+        let waiting = self.pending_writes.iter().map(|write| &write.root).chain(self.save_job.iter().map(|job| &job.root));
+        self.drafts.keys().map(|(root, _)| root).chain(open).chain(waiting).map(PathBuf::from).collect()
+    }
+
     pub(super) fn has_attention(&self) -> bool {
         self.conflict || !self.failed_saves.is_empty() || self.drafts.values().any(|draft| draft.conflict)
     }

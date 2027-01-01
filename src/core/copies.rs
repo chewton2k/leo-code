@@ -1,6 +1,8 @@
 use super::*;
 use crate::git::Start;
+use std::path::PathBuf;
 
+const MERGE_RECHECK: i64 = 300;
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 60 });
 pub(crate) const CHANGED: &str = "The clean-up command changed files, so the copy was kept.";
 
@@ -8,6 +10,40 @@ pub(crate) const CHANGED: &str = "The clean-up command changed files, so the cop
 pub enum CleanupNote {
     Failed(String, String),
     Kept,
+    Removed { copies: usize, bytes: u64, in_use: usize },
+}
+
+pub(super) struct Merge {
+    pub(super) head: String,
+    pub(super) asked: i64,
+    pub(super) ended: Option<i64>,
+}
+
+#[derive(Clone, Debug)]
+pub struct FinishedCopy {
+    repo: String,
+    pub path: String,
+    pub thread: String,
+    merged: Option<String>,
+    pub merged_at: Option<i64>,
+    pub last_active: i64,
+    pub size: Option<u64>,
+}
+
+impl FinishedCopy {
+    pub fn name(&self) -> &str {
+        Path::new(&self.path).file_name().and_then(|name| name.to_str()).unwrap_or(&self.path)
+    }
+}
+
+pub(super) enum Left {
+    InUse,
+    Told,
+}
+
+fn inside(dirs: &[PathBuf], path: &str) -> bool {
+    let real = std::fs::canonicalize(path).unwrap_or_else(|_| path.into());
+    dirs.iter().any(|dir| dir.starts_with(path) || dir.starts_with(&real))
 }
 
 pub(super) enum Cleanup {
@@ -126,34 +162,137 @@ impl Core {
         (self.repaint)();
     }
 
-    pub(super) fn remove_copy(&self, copy: &Removal, free: &dyn Fn() -> bool) -> bool {
+    pub(super) fn remove_copy(&self, copy: &Removal, free: &dyn Fn() -> bool) -> Result<(), Left> {
         let Removal { repo, path, merged, .. } = *copy;
         let Some(head) = crate::git::finished_head(repo, path, merged, copy.clear) else {
             if copy.clear {
                 crate::git::clear_build_files(repo, path);
             }
-            return false;
+            return Err(Left::InUse);
         };
         let ran = self.run_cleanup(repo, path, &copy.command);
         if matches!(ran, Cleanup::Stopped) {
-            return false;
+            return Err(Left::Told);
         }
         if copy.clear {
             crate::git::clear_build_files(repo, path);
         }
         if crate::git::finished_head(repo, path, merged, false).as_deref() != Some(head.as_str()) {
+            let told = matches!(ran, Cleanup::Ran(_));
             self.note_cleanup(ran, true);
-            return false;
+            return Err(if told { Left::Told } else { Left::InUse });
         }
         if !free() || copy.keep_record && !self.record_reclaimed(path, &head) {
-            return false;
+            return Err(Left::InUse);
         }
         if let Err(error) = crate::git::remove_finished_worktree(repo, path, &head, merged) {
             self.log_event("worktree_remove", "", json!({"path": path, "error": error}));
-            return false;
+            return Err(Left::InUse);
         }
         self.note_cleanup(ran, false);
-        true
+        Ok(())
+    }
+
+    pub(crate) fn terminal_in(&self, path: &str) -> bool {
+        let open: Vec<PathBuf> = self.terminals.list().into_iter().map(|(_, cwd)| cwd.into()).collect();
+        inside(&open, path)
+    }
+
+    fn unused_copy<'a>(&self, st: &'a State, repo: &str, path: &str) -> Option<&'a Thread> {
+        let here: Vec<&Thread> = st.threads.iter().filter(|t| t.cwd.as_deref() == Some(path)).collect();
+        let own = |t: &&Thread| !State::is_captain_lead(t) && st.project(&t.project).is_some_and(|p| p.path == repo);
+        if !here.iter().all(own) || st.unread_fixes.iter().any(|dir| Path::new(dir).starts_with(path)) {
+            return None;
+        }
+        let mut family: HashSet<String> = HashSet::new();
+        for t in &here {
+            let leads = std::iter::successors(Some(*t), |t| st.thread(t.parent.as_deref().or(t.side_of.as_deref())?));
+            family.extend(leads.take(st.threads.len()).map(|t| t.id.clone()));
+            family.extend(st.family_ids(&t.id));
+        }
+        let reviews = self.reviews.lock().unwrap();
+        let idle = |t: &Thread| {
+            self.resting(st, t) && !t.pinned && t.pair.is_none() && t.harness.pull.made.is_none()
+                && !t.harness.runs.iter().any(|run| !matches!(run.phase, RunPhase::Ended { .. }))
+                && (reviews.is_empty() || t.loaded && !t.items.iter().any(|i| reviews.contains(&i.id)))
+        };
+        let scheduled = st.schedules.iter().any(|s| s.target.as_ref().is_some_and(|id| family.contains(id)));
+        if scheduled || !family.iter().all(|id| st.thread(id).is_some_and(idle)) {
+            return None;
+        }
+        here.iter().find(|t| t.parent.is_none()).or(here.first()).copied()
+    }
+
+    fn merged_at(&self, repo: &str, path: &str, head: &str, number: u64) -> Option<i64> {
+        let now = unix_now();
+        if let Some(known) = self.merges.lock().unwrap().get(path)
+            && known.head == head
+            && (known.ended.is_some() || (0..MERGE_RECHECK).contains(&(now - known.asked)))
+        {
+            return known.ended;
+        }
+        if !crate::git::repo_url(repo).is_some_and(|url| url.starts_with("https://github.com/")) {
+            return None;
+        }
+        let main = crate::git::base_branch(repo).or_else(|| crate::git::default_branch(repo));
+        let ended = crate::git::pr_status(path, (number != 0).then_some(number)).ok().flatten()
+            .filter(|pr| pr.state == "MERGED" && pr.head == head && main.as_ref() == Some(&pr.base))
+            .map(|pr| pr.ended);
+        self.merges.lock().unwrap().insert(path.to_string(), Merge { head: head.to_string(), asked: now, ended });
+        ended
+    }
+
+    pub(crate) fn finished_copies(&self, held: &[PathBuf]) -> Vec<FinishedCopy> {
+        let serving = crate::machine::server_folders();
+        self.storage_worktrees().into_iter().filter_map(|(repo, path)| {
+            if inside(held, &path) || inside(&serving, &path) {
+                return None;
+            }
+            let (thread, last_active, number) = {
+                let st = self.lock();
+                let t = self.unused_copy(&st, &repo, &path)?;
+                let from = t.harness.from.as_ref().and_then(|from| from.pull);
+                let number = [Some(t.harness.pull.number), from, Some(t.settled_pull)].into_iter().flatten().find(|n| *n != 0);
+                (t.id.clone(), t.last_active, number.unwrap_or_default())
+            };
+            let head = crate::git::head_commit(&path)?;
+            if crate::git::finished_head(&repo, &path, Some(&head), true)? != head {
+                return None;
+            }
+            let ahead = crate::git::worktree_counts(&repo, &path).ok()?.1 > 0;
+            let merged_at = if ahead || number != 0 { self.merged_at(&repo, &path, &head, number) } else { None };
+            if ahead && merged_at.is_none() {
+                return None;
+            }
+            Some(FinishedCopy { repo, path, thread, merged: ahead.then_some(head), merged_at, last_active, size: None })
+        }).collect()
+    }
+
+    pub(crate) fn remove_finished(&self, copies: &[FinishedCopy], held: &[PathBuf]) -> Vec<String> {
+        let serving = crate::machine::server_folders();
+        let (mut removed, mut bytes, mut in_use) = (vec![], 0u64, 0);
+        for copy in copies {
+            let (repo, path, merged) = (copy.repo.as_str(), copy.path.as_str(), copy.merged.as_deref());
+            let _cleanup = self.worktree_cleanup.lock().unwrap();
+            let free = || !inside(held, path) && !inside(&serving, path) && !self.terminal_in(path) && self.unused_copy(&self.lock(), repo, path).is_some();
+            let threads: Vec<String> = self.lock().threads.iter().filter(|t| t.cwd.as_deref() == Some(path)).map(|t| t.id.clone()).collect();
+            let ready = free() && crate::git::finished_head(repo, path, merged, true).is_some() && self.end_processes(&threads, vec![]).is_ok();
+            let removal = Removal { repo, path, command: self.cleanup_of(repo), clear: true, merged, keep_record: true };
+            let gone = if ready { self.remove_copy(&removal, &|| free() && !self.copy_busy(&self.lock(), path)) } else { Err(Left::InUse) };
+            match gone {
+                Ok(()) => {
+                    removed.push(copy.path.clone());
+                    bytes += copy.size.unwrap_or_default();
+                }
+                Err(Left::InUse) => in_use += 1,
+                Err(Left::Told) => {}
+            }
+        }
+        if !removed.is_empty() || in_use > 0 {
+            self.cleanup_notes.lock().unwrap().push(CleanupNote::Removed { copies: removed.len(), bytes, in_use });
+            (self.repaint)();
+        }
+        removed
     }
 
     fn record_reclaimed(&self, path: &str, head: &str) -> bool {

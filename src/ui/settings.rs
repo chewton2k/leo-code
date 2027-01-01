@@ -8,7 +8,7 @@ use std::process::{Command, Stdio};
 const SETTINGS_TABS: [(&str, &str, &str, &str); 9] = [
     (icon::SLIDERS_HORIZONTAL, "General", "tab-general", "model effort new threads reply style plan auto continue sending send enter queue steer separate copy worktree folder latest main pull request merge squash rebase template commit message writing rules"),
     (icon::PLUG, "Providers", "tab-providers", "claude codex antigravity sign in out cli path model effort priority limit auto-switch overload backup model wait"),
-    (icon::TREE_STRUCTURE, "Agents", "tab-agents", "workers notify notifications sound finished approval fails awake idle usage cache context approvals permissions profiles storage build files memory computer routing advanced lead recent runs"),
+    (icon::TREE_STRUCTURE, "Agents", "tab-agents", "workers notify notifications sound finished approval fails awake idle usage cache context approvals permissions profiles storage build files finished copies memory computer routing advanced lead recent runs"),
     (icon::KEYBOARD, "Shortcuts", "tab-shortcuts", "keyboard keybindings keys"),
     (icon::INFO, "About", "tab-about", "version update data folder diagnostics"),
     (icon::PALETTE, "Appearance", "tab-appearance", "theme dark light system background sky bamboo mountain lake planet lighthouse deep sea none strength subtle bright accent color blue green violet amber rose compact sidebar settle finished threads rows comfortable tools activity folded open hidden code terminal text size plan usage clock time 12 24 hour swipe back trackpad reduce motion zoom scale transcript font size chat width reading"),
@@ -31,6 +31,15 @@ const SETUP_DRAFT: &str = "settings-project-setup";
 const CLEANUP_DRAFT: &str = "settings-project-cleanup";
 const CHECK_DRAFT: &str = "settings-project-check";
 const RULES_DRAFT: &str = "settings-write-rules";
+#[derive(Clone, Default)]
+struct Storage {
+    scanned: Option<Instant>,
+    pending: bool,
+    removing: bool,
+    usage: Option<(Option<u64>, Vec<(String, Option<u64>)>)>,
+    finished: Vec<crate::core::copies::FinishedCopy>,
+}
+
 const RESET_CONFIRM: &str = "settings-project-reset";
 const SAVED_AT: &str = "settings-project-saved";
 const PROVIDER_ROW_HEIGHT: f32 = 56.0;
@@ -2825,16 +2834,63 @@ impl App {
         }
     }
 
-    fn context_and_storage_section(&self, ui: &mut Ui, next: &mut crate::state::Settings) {
-        type Usage = (Option<u64>, Vec<(String, Option<u64>)>);
-        type Storage = Arc<Mutex<(std::time::Instant, bool, Option<Usage>)>>;
+    fn finished_block(&self, ui: &mut Ui, storage: &Storage) -> (bool, Option<String>) {
+        let (copies, mut remove, mut open) = (&storage.finished, false, None);
+        if copies.is_empty() {
+            return (false, None);
+        }
+        let sizes: Option<u64> = copies.iter().map(|copy| copy.size).sum();
+        let size = sizes.map_or("Measuring…".into(), toast::decimal_size);
+        let words = if copies.len() == 1 { "copy" } else { "copies" };
+        setting(ui, false, |ui| label_with_note(ui, &format!("{} finished {words} · {size}", copies.len()), "Threads stay. A copy comes back if you write in it."), |ui| {
+            if storage.removing {
+                ui.label(RichText::new("Removing…").size(13.0).color(p().muted));
+                loading_spinner(ui, 12.0);
+            } else {
+                remove = ui.button("Remove").clicked();
+            }
+        });
+        let more = egui::Id::new("settings-finished-more");
+        let all = ui.data(|d| d.get_temp::<bool>(more)).unwrap_or_default();
+        let now = crate::core::unix_now();
+        for copy in copies.iter().take(if all { copies.len() } else { 5 }) {
+            let when = match copy.merged_at {
+                Some(at) => format!("merged {}", history::age(now, at).to_lowercase()),
+                None => format!("last used {}", history::age(now, copy.last_active).to_lowercase()),
+            };
+            let facts = [when.trim_end().to_string()].into_iter().chain(copy.size.map(toast::decimal_size)).collect::<Vec<_>>().join(" · ");
+            let taken = self.core.terminal_in(&copy.path);
+            let row = row_of(ui, 34.0, &format!("{}, {facts}", copy.name()), false, 0.0, |ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.add(egui::Label::new(RichText::new(&facts).size(13.0).color(p().faint)).selectable(false));
+                    if taken {
+                        ui.add(egui::Label::new(RichText::new("A terminal is open in it").size(13.0).color(p().faint)).truncate().selectable(false));
+                    }
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        ui.add(egui::Label::new(RichText::new(copy.name()).font(mono(12.5)).color(p().text)).truncate().selectable(false));
+                    });
+                });
+            });
+            if row.clicked() {
+                open = Some(copy.thread.clone());
+            }
+        }
+        if copies.len() > 5 && !all {
+            let label = RichText::new(format!("Show {} more", copies.len() - 5)).size(13.0).color(p().muted);
+            if ui.add(egui::Button::new(label).frame_when_inactive(false)).clicked() {
+                ui.data_mut(|d| d.insert_temp(more, true));
+            }
+        }
+        ui.add_space(10.0);
+        (remove, open)
+    }
 
+    fn context_and_storage_section(&mut self, ui: &mut Ui, next: &mut crate::state::Settings) {
         let id = egui::Id::new("settings_storage");
-        let cache = ui.ctx().data_mut(|data| data.get_temp_mut_or_insert_with::<Storage>(id, || {
-            Arc::new(Mutex::new((std::time::Instant::now(), false, None)))
-        }).clone());
-        let (scanned, pending, usage) = cache.lock().unwrap().clone();
-        let mut clear = false;
+        let cache = ui.ctx().data_mut(|data| data.get_temp_mut_or_insert_with::<Arc<Mutex<Storage>>>(id, Arc::default).clone());
+        let storage = cache.lock().unwrap().clone();
+        let (pending, usage) = (storage.pending, &storage.usage);
+        let (mut clear, mut remove, mut open) = (false, false, None);
         section(ui, "Context & storage", |ui| {
             choice_setting(ui, true, "Lead cache duration", "Costs more to write than the 5-minute cache; cheaper when you come back within the hour. Applies to new agents.", &mut next.lead_cache_1h, &DEFAULTS.lead_cache_1h, &[(false, "5 min"), (true, "1 hour")]);
             switch_setting(ui, false, "Let agents manage context", "Agents can summarize earlier events and retrieve originals by tag.", &mut next.agent_context, DEFAULTS.agent_context);
@@ -2842,13 +2898,14 @@ impl App {
             setting(ui, false, |ui| label_with_note(ui, "Worktree build files", "Clears ignored build folders in idle worktrees."), |ui| {
                 clear = ui.add_enabled(!pending, egui::Button::new("Clear build files")).clicked();
             });
+            (remove, open) = self.finished_block(ui, &storage);
             let size = |bytes: Option<u64>| match bytes {
                 Some(bytes) if bytes >= 1 << 30 => format!("{:.1} GiB", bytes as f64 / (1u64 << 30) as f64),
                 Some(bytes) => format!("{:.1} MiB", bytes as f64 / (1u64 << 20) as f64),
                 None => "Unavailable".into(),
             };
             ui.add_space(6.0);
-            if let Some((data, worktrees)) = &usage {
+            if let Some((data, worktrees)) = usage {
                 ui.label(RichText::new(format!("Leo data · {}", size(*data))).size(12.0).color(p().muted));
                 for (path, bytes) in worktrees {
                     ui.label(RichText::new(format!("{path} · {}", size(*bytes))).size(12.0).color(p().faint));
@@ -2863,20 +2920,60 @@ impl App {
             ui.add_space(10.0);
         });
         let refresh = Duration::from_secs(30);
-        if !pending && (clear || usage.is_none() || scanned.elapsed() >= refresh) {
-            cache.lock().unwrap().1 = true;
+        let waited = storage.scanned.map_or(refresh, |at| at.elapsed());
+        let held: Vec<PathBuf> = self.editor.unsaved_roots().into_iter().chain(self.preview.file().map(Path::to_path_buf)).collect();
+        if remove {
+            cache.lock().unwrap().removing = true;
+            let (core, ctx, cache, held) = (self.core.clone(), ui.ctx().clone(), cache.clone(), held.clone());
+            std::thread::spawn(move || {
+                let removed = core.remove_finished(&storage.finished, &held);
+                let mut storage = cache.lock().unwrap();
+                storage.removing = false;
+                storage.finished.retain(|copy| !removed.contains(&copy.path));
+                if let Some((_, worktrees)) = &mut storage.usage {
+                    worktrees.retain(|(path, _)| !removed.contains(path));
+                }
+                drop(storage);
+                ctx.request_repaint();
+            });
+        } else if !pending && !storage.removing && (clear || waited >= refresh) {
+            cache.lock().unwrap().pending = true;
             let core = self.core.clone();
             let ctx = ui.ctx().clone();
             std::thread::spawn(move || {
                 if clear {
                     core.clean_worktrees(crate::core::unix_now(), true);
                 }
-                let usage = core.storage_usage();
-                *cache.lock().unwrap() = (std::time::Instant::now(), false, Some(usage));
+                let mut finished = core.finished_copies(&held);
+                {
+                    let mut storage = cache.lock().unwrap();
+                    if storage.finished.is_empty() {
+                        storage.finished = finished.clone();
+                    }
+                }
+                ctx.request_repaint();
+                let mut usage = core.storage_usage();
+                for copy in &mut finished {
+                    copy.size = usage.1.iter().find(|(path, _)| *path == copy.path).and_then(|(_, size)| *size).or(Some(0));
+                }
+                usage.1.retain(|(path, _)| Path::new(path).exists());
+                finished.retain(|copy| Path::new(&copy.path).exists());
+                let mut storage = cache.lock().unwrap();
+                (storage.scanned, storage.pending) = (Some(Instant::now()), false);
+                if !storage.removing {
+                    (storage.finished, storage.usage) = (finished, Some(usage));
+                }
+                drop(storage);
                 ctx.request_repaint();
             });
         } else if !pending {
-            ui.ctx().request_repaint_after(refresh.saturating_sub(scanned.elapsed()));
+            ui.ctx().request_repaint_after(refresh.saturating_sub(waited));
+        }
+        if let Some(thread) = open {
+            let project = self.core.lock().thread(&thread).map(|t| t.project.clone());
+            if let Some(project) = project {
+                self.open_thread(project, thread);
+            }
         }
     }
 
@@ -3161,7 +3258,7 @@ impl App {
                     }
                 });
                 let searched = self.settings_search.trim().to_lowercase();
-                let found = !searched.is_empty() && "advanced context lead cache storage build files memory worker recent runs".contains(&searched);
+                let found = !searched.is_empty() && "advanced context lead cache storage build files finished copies memory worker recent runs".contains(&searched);
                 let (toggle, advanced) = disclosure(ui, "Advanced", "Context, storage, memory, and recent runs", found);
                 self.hot.insert("settings-advanced", toggle);
                 if advanced {

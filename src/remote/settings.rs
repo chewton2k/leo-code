@@ -12,7 +12,7 @@ const STORAGE_TTL: Duration = Duration::from_secs(300);
 const ARCHIVED_CAP: usize = 200;
 const ON_MAC: &str = "Change on your Mac";
 
-pub(super) type Usage = (Option<u64>, Vec<(String, Option<u64>)>);
+pub(super) type Usage = (Option<u64>, Vec<(String, Option<u64>)>, (usize, u64));
 
 #[derive(Default)]
 struct Facts {
@@ -26,7 +26,10 @@ fn facts(core: &Arc<Core>, remote: &Remote) -> Facts {
         storage.0 = Some(Instant::now());
         let core = core.clone();
         std::thread::spawn(move || {
-            let usage = core.storage_usage();
+            let finished = core.finished_copies(&[]);
+            let (data, worktrees) = core.storage_usage();
+            let bytes = worktrees.iter().filter(|(path, _)| finished.iter().any(|copy| copy.path == *path)).filter_map(|(_, bytes)| *bytes).sum();
+            let usage = (data, worktrees, (finished.len(), bytes));
             if let Some(remote) = core.remote.get() {
                 remote.storage.lock().unwrap().1 = Some(usage);
             }
@@ -191,9 +194,13 @@ fn groups(state: &State, facts: &Facts) -> Value {
     ];
 
     let (total, storage) = match &facts.storage {
-        Some((data, worktrees)) => {
+        Some((data, worktrees, (finished, freed))) => {
             let total = worktrees.iter().filter_map(|(_, bytes)| *bytes).chain(*data).sum();
             let mut rows = vec![info("Leo data", "", size(*data))];
+            if *finished > 0 {
+                let copies = if *finished == 1 { "copy" } else { "copies" };
+                rows.push(info(&format!("{finished} finished {copies}"), "Remove on your Mac", size(Some(*freed))));
+            }
             rows.extend(worktrees.iter().map(|(path, bytes)| {
                 let name = Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 info(&name, "Worktree", size(*bytes))
