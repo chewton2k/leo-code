@@ -197,7 +197,7 @@ pub(super) fn summary_card(ui: &mut Ui, view: &SummaryView<'_>) {
             ui.label(ico(mark).size(16.0).color(color));
             ui.label(RichText::new(title).font(strong(17.0)).color(p().text));
             if found && !view.files.is_empty() {
-                ui.label(RichText::new(format!("{} file{}", view.files.len(), plural(view.files.len()))).size(13.0).color(p().faint));
+                ui.add(egui::Label::new(RichText::new(format!("{} file{}", view.files.len(), plural(view.files.len()))).size(13.0).color(p().faint)).extend());
                 let counts = line_counts(view.files.iter().map(|f| f.added).sum(), view.files.iter().map(|f| f.removed).sum());
                 ui.label(ui.painter().layout_job(counts));
             }

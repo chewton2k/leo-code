@@ -713,7 +713,7 @@ impl App {
             }
         }
         if panel {
-            self.pull_switches(ui, pr, &t, &watch);
+            padded(ui, |ui| self.pull_switches(ui, pr, &t, &watch));
         }
     }
 
@@ -787,7 +787,7 @@ impl App {
         } else if pending > 0 {
             (icon::CLOCK, p().warn, format!("{passed} of {total} checks passing"))
         } else {
-            (icon::CHECK_CIRCLE, p().good, format!("All {total} checks passed"))
+            (icon::CHECK_CIRCLE, p().good, if total == 1 { "1 check passed".into() } else { format!("All {total} checks passed") })
         };
         let open = self.side.checks_open.unwrap_or(panel);
         let toggle = line(ui, "Checks", glyph, color, |ui| {

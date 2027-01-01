@@ -1191,7 +1191,7 @@ impl App {
                 ui.add_space(8.0);
                 ui.label(RichText::new("Select a file from the explorer to edit").color(p().muted));
                 ui.add_space(4.0);
-                ui.label(RichText::new("Changes auto-save automatically").size(12.0).color(p().faint));
+                ui.label(RichText::new("Changes save automatically").size(12.0).color(p().faint));
             });
             return;
         };
@@ -1944,7 +1944,7 @@ impl App {
                     let closable = selected || narrow >= TAB_WIDTH;
                     let (_, rect) = ui.allocate_space(egui::vec2(width, 30.0));
                     let id = ui.make_persistent_id(hot);
-                    let (body, cross) = if closable { rect.split_left_right_at_x(rect.right() - 22.0) } else { (rect, egui::Rect::NOTHING) };
+                    let (body, cross) = if closable { rect.split_left_right_at_x(rect.right() - if selected { 22.0 } else { 14.0 }) } else { (rect, egui::Rect::NOTHING) };
                     let tab = ui.interact(body, id, Sense::click());
                     let x = ui.interact(cross, id.with("close"), if closable { Sense::click() } else { Sense::hover() });
                     let row = tab.union(x.clone());
@@ -1957,14 +1957,14 @@ impl App {
                         ui.painter().rect_stroke(if x.has_focus() { cross } else { body }, 6, Stroke::new(2.0, p().text), egui::StrokeKind::Inside);
                     }
                     let ink = if attention { p().danger } else if selected { p().text } else { p().muted };
-                    let centre = if closable { body.left_center() + egui::vec2(if selected { 16.0 } else { 12.0 }, 0.0) } else { rect.center() };
+                    let centre = if selected { body.left_center() + egui::vec2(16.0, 0.0) } else { rect.center() };
                     ui.painter().text(centre, egui::Align2::CENTER_CENTER, glyph, crate::theme::icon_font(15.0), ink);
                     if let Some(title) = title {
-                        let at = egui::pos2(centre.x + 14.0, centre.y - title.mesh_bounds.center().y);
+                        let at = egui::pos2(centre.x + 14.0, centre.y - title.size().y / 2.0);
                         ui.painter().galley(at, title, p().text);
                     }
                     if closable && (selected || row.hovered() || tab.has_focus() || x.has_focus() || x.is_pointer_button_down_on()) {
-                        let hit = egui::Rect::from_center_size(cross.center(), egui::Vec2::splat(20.0));
+                        let hit = egui::Rect::from_center_size(cross.center(), egui::vec2(cross.width().min(20.0), 20.0));
                         ui.painter().rect_filled(hit, 6, row_fill(ui, &x, false));
                         let ink = if x.hovered() || x.has_focus() { p().text } else { p().muted };
                         ui.painter().text(cross.center(), egui::Align2::CENTER_CENTER, icon::X, crate::theme::icon_font(12.0), ink);
@@ -1994,6 +1994,7 @@ impl App {
                 }
             });
             let new = self.editor.tab == RightTab::Launcher;
+            ui.spacing_mut().button_padding = egui::vec2(5.0, 5.0);
             let add = toggle_button(ui, icon::PLUS, "Open another view", "", new);
             self.hot.insert("tab-new", add.rect);
             if add.clicked() {
@@ -4099,6 +4100,28 @@ END
             out.textures_delta.clear();
         }
         assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "Chat" && s.clip_rect.contains_rect(t.visual_bounding_rect()))));
+    }
+
+    #[test]
+    fn a_full_tab_row_leaves_the_panel_its_width() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+        app.editor.opened = RightTab::SURFACES.to_vec();
+        app.editor.tab = RightTab::SideChat;
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        for width in [200.0, 272.0, 308.0, 400.0] {
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 100.0))), ..Default::default() };
+            let mut used = 0.0;
+            let mut out = ctx.run_ui(input, |ui| {
+                app.surface_bar(ui);
+                used = ui.min_rect().width();
+            });
+            out.textures_delta.clear();
+            assert!(used <= width + 0.5, "{used} in a {width} pt row");
+        }
     }
 
     #[test]

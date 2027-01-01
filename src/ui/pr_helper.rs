@@ -3,7 +3,7 @@ use crate::core::pr_helper::{self as helper, Action, Answer, Delta, Preview, Pul
 use crate::core::{Finding, ReviewFile};
 use crate::git::{CheckState, FileChange, Pr};
 use crate::github::{self, CheckLog, PullInfo};
-use activity::heading;
+use activity::{heading, row_heading, row_note};
 use details::take;
 use egui::AtomExt as _;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -862,7 +862,8 @@ impl Browser {
                 app.repo_picker(ui, true);
             }
             ui.horizontal(|ui| {
-                heading(ui, "This branch");
+                ui.add_space(8.0);
+                ui.label(RichText::new("This branch").font(medium(12.0)).color(p().muted));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     refresh = icon_button(ui, icon::ARROWS_CLOCKWISE, "Refresh pull requests", false, self.listing.is_none())
                         .on_hover_text("Refresh")
@@ -879,17 +880,14 @@ impl Browser {
                 }
                 app.pr_rows(ui, pr, true);
             } else {
-                ui.label(
-                    RichText::new(if app.pulls_loading() { "Reading checks…" } else { "No pull request for this branch." })
-                        .color(p().muted),
-                );
+                row_note(ui, RichText::new(if app.pulls_loading() { "Reading checks…" } else { "No pull request for this branch." }));
             }
-            heading(ui, "Open in this project");
+            row_heading(ui, "Open in this project");
             match &self.list {
                 None => {
                     let skeleton = Skeleton::new(ui, ui.id().with("pr-list-loading"));
                     pull_rows_loading(ui, skeleton, &[0.76, 0.64, 0.82]);
-                    heading(ui, "Recently closed");
+                    row_heading(ui, "Recently closed");
                     pull_rows_loading(ui, skeleton, &[0.68, 0.55]);
                 }
                 Some(Err(e)) => {
@@ -905,16 +903,16 @@ impl Browser {
                         }
                     }
                     if open == 0 {
-                        ui.label(RichText::new("No other open pull requests.").color(p().muted));
+                        row_note(ui, RichText::new("No other open pull requests."));
                     }
                     if pulls.iter().filter(|p| p.pr.state == "OPEN").count() >= self.limit && ui.button("Show more").clicked() {
                         self.limit += 100;
                         refresh = true;
                     }
-                    heading(ui, "Recently closed");
+                    row_heading(ui, "Recently closed");
                     let mut closed = others.filter(|p| p.pr.state != "OPEN").take(5).peekable();
                     if closed.peek().is_none() {
-                        ui.label(RichText::new("None recently.").color(p().muted));
+                        row_note(ui, RichText::new("None recently."));
                     }
                     for p in closed {
                         if pull_row(ui, p, |_| {}) {
@@ -924,7 +922,7 @@ impl Browser {
                 }
             }
             if !links.is_empty() || loading {
-                heading(ui, "In this thread");
+                row_heading(ui, "In this thread");
             }
             let home = app.home_repo().or_else(|| pulls.first().map(|p| p.pr.url.clone())).or_else(|| branch.map(|pr| pr.url.clone()));
             for link in links {

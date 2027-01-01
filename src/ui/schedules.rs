@@ -600,7 +600,7 @@ impl App {
         ui.add_space(8.0 * (1.0 - entered));
         ui.scope(|ui| {
             ui.multiply_opacity(entered);
-            Frame::new().inner_margin(Margin::same(16)).show(ui, |ui| {
+            Frame::new().inner_margin(Margin::symmetric(0, 16)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.spacing_mut().item_spacing.y = 10.0;
                 ui.horizontal(|ui| {

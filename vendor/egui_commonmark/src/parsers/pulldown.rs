@@ -11,6 +11,8 @@ use egui_commonmark_backend::misc::*;
 use egui_commonmark_backend::pulldown::*;
 use pulldown_cmark::{CowStr, HeadingLevel};
 
+const CODE_GAP: f32 = 2.0;
+
 /// Newline logic is constructed by the following:
 /// All elements try to insert a newline before them (if they are allowed)
 /// and end their own line.
@@ -535,9 +537,16 @@ impl CommonMarkViewerInternal {
                 self.event_text(text, ui);
             }
             pulldown_cmark::Event::Code(text) => {
+                let plain = self.link.is_none() && self.image.is_none();
+                if plain && ui.cursor().left() > ui.max_rect().left() + 1.0 {
+                    ui.add_space(CODE_GAP);
+                }
                 self.text_style.code = true;
                 self.event_text(text, ui);
                 self.text_style.code = false;
+                if plain {
+                    ui.add_space(CODE_GAP);
+                }
             }
             pulldown_cmark::Event::InlineHtml(text) => {
                 self.event_text(text, ui);
@@ -606,9 +615,30 @@ impl CommonMarkViewerInternal {
             block.content.push_str(&text);
         } else if let Some(link) = &mut self.link {
             link.text.push(rich_text);
+        } else if let Some(at) = self.overlong(&text, ui) {
+            if at > 0 {
+                ui.label(self.text_style.to_richtext(ui, &text[..at]));
+            }
+            ui.label(self.text_style.to_richtext(ui, &text[at..]));
         } else {
             ui.label(rich_text);
         }
+    }
+
+    fn overlong(&self, text: &str, ui: &Ui) -> Option<usize> {
+        let mut at = 0;
+        text.split_inclusive(char::is_whitespace).find_map(|word| {
+            let start = at;
+            at += word.len();
+            (start > 0 && word.len() > 20).then_some(())?;
+            let galley = egui::WidgetText::from(self.text_style.to_richtext(ui, word.trim_end())).into_galley(
+                ui,
+                Some(egui::TextWrapMode::Extend),
+                f32::INFINITY,
+                egui::FontSelection::Default,
+            );
+            (galley.size().x > ui.available_width()).then_some(start)
+        })
     }
 
     fn start_tag(
