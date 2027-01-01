@@ -367,6 +367,7 @@ impl App {
         let names = skills.iter().flat_map(|list| list.iter()).map(|skill| skill.name.as_str()).collect();
         let (enter_sends, steer_mid_turn) = {
             let st = self.core.lock();
+            self.spell.on = st.settings.check_spelling;
             (st.settings.send_on_enter, st.settings.steer_mid_turn)
         };
         let mut choice = t.map(|t| self.thread_choice(t)).unwrap_or_else(|| {
@@ -428,9 +429,11 @@ impl App {
                 }
 
                 composer::handle_chip_keys(ui, edit_id, &mut self.side_draft, &mut self.side_pastes, composing);
-                let pastes = &self.side_pastes;
+                let (pastes, spell) = (&self.side_pastes, &self.spell);
+                let after_cursor = focused.then(|| super::spelling::after_cursor(ui.ctx(), edit_id, &self.side_draft));
                 let mut layouter = |ui: &Ui, buf: &dyn egui::TextBuffer, width: f32| {
                     let mut job = composer::draft_layout(buf.as_str(), pastes, &names, false, p().text, width);
+                    spell.underline(&mut job, pastes, after_cursor);
                     job.keep_trailing_whitespace = true;
                     ui.fonts_mut(|f| f.layout_job(job))
                 };
@@ -442,10 +445,12 @@ impl App {
                     .desired_rows(2)
                     .frame(egui::Frame::NONE)
                     .desired_width(f32::INFINITY);
-                egui::ScrollArea::vertical().id_salt(("side-draft", source_id)).max_height(132.0).min_scrolled_height(0.0).show(ui, |ui| {
-                    let resp = ui.add(edit);
-                    self.hot.insert("side-chat-input", resp.rect);
-                });
+                let edited = egui::ScrollArea::vertical().id_salt(("side-draft", source_id)).max_height(132.0).min_scrolled_height(0.0).show(ui, |ui| edit.show(ui)).inner;
+                self.hot.insert("side-chat-input", edited.response.response.rect);
+                if self.spell.menu(ui, edit_id, &edited, &mut self.side_draft, &self.side_pastes) {
+                    self.side_focus_composer = true;
+                }
+                self.spell.check(ui.ctx(), edit_id, &self.side_draft, &self.side_pastes, composing);
 
                 let has_images = composer::has_images(Some(&owner));
                 let has_draft = !secret && (!self.side_draft.trim().is_empty() || has_images);

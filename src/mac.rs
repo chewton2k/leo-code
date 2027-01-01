@@ -41,6 +41,50 @@ mod imp {
         unsafe { app.path() }.map(|path| path.to_string().into())
     }
 
+    pub fn check_spelling(text: &str, done: impl Fn(&[(usize, usize)]) + Send + Sync + 'static) {
+        use objc2_foundation::{NSArray, NSInteger, NSOrthography, NSRange, NSTextCheckingResult, NSTextCheckingType};
+        use std::ptr::NonNull;
+
+        if MainThreadMarker::new().is_none() {
+            return;
+        }
+        let handler = block2::RcBlock::new(move |_: NSInteger, results: NonNull<NSArray<NSTextCheckingResult>>, _: NonNull<NSOrthography>, _: NSInteger| {
+            let flagged: Vec<(usize, usize)> = unsafe {
+                let results = results.as_ref();
+                results.iter().filter(|found| found.resultType() == NSTextCheckingType::Spelling).map(|found| found.range()).map(|at| (at.location, at.length)).collect()
+            };
+            done(&flagged);
+        });
+        let text = NSString::from_str(text);
+        unsafe {
+            objc2_app_kit::NSSpellChecker::sharedSpellChecker().requestCheckingOfString_range_types_options_inSpellDocumentWithTag_completionHandler(
+                &text,
+                NSRange::new(0, text.len_utf16()),
+                NSTextCheckingType::Spelling.bits(),
+                None,
+                0,
+                Some(&handler),
+            );
+        }
+    }
+
+    pub fn spelling_guesses(word: &str) -> Vec<String> {
+        if MainThreadMarker::new().is_none() {
+            return vec![];
+        }
+        let word = NSString::from_str(word);
+        let all = objc2_foundation::NSRange::new(0, word.len_utf16());
+        unsafe { objc2_app_kit::NSSpellChecker::sharedSpellChecker().guessesForWordRange_inString_language_inSpellDocumentWithTag(all, &word, None, 0) }
+            .map(|guesses| guesses.iter().map(|guess| guess.to_string()).collect())
+            .unwrap_or_default()
+    }
+
+    pub fn learn_spelling(word: &str) {
+        if MainThreadMarker::new().is_some() {
+            unsafe { objc2_app_kit::NSSpellChecker::sharedSpellChecker().learnWord(&NSString::from_str(word)) };
+        }
+    }
+
     pub fn hide_app() {
         if let Some(mtm) = MainThreadMarker::new() {
             NSApplication::sharedApplication(mtm).hide(None);
@@ -509,6 +553,11 @@ mod imp {
         }
     }
 
+    pub fn check_spelling(_: &str, _: impl Fn(&[(usize, usize)]) + Send + Sync + 'static) {}
+    pub fn spelling_guesses(_: &str) -> Vec<String> {
+        vec![]
+    }
+    pub fn learn_spelling(_: &str) {}
     pub fn hide_app() {}
     pub fn app_icon(_path: &str) -> Option<Vec<u8>> {
         None

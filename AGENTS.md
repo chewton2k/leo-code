@@ -70,6 +70,7 @@ Native desktop app (Rust, eframe/egui 0.35, wgpu) that runs and orchestrates Cla
 | `src/ui/thread.rs` | header, transcript, approvals, child cards |
 | `src/ui/composer.rs` | composer |
 | `src/ui/drafts.rs` | message drafts kept after quitting, and the question before a secret key is sent |
+| `src/ui/spelling.rs` | red underlines under typos in the message boxes and the menu that fixes them |
 | `src/ui/picker.rs` | model, effort and approvals picker, favorite models |
 | `src/ui/media.rs` | pictures and HTML mockups shown inside replies |
 | `src/ui/preview.rs` | the Preview tab: a local server or HTML file in a native web view (`src/mac.rs`); pointing at its elements (`src/ui/point.js`) |

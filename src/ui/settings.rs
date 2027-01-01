@@ -2813,6 +2813,7 @@ impl App {
                         (true, false) => "⌘↵ sends into the running turn; ↵ queues",
                     };
                     choice_setting(ui, false, "While agent is working", note, &mut next.steer_mid_turn, &DEFAULTS.steer_mid_turn, &[(false, "Queue"), (true, "Steer")]);
+                    switch_setting(ui, false, "Check spelling", "Underlines typos in your message; right-click one to fix it", &mut next.check_spelling, DEFAULTS.check_spelling);
                 });
                 section(ui, "Threads", |ui| {
                     let first = (&DEFAULTS.model, &DEFAULTS.effort);
@@ -2853,6 +2854,7 @@ impl App {
                     self.core.save_settings(crate::state::Settings {
                         send_on_enter: next.send_on_enter,
                         steer_mid_turn: next.steer_mid_turn,
+                        check_spelling: next.check_spelling,
                         separate_copy: next.separate_copy,
                         terse_replies: next.terse_replies,
                         auto_continue: next.auto_continue,

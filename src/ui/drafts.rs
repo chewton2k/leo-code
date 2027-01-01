@@ -54,14 +54,14 @@ fn draft_from(at: i64, now: i64) -> String {
     format!("Draft from {} {} {}", schedules::DAY_NAMES[weekday(at)], tm.tm_mday, schedules::MONTHS[tm.tm_mon.rem_euclid(12) as usize])
 }
 
-fn remember_undo(ctx: &egui::Context, edit_id: egui::Id, before: &str, after: &str) {
+pub(super) fn remember_undo(ctx: &egui::Context, edit_id: egui::Id, before: &str, after: &str, at: usize) {
     let Some(mut state) = egui::TextEdit::load_state(ctx, edit_id) else { return };
-    let end = |text: &str| egui::text::CCursorRange::one(egui::text::CCursor::new(text.chars().count()));
+    let one = |at: usize| egui::text::CCursorRange::one(egui::text::CCursor::new(at));
     let mut undoer = state.undoer();
-    undoer.add_undo(&(state.cursor.char_range().unwrap_or_else(|| end(before)), before.to_owned()));
-    undoer.add_undo(&(end(after), after.to_owned()));
+    undoer.add_undo(&(state.cursor.char_range().unwrap_or_else(|| one(before.chars().count())), before.to_owned()));
+    undoer.add_undo(&(one(at), after.to_owned()));
     state.set_undoer(undoer);
-    state.cursor.set_char_range(Some(end(after)));
+    state.cursor.set_char_range(Some(one(at)));
     state.store(ctx, edit_id);
 }
 
@@ -153,7 +153,7 @@ impl Desk {
             let used = used_chips(draft, pastes);
             let kept = self.kept.get(owner);
             let (text, chips) = strip_secrets(draft, &used, "[key removed]", |secret| kept.is_some_and(|kept| kept.contains(&hash_of(secret))));
-            remember_undo(ui.ctx(), edit_id, draft, &text);
+            remember_undo(ui.ctx(), edit_id, draft, &text, text.chars().count());
             *draft = text;
             pastes.extend(chips);
         } else if held {

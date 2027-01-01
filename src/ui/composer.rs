@@ -150,7 +150,7 @@ pub(super) fn chip_ranges(text: &str, pastes: &HashMap<String, String>) -> Vec<(
     out
 }
 
-fn byte_at_char(text: &str, target: usize) -> usize {
+pub(super) fn byte_at_char(text: &str, target: usize) -> usize {
     text.char_indices().nth(target).map_or(text.len(), |(b, _)| b)
 }
 
@@ -1387,6 +1387,7 @@ impl App {
                 }
                 let (enter_sends, steer_mid_turn) = {
                     let st = self.core.lock();
+                    self.spell.on = st.settings.check_spelling;
                     (st.settings.send_on_enter, st.settings.steer_mid_turn)
                 };
                 let plain_enter_sends = (busy || enter_sends)
@@ -1434,9 +1435,11 @@ impl App {
                     });
                 }
                 handle_chip_keys(ui, edit_id, &mut self.draft, &mut self.pastes, composing);
-                let pastes = &self.pastes;
+                let (pastes, spell) = (&self.pastes, &self.spell);
+                let after_cursor = ui.memory(|m| m.has_focus(edit_id)).then(|| super::spelling::after_cursor(ui.ctx(), edit_id, &self.draft));
                 let mut layouter = |ui: &Ui, buf: &dyn egui::TextBuffer, width: f32| {
                     let mut job = draft_layout(buf.as_str(), pastes, &names, false, p().text, width);
+                    spell.underline(&mut job, pastes, after_cursor);
                     job.keep_trailing_whitespace = true;
                     ui.fonts_mut(|f| f.layout_job(job))
                 };
@@ -1464,8 +1467,12 @@ impl App {
                         }
                     });
                 } else {
-                    let edited = egui::ScrollArea::vertical().max_height(edit_height).min_scrolled_height(0.0).show(ui, |ui| ui.add(edit)).inner;
-                    if edited.changed() {
+                    let edited = egui::ScrollArea::vertical().max_height(edit_height).min_scrolled_height(0.0).show(ui, |ui| edit.show(ui)).inner;
+                    if self.spell.menu(ui, edit_id, &edited, &mut self.draft, &self.pastes) {
+                        self.focus_composer = true;
+                    }
+                    self.spell.check(ui.ctx(), edit_id, &self.draft, &self.pastes, composing);
+                    if edited.response.response.changed() {
                         self.take_link(ui, t, edit_id);
                     }
                 }
@@ -2143,7 +2150,12 @@ impl App {
     /// Up in an empty composer recalls earlier prompts of this thread, Down goes forward.
     fn prompt_history(&mut self, ui: &mut Ui, t: &Thread, edit_id: egui::Id) {
         let (at, back) = recall(ui, t, &expand_pastes(&self.draft, &self.pastes));
-        let press = |key| ui.input_mut(|i| !i.modifiers.shift && i.consume_key(egui::Modifiers::NONE, key));
+        let press = |key| {
+            ui.input_mut(|i| {
+                let shifted = i.events.iter().any(|event| matches!(event, egui::Event::Key { key: k, pressed: true, modifiers, .. } if *k == key && modifiers.shift));
+                !shifted && i.consume_key(egui::Modifiers::NONE, key)
+            })
+        };
         let next = if (back > 0 || self.draft.is_empty()) && press(Key::ArrowUp) {
             back + 1
         } else if back > 0 && press(Key::ArrowDown) {
@@ -2851,6 +2863,42 @@ mod tests {
         d.press(Key::ArrowDown, egui::Modifiers::SHIFT);
         assert!(d.app.effort_pick.is_none());
         assert_eq!(d.app.effort_note.map(|(_, note, _)| note), Some("Change this after the current turn"));
+    }
+
+    #[test]
+    fn a_right_click_on_a_typo_offers_fixes_and_escape_only_closes_them() {
+        let mut d = Draft::new(&[]);
+        super::super::spelling::teach(&d.app.spell, &["teh"]);
+        d.typed("teh button");
+        let menu = d.edit_id().with("spelling");
+        let click = |d: &mut Draft, pos: egui::Pos2, button| {
+            d.frame(vec![egui::Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                d.frame(vec![egui::Event::PointerButton { pos, button, pressed, modifiers: Default::default() }]);
+            }
+        };
+        let text = d.ctx.read_response(d.edit_id()).unwrap().rect;
+        click(&mut d, text.left_top() + egui::vec2(120.0, 8.0), egui::PointerButton::Secondary);
+        assert!(!egui::Popup::is_id_open(&d.ctx, menu));
+        let typo = text.left_top() + egui::vec2(6.0, 8.0);
+        click(&mut d, typo, egui::PointerButton::Secondary);
+        assert!(egui::Popup::is_id_open(&d.ctx, menu));
+        d.key(Key::Escape);
+        d.frame(vec![]);
+        assert!(!egui::Popup::is_id_open(&d.ctx, menu) && d.focused());
+        assert_eq!(d.app.core.lock().thread(&d.threads[0]).unwrap().status, Status::Running);
+
+        click(&mut d, typo, egui::PointerButton::Secondary);
+        super::super::spelling::offer(&mut d.app.spell, "the");
+        d.frame(vec![]);
+        d.frame(vec![]);
+        let first = d.ctx.memory(|m| m.area_rect(menu)).unwrap().left_top() + egui::vec2(28.0, 20.0);
+        click(&mut d, first, egui::PointerButton::Primary);
+        assert_eq!(d.app.draft, "the button");
+        d.frame(vec![]);
+        assert_eq!(d.cursor(), 3);
+        d.press(Key::Z, egui::Modifiers::COMMAND);
+        assert_eq!(d.app.draft, "teh button");
     }
 
     #[test]

@@ -61,6 +61,7 @@ mod side_chat;
 mod sidebar;
 mod overview;
 mod sky;
+mod spelling;
 pub(crate) use sky::{render as sky_render, scene as sky_scene};
 mod sprites;
 pub(crate) use sprites::web_art;
@@ -155,6 +156,7 @@ pub struct App {
     /// Large pastes shown as chips in the draft, chip text to full text; expanded on send.
     pastes: HashMap<String, String>,
     desk: drafts::Desk,
+    spell: spelling::Speller,
     effort_pick: Option<(String, composer::Choice, Instant)>,
     effort_note: Option<(egui::Id, &'static str, Instant)>,
     side_draft: String,
@@ -445,6 +447,7 @@ impl App {
             drafts: Default::default(),
             pastes: Default::default(),
             desk: Default::default(),
+            spell: Default::default(),
             effort_pick: None,
             effort_note: None,
             side_draft: String::new(),
