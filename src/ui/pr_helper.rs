@@ -1034,6 +1034,7 @@ impl Detail {
                     if self.check_logs_head.as_deref() != Some(&info.pr.head) {
                         self.check_logs.clear();
                         self.check_log_jobs.clear();
+                        self.check_steps.forget();
                         self.check_logs_head = Some(info.pr.head.clone());
                     }
                     if self.confirm_merge.as_ref().is_some_and(|(_, head)| *head != info.pr.head) {

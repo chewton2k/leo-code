@@ -567,7 +567,9 @@ pub fn compact(core: &Arc<Core>, id: &str, number: u64) -> Result<(), String> {
 /// Files named as `@path` or `@"path with spaces"` in `text` that exist under `cwd`, one prompt line. Claude expands these itself; Codex does not.
 fn mentioned_files(text: &str, cwd: &str) -> Option<String> {
     let mut found: Vec<String> = vec![];
-    let mut rest = text;
+    let own: Vec<&str> = text.lines().filter(|line| !line.starts_with("> ")).collect();
+    let own = own.join("\n");
+    let mut rest = own.as_str();
     let mut at_boundary = true;
     while !rest.is_empty() {
         if at_boundary && let Some(after) = rest.strip_prefix("@\"") {
@@ -1906,6 +1908,7 @@ mod tests {
         let quoted = format!("check @{}, and again @{}", serde_json::Value::String(spaced_file.to_string_lossy().into_owned()), serde_json::Value::String(spaced_file.to_string_lossy().into_owned()));
         assert_eq!(mentioned_files(&quoted, "/nowhere"), Some(format!("Files the user referenced: {}", spaced_file.display())));
         assert_eq!(mentioned_files("mail me@home.com", &root), None);
+        assert_eq!(mentioned_files("octopus says:\n> See @note.txt", &root), None);
         let listed = json!({"data": [{"cwd": "/p", "errors": [], "skills": [
             {"name": "off", "enabled": false, "path": "/s/off/SKILL.md"}, {"name": "x", "enabled": true, "path": "/s/x/SKILL.md"}]}]});
         assert_eq!(skill_item("/x do it", &listed), Some(skill));

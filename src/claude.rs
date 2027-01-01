@@ -727,7 +727,7 @@ fn handle(core: &Arc<Core>, id: &str, proc: &Proc, v: &Value) {
                 });
             }
             Ev::ThinkingDelta(d) => {
-                core.edit_turn(id, turn, |t| match t.items.last_mut().filter(|i| i.kind == Kind::Thinking && !i.done) {
+                core.edit_turn(id, turn, |t| match t.items.iter_mut().rev().find(|i| i.peer.is_none()).filter(|i| i.kind == Kind::Thinking && !i.done) {
                     Some(i) => i.text.push_str(&d),
                     None => {
                         let mut i = Item::new(Kind::Thinking, d);
@@ -1665,6 +1665,21 @@ pub(crate) mod tests {
         assert_eq!((items[0].kind.clone(), items[0].text.as_str(), items[0].done), (Kind::Thinking, "let me think.", true));
         assert_eq!((items[1].text.as_str(), items[1].diff.as_str(), items[1].done), ("Edit /p/a.rs", "- a\n+ b", false));
         assert!(items[1].detail.contains("old_string"));
+    }
+
+    #[test]
+    fn a_note_from_another_thread_does_not_split_a_thought() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        let (proc, _reader) = live_proc(&core, &id, true);
+        let thought = |text: &str| json!({"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": text}}});
+        handle(&core, &id, &proc, &thought("let me "));
+        let from = crate::state::Peer { thread: "x".into(), art: String::new(), who: "octopus".into(), what: crate::state::PeerNote::Said("See src/cart.rs".into()) };
+        core.edit(&id, |t| t.items.push(Item { peer: Some(from), ..Item::new(Kind::Notice, "> See src/cart.rs") }));
+        handle(&core, &id, &proc, &thought("think"));
+        let st = core.lock();
+        let items = &st.thread(&id).unwrap().items;
+        assert_eq!((items.len(), items[0].text.as_str()), (2, "let me think"));
     }
 
     #[test]

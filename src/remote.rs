@@ -3373,14 +3373,15 @@ fn pr_check_steps_json(core: &Core, remote: &Remote, id: &str, query: &str) -> R
     if !has_git(&cwd) {
         return Err((409, "This thread is not in a git repository.".into()));
     }
-    let shown = query_param(query, "state");
+    let [shown, head, link] = ["state", "head", "link"].map(|key| query_param(query, key));
     let find = |pull: &crate::github::PullInfo, moved: bool| {
-        let same = |c: &&crate::git::Check| c.name == name && (moved || shown.as_deref().is_none_or(|state| state == check_state(c.state)));
+        let same = |c: &&crate::git::Check| c.name == name && (moved || (shown.as_deref().is_none_or(|state| state == check_state(c.state)) && link.as_ref().is_none_or(|link| *link == c.link)));
         pull.pr.checks.get(at).filter(same).or_else(|| pull.pr.checks.iter().find(same)).cloned()
     };
     let read = |cached| cached_pull_view(remote, &project, &cwd, Some(number), cached).map_err(|e| (502u16, e));
     let mut pull = read(true)?;
-    let check = match find(&pull, false) {
+    let current = head.is_none_or(|head| head == pull.pr.head);
+    let check = match find(&pull, false).filter(|_| current) {
         Some(check) => check,
         None => {
             pull = read(false)?;
@@ -3434,7 +3435,7 @@ fn check_state(state: crate::git::CheckState) -> &'static str {
 }
 
 fn pr_json(pr: &crate::git::Pr, method: MergeMethod) -> Value {
-    let checks: Vec<Value> = pr.checks.iter().map(|c| json!({"name": c.name, "state": check_state(c.state)})).collect();
+    let checks: Vec<Value> = pr.checks.iter().map(|c| json!({"name": c.name, "state": check_state(c.state), "link": c.link})).collect();
     let can_merge = pr.can_merge() && pr.count(crate::git::CheckState::Pending) == 0;
     json!({
         "number": pr.number,
@@ -9492,9 +9493,55 @@ mod tests {
         assert_eq!((found["url"].as_str(), found["onGithub"].as_bool()), (Some("https://github.com/org/repo/actions/runs/1/job/2"), Some(true)));
         let (code, error) = r.get(&path("number=42&name=ci&at=0"));
         assert_eq!((code, error["error"].as_str()), (502, Some("No access to this check on GitHub.")));
-        for (rest, code) in [("number=42&name=ci&state=failed", 200), ("number=42&name=ci&state=pending", 502), ("number=42&name=gone", 404), ("number=42", 400), ("name=ci", 400)] {
+        for (rest, code) in [("number=42&name=ci&state=failed", 200), ("number=42&name=ci&state=pending", 502), ("number=42&name=ci&state=failed&head=aaaa1111bbbb&link=https%3A%2F%2Fgithub.com%2Forg%2Frepo%2Factions%2Fruns%2F1%2Fjob%2F2", 200), ("number=42&name=gone", 404), ("number=42", 400), ("name=ci", 400)] {
             assert_eq!(r.get(&path(rest)).0, code, "{rest}");
         }
+    }
+
+    #[test]
+    fn a_new_commit_reads_a_checks_steps_again() {
+        let r = Running::new();
+        let repo = r._dir.0.join("repo-check-again");
+        init_git_repo(&repo);
+        r.core.edit(&r.id, |t| t.cwd = Some(repo.to_string_lossy().to_string()));
+        let remote = r.core.remote.get().unwrap();
+        let reads = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let counted = reads.clone();
+        *remote.pull_view_mock.lock().unwrap() = Some(Arc::new(move |_, number| {
+            let run = counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            let mut pr = sample_pr(&format!("head{run}"), "OPEN", vec![("ci", crate::git::CheckState::Failed)]);
+            (pr.number, pr.checks[0].link) = (number.unwrap(), format!("https://github.com/org/repo/actions/runs/{run}/job/{run}"));
+            Ok(crate::github::PullInfo { pr, ..Default::default() })
+        }));
+        *remote.check_steps_mock.lock().unwrap() = Some(Arc::new(|_, _| Ok(Default::default())));
+        let read = |rest: &str| r.get(&format!("/api/threads/{}/pr/check-steps?number=42&name=ci&state=failed{rest}", r.id)).1["url"].as_str().unwrap().to_string();
+        assert!(read("&head=head1").ends_with("/job/1"));
+        assert!(read("&head=head1").ends_with("/job/1"));
+        assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(read("&head=head2").ends_with("/job/2"), "the first commit's run came back");
+        assert!(read("&link=https%3A%2F%2Fgithub.com%2Forg%2Frepo%2Factions%2Fruns%2F3%2Fjob%2F3").ends_with("/job/3"), "the run before a rerun came back");
+    }
+
+    #[test]
+    fn the_phone_asks_again_for_a_check_that_ran_again() {
+        let page = r#"
+            const el = () => ({ dataset: {}, replaceChildren() {} });
+            const current = "t", STEPS_AGAIN = 1, asked = [];
+            const checkStepsOpen = new Set(), checkStepsRead = new Map();
+            const loadingBlock = el, loadingLine = el, button = el, stepNodes = () => [];
+            const apiAction = (path) => { asked.push(path); return new Promise(() => {}); };
+            const show = (head, link, state) => checkSteps({ name: "ci", state, link }, 0, { number: 1, head });
+        "#;
+        let check = r#"
+            show("a", "https://x/1", "failed").set(true);
+            const again = show("a", "https://x/1", "failed");
+            const same = asked.length === 1 && again.open;
+            show("a", "https://x/2", "failed");
+            const rerun = asked.length === 2;
+            show("b", "https://x/2", "failed");
+            same && rerun && asked.length === 3 && asked[2].includes("&head=b&link=https%3A%2F%2Fx%2F2")
+        "#;
+        assert!(page_says(format!("{page}{}{check}", page_part("function checkSteps("))));
     }
 
     #[test]

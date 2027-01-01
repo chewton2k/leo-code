@@ -237,7 +237,7 @@ impl Core {
     }
 
     pub(crate) fn message_peer(&self, from: &str, to: &str, text: &str) -> Result<&'static str, String> {
-        let text: String = text.trim().chars().filter(|c| !c.is_control() || matches!(c, '\n' | '\t')).collect();
+        let text = crate::github::strip_invisible(text).trim().to_string();
         if text.is_empty() || text.chars().count() > MESSAGE_CHARS {
             return Err(format!("a note is 1 to {MESSAGE_CHARS} characters"));
         }
@@ -528,6 +528,7 @@ mod tests {
         let (core, octopus, fox) = two(&dir);
         core.edit(&octopus, |t| t.items.push(Item::new(Kind::User, "Fix the cart")));
         assert!(core.message_peer(&octopus, &fox, " \n").is_err());
+        assert!(core.message_peer(&octopus, &fox, "\u{200b}\u{e0041}\u{202e}").is_err(), "hidden characters were sent");
         assert!(core.message_peer(&octopus, &fox, &"é".repeat(MESSAGE_CHARS + 1)).is_err());
         assert!(core.message_peer(&octopus, &octopus, "Hi").is_err());
         assert!(core.message_peer(&octopus, "nobody", "Hi").is_err());

@@ -4086,7 +4086,7 @@ impl Core {
 }
 
 fn last_line(items: &[Item]) -> String {
-    let shown = |i: &&Item| matches!(i.kind, Kind::Assistant | Kind::Tool | Kind::Notice);
+    let shown = |i: &&Item| i.peer.is_none() && matches!(i.kind, Kind::Assistant | Kind::Tool | Kind::Notice);
     items.iter().rev().filter(shown).find_map(|i| i.text.lines().rev().map(str::trim).find(|l| !l.is_empty())).unwrap_or_default().to_string()
 }
 
@@ -7704,6 +7704,9 @@ pub(crate) mod tests {
         assert_eq!(core.child_line(&id), "second");
         core.edit(&id, |t| t.items.push(Item::new(Kind::Tool, "$ ls")));
         assert_eq!(core.child_line(&id), "$ ls");
+        let from = crate::state::Peer { thread: "x".into(), art: String::new(), who: "octopus".into(), what: crate::state::PeerNote::Said("See src/cart.rs".into()) };
+        core.edit(&id, |t| t.items.push(Item { peer: Some(from), ..Item::new(Kind::Notice, "> See src/cart.rs") }));
+        assert_eq!(core.child_line(&id), "$ ls", "another thread's words are not this one's work");
         core.turn_done(&id, None);
         core.store.flush();
         core.collect_garbage(Duration::ZERO);

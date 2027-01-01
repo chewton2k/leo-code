@@ -340,7 +340,7 @@ let changesFixingThread = "";
 let changesErrorShown = false;
 const changesOpenFiles = new Map();
 const changesSpacing = new Set();
-const changesOpenLogs = new Set();
+let changesRun = "";
 const changesCheckLogs = new Map();
 const checkStepsOpen = new Set();
 const checkStepsRead = new Map();
@@ -10122,9 +10122,10 @@ function stepNodes(data, checkState) {
   return nodes;
 }
 
-function checkSteps(check, at, number) {
+function checkSteps(check, at, pr) {
   const thread = current;
-  const key = [thread, number, at, check.name, check.state].join("\n");
+  const number = pr.number;
+  const key = [thread, number, pr.head, check.link, at, check.name, check.state].join("\n");
   const place = [thread, number, at, check.name].join("\n");
   const box = el("div", "check-steps");
   let timer = 0;
@@ -10139,10 +10140,11 @@ function checkSteps(check, at, number) {
     const due = !old || retry || (old.data && check.state === "pending" && Date.now() - old.at >= STEPS_AGAIN);
     if (due && !old?.loading) {
       const reading = { ...old, error: "", loading: true };
+      if (checkStepsRead.size >= 200) checkStepsRead.clear();
       checkStepsRead.set(key, reading);
       fill();
       try {
-        const query = `number=${number}&name=${encodeURIComponent(check.name)}&state=${check.state}&at=${at}`;
+        const query = `number=${number}&name=${encodeURIComponent(check.name)}&state=${check.state}&at=${at}&head=${encodeURIComponent(pr.head || "")}&link=${encodeURIComponent(check.link || "")}`;
         reading.data = await apiAction(`/api/threads/${thread}/pr/check-steps?${query}`, undefined, 60000);
       } catch (error) {
         if (error?.status === 401) return signedOut();
@@ -10168,8 +10170,8 @@ function checkSteps(check, at, number) {
   } };
 }
 
-function checkFold(check, at, number, cls, parts) {
-  const steps = checkSteps(check, at, number);
+function checkFold(check, at, pr, cls, parts) {
+  const steps = checkSteps(check, at, pr);
   const turn = icon("chevronDown", "row-chevron fold-turn" + (steps.open ? " is-open" : ""));
   const fold = makeFold(steps.open, steps.box);
   const row = button("", cls, () => {
@@ -10269,6 +10271,9 @@ function showChanges(data) {
           const pending = pr.checks.filter((c) => c.state === "pending").length;
           const passed = pr.checks.length - failed - pending;
           const total = pr.checks.length;
+          const run = JSON.stringify([current, pr.head, pr.checks.map((c) => c.link)]);
+          if (run !== changesRun) changesCheckLogs.clear();
+          changesRun = run;
           if (!changesChecksToggled && failed > 0) changesChecksOpen = true;
           const summaryText = failed
             ? `${failed} of ${total} checks failed`
@@ -10287,13 +10292,11 @@ function showChanges(data) {
           for (const [at, check] of pr.checks.entries()) {
             const [ci, cc] = checkVisual(check.state);
             if (check.state === "failed") {
-              const steps = checkSteps(check, at, pr.number);
-              const isLogOpen = changesOpenLogs.has(check.name);
+              const steps = checkSteps(check, at, pr);
+              const isLogOpen = steps.open;
               const wrap = el("div", "check-item-wrap");
               const btn = button("", "check-item check-btn is-failed", () => {
-                const next = !changesOpenLogs.has(check.name);
-                if (next) changesOpenLogs.add(check.name);
-                else changesOpenLogs.delete(check.name);
+                const next = btn.getAttribute("aria-expanded") !== "true";
                 toggleFold(btn, logFold, logTurn, next);
                 steps.set(next);
                 if (next) ensureCheckLog(check.name, logBox, false);
@@ -10305,7 +10308,8 @@ function showChanges(data) {
               btn.append(icon(ci, "glyph " + cc), textWrap, logTurn);
               const logBox = el("div", "check-log");
               logBox.dataset.checkLog = check.name;
-              if (isLogOpen) renderCheckLogContent(logBox, check.name);
+              if (isLogOpen && changesCheckLogs.has(check.name)) renderCheckLogContent(logBox, check.name);
+              else if (isLogOpen) ensureCheckLog(check.name, logBox, false);
               const inside = el("div", "check-inside");
               inside.append(steps.box, logBox);
               const logFold = makeFold(isLogOpen, inside);
@@ -10315,7 +10319,7 @@ function showChanges(data) {
               const textWrap = el("span", "check-label-wrap");
               textWrap.append(el("span", "check-name", check.name), el("span", "check-state", check.state === "pending" ? "Pending" : "Passed"));
               const wrap = el("div", "check-item-wrap");
-              wrap.append(...checkFold(check, at, pr.number, "check-item check-open", [icon(ci, "glyph " + cc), textWrap]));
+              wrap.append(...checkFold(check, at, pr, "check-item check-open", [icon(ci, "glyph " + cc), textWrap]));
               list.append(wrap);
             }
           }
@@ -11838,7 +11842,7 @@ function pullChecks(pull) {
   for (const [at, check] of (pull.checks || []).entries()) {
     const [name, tone] = checkVisual(check.state);
     const status = check.state === "pending" ? "Running" : check.state === "failed" ? "Failed" : "Passed";
-    list.append(...checkFold(check, at, pull.number, "row", [icon(name, "glyph " + tone), el("span", "name", check.name), el("span", "meta " + tone, status)]));
+    list.append(...checkFold(check, at, pull, "row", [icon(name, "glyph " + tone), el("span", "name", check.name), el("span", "meta " + tone, status)]));
   }
   if (!list.childElementCount) list.append(el("p", "hint", "No checks reported."));
   checks.append(list);
@@ -12660,7 +12664,6 @@ function signedOut(reason) {
   syncFileBar(null);
   syncPrBar(null);
   syncReviewBar(null);
-  changesOpenLogs.clear();
   changesCheckLogs.clear();
   checkStepsOpen.clear();
   checkStepsRead.clear();
@@ -12802,7 +12805,6 @@ function route() {
     changesErrorShown = false;
     changesOpenFiles.clear();
     changesSpacing.clear();
-    changesOpenLogs.clear();
     changesCheckLogs.clear();
     prDraft = { title: "", body: "" };
     mergeSettle = true;
