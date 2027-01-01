@@ -30,7 +30,7 @@ pub(crate) mod suggest;
 pub(crate) mod snooze;
 pub(crate) mod schedule;
 mod turn;
-pub(crate) use review::{Finding, REVIEW_FIX, ReviewData, ReviewFile, Severity, count_words, model_maker, off_limits, reviewer_for, severity_counts};
+pub(crate) use review::{Finding, REVIEW_FIX, ReviewData, ReviewFile, Severity, count_words, model_maker, off_limits, reply as review_reply, reviewer_for, severity_counts};
 #[cfg(test)]
 use provider::codex_for_tier;
 
