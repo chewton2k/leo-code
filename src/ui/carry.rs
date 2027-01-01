@@ -362,6 +362,10 @@ impl App {
         match result {
             Ok(moved) => {
                 self.follow_move(moved.thread(), moved.project());
+                let list = self.sidebar_list();
+                if let Some(t) = list.get(moved.thread()) {
+                    self.uncover(&list, t);
+                }
                 let name = self.core.lock().project(moved.project()).map(|p| p.name.clone()).unwrap_or_default();
                 self.toast_with_action(format!("Moved to {name}"), "Undo", ToastAction::UndoMove(Box::new(moved)));
             }
