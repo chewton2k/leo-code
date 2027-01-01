@@ -1,12 +1,11 @@
 use crate::theme::p;
 use eframe::egui::{self, Color32, ColorImage, Rect, TextureHandle, TextureOptions, Ui, pos2, vec2};
 
-pub(super) const SCENES: [(&str, &str); 6] = [
+pub(super) const SCENES: [(&str, &str); 5] = [
     ("constellation", "Constellation"),
     ("galaxy", "Galaxy"),
     ("moonrise", "Moonrise"),
     ("bamboo", "Bamboo forest"),
-    ("temple", "Temple"),
     ("none", "None"),
 ];
 
@@ -239,13 +238,12 @@ pub(crate) fn render(scene: &str, [width, height]: [usize; 2]) -> ColorImage {
         "galaxy" => galaxy(&mut canvas, w, h),
         "moonrise" => moonrise(&mut canvas, w, h),
         "bamboo" => bamboo(&mut canvas, w, h),
-        "temple" => temple(&mut canvas),
         "none" => {}
         _ => constellation(&mut canvas, w, h),
     }
     let pixels = canvas.alpha.iter().map(|&a| Color32::from_white_alpha(a)).collect();
     let image = ColorImage::new([width, height], pixels);
-    if matches!(scene, "bamboo" | "temple") { apply_strength(image, SOLID_INK) } else { image }
+    if scene == "bamboo" { apply_strength(image, SOLID_INK) } else { image }
 }
 
 fn constellation(canvas: &mut Canvas, w: f64, h: f64) {
@@ -410,101 +408,6 @@ fn bamboo(canvas: &mut Canvas, w: f64, h: f64) {
     canvas.stars(w, h * 0.9, 11, |x, _| x > w * 0.3 && x < w * 0.7);
 }
 
-fn temple(canvas: &mut Canvas) {
-    let (width, height) = (canvas.width as f64, canvas.height as f64);
-    let (columns, rows) = (canvas.width as i64, canvas.height as i64);
-    let scale = (width / 590.0).min(height / 450.0).max(0.42);
-    let cells = |length: f64| (length * scale).round() as i64;
-    let ground = rows - cells(30.0);
-
-    let (moon_x, moon_y, radius) = ((width * 0.6) as i64, (height * 0.2) as i64, cells(22.0).max(5));
-    for dy in -radius..=radius {
-        for dx in -radius..=radius {
-            if dx * dx + dy * dy <= radius * radius + radius * 4 / 5 {
-                canvas.put(moon_x + dx, moon_y + dy, 0.62);
-            }
-        }
-    }
-    for i in 0..columns * rows / 3400 {
-        let (x, y) = ((hash(i, 1) * width) as i64, (hash(i, 2) * height * 0.55) as i64);
-        if ((x - moon_x) as f64).hypot((y - moon_y) as f64) <= radius as f64 * 2.2 {
-            continue;
-        }
-        canvas.put(x, y, 0.4 + 0.3 * hash(i, 3));
-        if i % 17 == 0 {
-            for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
-                canvas.put(x + dx, y + dy, 0.3);
-            }
-            canvas.put(x, y, 0.95);
-        }
-    }
-
-    for x in 0..columns {
-        let from_peak = x as f64 - width * 0.34;
-        let slope = from_peak.abs() / (250.0 * scale);
-        if slope < 1.0 {
-            let high = 150.0 * scale;
-            let top = ground - (high * (1.0 - slope).powf(1.5) * 1.12).min(high * 0.9).round() as i64;
-            canvas.fill(x, top, x + 1, ground, 0.13);
-            let tooth = ((from_peak / (21.0 * scale)).rem_euclid(2.0) - 1.0).abs();
-            canvas.fill(x, top, x + 1, ground - (high * (0.6 + 0.08 * tooth)).round() as i64, 0.3);
-        }
-        let turn = x as f64 / width * std::f64::consts::TAU;
-        let hill = 30.0 + 16.0 * (turn * 1.6 + 0.6).cos() + 7.0 * (turn * 3.7).cos();
-        canvas.fill(x, ground - cells(hill), x + 1, ground, 0.22);
-    }
-    canvas.fill(0, ground, columns, rows, 0.26);
-    canvas.fill(0, ground, columns, ground + 1, 0.55);
-
-    let pagoda = (width * 0.82).round() as i64;
-    let mut y = ground - cells(9.0);
-    canvas.span(pagoda, cells(46.0), y, ground, 0.5);
-    canvas.span(pagoda, cells(46.0), y, y + 1, 0.85);
-    for (tier, (half, tall, eave)) in [(27.0, 30.0, 54.0), (22.0, 21.0, 45.0), (17.0, 18.0, 36.0), (13.0, 16.0, 28.0)].into_iter().enumerate() {
-        let top = y - cells(tall);
-        canvas.span(pagoda, cells(half), top, y, 0.4);
-        if tier == 0 {
-            canvas.span(pagoda, cells(6.0), y - cells(19.0), y, 1.0);
-            for side in [-1, 1] {
-                canvas.span(pagoda + side * cells(17.0), cells(3.0), y - cells(19.0), y - cells(10.0), 0.78);
-            }
-        } else {
-            canvas.span(pagoda, cells(3.0), top + cells(tall * 0.42), y - cells(tall * 0.12), 0.92);
-        }
-        let reach = cells(eave);
-        for dx in -reach..=reach {
-            let out = dx.abs() as f64 / reach as f64;
-            let crest = top - cells(13.0 * (1.0 - out).powi(2) + 3.0 + 7.0 * out.powi(3));
-            canvas.fill(pagoda + dx, crest, pagoda + dx + 1, top - cells(7.0 * out.powi(3)) + 1, 0.64);
-            canvas.put(pagoda + dx, crest, 0.95);
-        }
-        y = top - cells(9.0);
-    }
-    let tip = y - cells(34.0);
-    canvas.span(pagoda, cells(0.8), tip, y + cells(3.0), 0.8);
-    for ring in 0..4 {
-        let at = y - cells(4.0 + 7.0 * f64::from(ring));
-        canvas.span(pagoda, cells(7.0 - f64::from(ring)), at, at + cells(2.0).max(1), 0.85);
-    }
-    canvas.span(pagoda, cells(2.0), tip - cells(4.0), tip, 0.95);
-
-    let gate = (width * 0.15).round() as i64;
-    let tall = cells(84.0);
-    for side in [-1, 1] {
-        let post = gate + side * cells(30.0);
-        canvas.span(post, cells(3.2), ground - tall, ground, 0.62);
-        canvas.span(post, cells(5.5), ground - cells(6.0), ground, 0.8);
-    }
-    canvas.span(gate, cells(42.0), ground - cells(66.0), ground - cells(60.0), 0.62);
-    canvas.span(gate, cells(3.5), ground - tall, ground - cells(66.0), 0.62);
-    let reach = cells(50.0);
-    for dx in -reach..=reach {
-        let under = ground - tall - cells(7.0 * (dx.abs() as f64 / reach as f64).powi(3));
-        canvas.fill(gate + dx, under - cells(9.0), gate + dx + 1, under + 1, 0.62);
-        canvas.fill(gate + dx, under - cells(9.0), gate + dx + 1, under - cells(5.0), 0.9);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -525,7 +428,7 @@ mod tests {
             }
         }
         assert!(render("none", [320, 256]).pixels.iter().all(|c| c.a() == 0));
-        assert_eq!([scene("none"), scene("bamboo"), scene("temple"), scene("aurora"), scene("galaxy")], ["none", "bamboo", "temple", "constellation", "galaxy"]);
+        assert_eq!([scene("none"), scene("bamboo"), scene("temple"), scene("aurora"), scene("galaxy")], ["none", "bamboo", "constellation", "constellation", "galaxy"]);
         assert_eq!([strength("subtle"), strength("normal"), strength("bright"), strength("loud")], ["subtle", "normal", "bright", "normal"]);
         let base = render("constellation", [160, 128]);
         let sum = |img: &ColorImage| img.pixels.iter().map(|c| u64::from(c.a())).sum::<u64>();

@@ -1190,7 +1190,7 @@ fn project_icon_png(core: &Core, remote: &Remote, project_id: &str) -> Result<Ve
 
 pub(crate) fn phone_sky(saved: &str) -> &'static str {
     match crate::ui::sky_scene(saved) {
-        scene @ ("constellation" | "galaxy" | "moonrise" | "bamboo" | "temple" | "none") => scene,
+        scene @ ("constellation" | "galaxy" | "moonrise" | "bamboo" | "none") => scene,
         _ => "constellation",
     }
 }
@@ -1201,7 +1201,6 @@ fn sky_png(remote: &Remote, scene: &str, query: &str) -> Result<Vec<u8>, u16> {
         "galaxy" => "galaxy",
         "moonrise" => "moonrise",
         "bamboo" => "bamboo",
-        "temple" => "temple",
         _ => return Err(404),
     };
     let light = query.split('&').any(|part| part == "tone=light");
@@ -6242,14 +6241,14 @@ mod tests {
         assert_eq!(r.request("GET", "/api/sky/galaxy?tone=dark", &r.token, "").0, 200);
         assert_eq!(r.request("GET", "/api/sky/moonrise?tone=light", &r.token, "").0, 200);
         assert_eq!(r.request("GET", "/api/sky/bamboo?tone=dark", &r.token, "").0, 200);
-        assert_eq!(r.request("GET", "/api/sky/temple?tone=light", &r.token, "").0, 200);
+        assert_eq!(r.request("GET", "/api/sky/temple?tone=light", &r.token, "").0, 404);
         r.core.update(|st| st.settings.background = "galaxy".into());
         assert_eq!(r.get("/api/threads").1["background"], "galaxy");
         assert_eq!(r.read()["background"], "galaxy");
         r.core.update(|st| st.settings.background = "none".into());
         assert_eq!(r.read()["background"], "none");
-        for scene in ["bamboo", "temple"] {
-            r.core.update(|st| st.settings.background = scene.into());
+        for (saved, scene) in [("bamboo", "bamboo"), ("temple", "constellation")] {
+            r.core.update(|st| st.settings.background = saved.into());
             assert_eq!(r.get("/api/threads").1["background"], scene);
             assert_eq!(r.read()["background"], scene);
         }

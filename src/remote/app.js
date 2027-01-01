@@ -171,7 +171,6 @@ const ACCENTS = [
 const THEME_PRESETS = [
   ["night", "Night sky", "constellation", "default"],
   ["bamboo", "Bamboo", "bamboo", "green"],
-  ["temple", "Temple", "temple", "amber"],
   ["moonrise", "Moonrise", "moonrise", "blue"],
   ["galaxy", "Galaxy", "galaxy", "violet"],
   ["plain", "Plain", "none", "default"],
@@ -427,10 +426,11 @@ function store(key, value) {
 
 function look() {
   const validAccent = (id) => (ACCENTS.some(([k]) => k === id) ? id : "");
+  const validScene = (id) => (THEME_PRESETS.some(([, , scene]) => scene === id) ? id : "");
   return {
     theme: myLook.theme || macLook.theme || "system",
     accent: validAccent(myLook.accent) || validAccent(macLook.accent) || "default",
-    background: myLook.background || macLook.background || "constellation",
+    background: validScene(myLook.background) || validScene(macLook.background) || "constellation",
     strength: myLook.strength || macLook.strength || "normal",
     textSize: Number(myLook.textSize) || 16,
     codeSize: myLook.codeSize || "m",
@@ -1652,7 +1652,7 @@ async function loadProjectIcon(projectId) {
 async function syncSky(scene) {
   if (!scene || !token) return;
   skyScene = scene;
-  const chosen = myLook.background || scene;
+  const chosen = myLook.background ? look().background : scene;
   const tone = isDark() ? "dark" : "light";
   const key = `${chosen}:${tone}`;
   if (key === currentSky) return;
@@ -4368,61 +4368,6 @@ const SKY_SCENES = {
     });
     c.stars(w, h * 0.9, 11, (x) => x > w * 0.3 && x < w * 0.7);
   },
-  temple(c, w, h) {
-    const ground = h * 0.86, cx = w * 0.8, unit = Math.min(w * 0.0042, h * 0.0058);
-    const ridge = (x, base, amp, seed) => base - skyFbm(x / 34 + seed, seed) * amp;
-    c.dither((x, y) => {
-      const far = ridge(x, h * 0.82, h * 0.3, 3), near = ridge(x, h * 0.93, h * 0.16, 9);
-      if (y > near) return 0.2 + 0.12 * skyClamp((y - near) / 20);
-      if (y > far) return 0.12;
-      return 0;
-    });
-    for (let x = 0; x < w; x += 1 / SKY_SCALE) {
-      c.dot(x, ridge(x, h * 0.82, h * 0.3, 3), 0.3);
-      c.dot(x, ridge(x, h * 0.93, h * 0.16, 9), 0.42);
-    }
-    const box = (x0, y0, x1, y1, v) => {
-      for (let y = y0; y < y1; y += 1 / SKY_SCALE) for (let x = x0; x < x1; x += 1 / SKY_SCALE) c.dot(x, y, v);
-    };
-    const roof = (y, half, rise) => {
-      for (let x = -half; x <= half; x += 1 / SKY_SCALE) {
-        const t = Math.abs(x) / half;
-        const lip = y - Math.pow(t, 4) * rise * 0.8;
-        const topy = y - rise * (1 - Math.pow(t, 0.55)) - Math.pow(t, 4) * rise * 0.8;
-        for (let q = topy; q <= lip; q += 1 / SKY_SCALE) c.dot(cx + x, q, 0.5);
-        c.dot(cx + x, lip, 0.95);
-        c.dot(cx + x, topy, 0.75);
-      }
-    };
-    let y = ground;
-    box(cx - 30 * unit, y - 5 * unit, cx + 30 * unit, y, 0.42);
-    y -= 5 * unit;
-    [[19, 34, 19], [15, 28, 15], [12, 23, 13], [9, 18, 11]].forEach(([half, eave, tall], i) => {
-      box(cx - half * unit, y - tall * unit, cx + half * unit, y, 0.3);
-      for (const s of [-0.55, 0, 0.55]) {
-        box(cx + s * half * unit - 1.3 * unit, y - tall * unit * 0.62, cx + s * half * unit + 1.3 * unit, y - tall * unit * 0.2, i === 0 && s === 0 ? 1 : 0.82);
-      }
-      y -= tall * unit;
-      roof(y, eave * unit, 8 * unit);
-      y -= 7 * unit;
-    });
-    box(cx - 0.6, y - 20 * unit, cx + 0.6, y, 0.85);
-    for (let k = 0; k < 4; k++) box(cx - (4 - k) * unit, y - (4 + k * 4) * unit, cx + (4 - k) * unit, y - (3 + k * 4) * unit, 0.8);
-    const gx = w * 0.17, g = unit * 1.15;
-    box(gx - 13 * g, ground - 30 * g, gx - 10 * g, ground, 0.55);
-    box(gx + 10 * g, ground - 30 * g, gx + 13 * g, ground, 0.55);
-    box(gx - 16 * g, ground - 24 * g, gx + 16 * g, ground - 21.5 * g, 0.55);
-    for (let x = -20 * g; x <= 20 * g; x += 1 / SKY_SCALE) {
-      const lift = Math.pow(Math.abs(x) / (20 * g), 3) * 4 * g;
-      for (let q = 0; q < 3 * g; q += 1 / SKY_SCALE) c.dot(gx + x, ground - 33 * g - lift + q, q < 1 ? 0.95 : 0.55);
-    }
-    const mx = w * 0.55, my = h * 0.22, R = Math.min(w * 0.045, h * 0.075);
-    c.dither((x, y) => {
-      const d = Math.hypot(x - mx, y - my);
-      return d < R ? skyClamp(0.95 - Math.hypot(x - mx + R * 0.4, y - my + R * 0.4) / (R * 4)) : 0.3 * Math.exp(-(d - R) / 6) * (d < R * 3 ? 1 : 0);
-    });
-    c.stars(w, h * 0.6, 5, (x, y) => Math.hypot(x - mx, y - my) > R + 5 && Math.abs(x - cx) > 36 * unit);
-  },
 };
 
 function drawSkyThumb(canvas, scene, w, h, strength) {
@@ -4594,7 +4539,7 @@ function settingsScreens() {
       title: "Display",
       summary: THEMES.find(([k]) => k === mine.theme)?.[1] || "Auto",
       editable: true,
-      searchTerms: "Color scheme Auto Light Dark Themes Night sky Bamboo Temple Moonrise Galaxy Plain Accent color Background strength Text size Code size Wrap long lines Tool activity Times 12-hour 24-hour Reduce motion Match my Mac",
+      searchTerms: "Color scheme Auto Light Dark Themes Night sky Bamboo Moonrise Galaxy Plain Accent color Background strength Text size Code size Wrap long lines Tool activity Times 12-hour 24-hour Reduce motion Match my Mac",
       custom: true,
     },
     {
