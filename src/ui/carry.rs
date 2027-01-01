@@ -1,6 +1,7 @@
 use super::sidebar::{SidebarList, arrange};
 use super::*;
 use egui::{DragAndDrop, Rect};
+use std::path::Path;
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Held {
@@ -47,6 +48,13 @@ struct Rest {
     at: egui::Pos2,
     since: f64,
     done: bool,
+}
+
+#[derive(Default)]
+pub(super) struct FolderDrag {
+    paths: Vec<PathBuf>,
+    folders: bool,
+    check: Option<Job<bool>>,
 }
 
 pub(super) struct MoveAsk {
@@ -104,7 +112,79 @@ fn landing(slots: &[Slot], held: &Held, y: f32, joins: bool, leaves: bool) -> Op
     (!own || near(s) > 0.0 || y < s.head.center().y).then(|| if own && y < s.head.center().y { Landing { slot, way: Way::Before } } else { beside(slot) })
 }
 
+fn folder_spot(slots: &[Slot], y: f32) -> Option<(usize, bool)> {
+    let before = level(slots, "", true).find(|(_, s)| y < s.rect.top() + (s.rect.height() / 2.0).min(60.0));
+    before.map(|(at, _)| (at, false)).or_else(|| level(slots, "", true).last().map(|(at, _)| (at, true)))
+}
+
+fn scroll_near_edge(ui: &Ui, clip: Rect, y: f32) {
+    let edge = 28.0;
+    let pull = if y < clip.top() + edge { 1.0 } else if y > clip.bottom() - edge { -1.0 } else { 0.0 };
+    if pull != 0.0 {
+        ui.scroll_with_delta(egui::vec2(0.0, pull * 6.0));
+        ui.ctx().request_repaint();
+    }
+}
+
 impl App {
+    pub(super) fn drop_folders(&mut self, ui: &mut Ui, slots: &[Slot], list: &SidebarList, collapsed: &mut HashSet<String>) {
+        let (hovered, dropped): (Vec<PathBuf>, Vec<PathBuf>) = ui.input(|i| {
+            (i.raw.hovered_files.iter().filter_map(|f| f.path.clone()).collect(), i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect())
+        });
+        if hovered.is_empty() && dropped.is_empty() {
+            self.folder_drag = Default::default();
+            return;
+        }
+        if !hovered.is_empty() {
+            if self.folder_drag.paths != hovered {
+                let paths = hovered.clone();
+                let check = spawn_job(ui.ctx(), move || paths.iter().all(|path| path.is_dir()));
+                self.folder_drag = FolderDrag { paths: hovered, folders: false, check: Some(check) };
+            }
+            ui.ctx().request_repaint_after(Duration::from_millis(50));
+        }
+        if let Some(folders) = self.folder_drag.check.as_ref().and_then(details::take) {
+            (self.folder_drag.folders, self.folder_drag.check) = (folders, None);
+        }
+        let paths = &self.folder_drag.paths;
+        if !self.folder_drag.folders || !dropped.is_empty() && dropped != *paths || ui.memory(|m| m.top_modal_layer().is_some()) {
+            return;
+        }
+        let zoom = ui.ctx().zoom_factor();
+        let mouse = crate::mac::mouse_in_window().map(|(x, y)| egui::pos2(x / zoom, y / zoom));
+        let Some(at) = mouse.or_else(|| ui.input(|i| i.pointer.latest_pos())).filter(|at| at.x >= 0.0 && at.y >= 0.0 && at.x < ui.max_rect().right() + 8.0) else { return };
+        let clip = ui.clip_rect();
+        let listed = |path: &PathBuf| list.projects.iter().find(|p| !p.archived && Path::new(&p.path) == path.as_path());
+        let own = match &paths[..] {
+            [path] => listed(path).and_then(|p| slots.iter().find(|s| s.held == Held::Project(p.id.clone()))),
+            _ => None,
+        };
+        let spot = folder_spot(slots, at.y);
+        if let Some(own) = own {
+            ui.painter().rect_filled(own.head, 8, p().wash);
+            ui.painter().rect_stroke(own.head, 8, Stroke::new(1.5, p().text), egui::StrokeKind::Inside);
+        } else {
+            let (x, y) = match spot {
+                Some((at, after)) => (slots[at].rect.x_range(), if after { slots[at].rect.bottom() + 2.0 } else { slots[at].rect.top() - 2.0 }),
+                None => (ui.max_rect().x_range(), ui.min_rect().bottom()),
+            };
+            let y = motion_to(ui.ctx(), egui::Id::new(("folder-line", paths)), y.clamp(clip.top() + 4.0, (clip.bottom() - 4.0).max(clip.top() + 4.0)), 30.0);
+            ui.painter().hline(x.shrink(4.0), y, Stroke::new(2.0, p().text));
+            ui.painter().circle_filled(egui::pos2(x.min + 4.0, y), 4.0, p().text);
+        }
+        scroll_near_edge(ui, clip, at.y);
+        if dropped.is_empty() {
+            ui.input_mut(|i| i.raw.hovered_files.clear());
+            return;
+        }
+        ui.input_mut(|i| i.raw.dropped_files.clear());
+        self.folder_drag = Default::default();
+        if let Some(id) = self.open_dropped(&dropped, spot.map(|(at, after)| (slots[at].held.id().to_string(), after))) {
+            collapsed.remove(list.main_of(&id));
+            collapsed.remove(&id);
+        }
+    }
+
     pub(super) fn holding(ctx: &egui::Context, held: &Held) -> bool {
         DragAndDrop::payload::<Held>(ctx).is_some_and(|now| *now == *held)
     }
@@ -134,12 +214,7 @@ impl App {
             Held::Thread(_) => (false, false),
         };
         let clip = ui.clip_rect();
-        let edge = 28.0;
-        let pull = if at.y < clip.top() + edge { 1.0 } else if at.y > clip.bottom() - edge { -1.0 } else { 0.0 };
-        if pull != 0.0 {
-            ui.scroll_with_delta(egui::vec2(0.0, pull * 6.0));
-            ui.ctx().request_repaint();
-        }
+        scroll_near_edge(ui, clip, at.y);
         if let Held::Thread(id) = &*held
             && (bar || clip.contains(at))
             && let Some(target) = over(slots, at, bar)
@@ -525,6 +600,75 @@ mod tests {
         let Some((_, ToastAction::UndoMove(moved))) = app.toasts.remove(0).action else { panic!("no undo") };
         app.undo_move(&moved);
         assert_eq!((app.core.lock().thread(&id).unwrap().project.clone(), app.project.clone()), (campus.clone(), Some(campus)));
+    }
+
+    #[test]
+    fn a_dropped_folder_becomes_a_project_where_the_line_shows_and_files_go_to_the_message() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.join("data"));
+        let lock = store.lock().unwrap();
+        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+        let root = std::fs::canonicalize(&dir.0).unwrap();
+        let folder = |name: &str| {
+            std::fs::create_dir_all(root.join(name)).unwrap();
+            root.join(name)
+        };
+        for name in ["campus", "notes"] {
+            app.core.open_project(folder(name).to_str().unwrap());
+        }
+        std::fs::write(root.join("map.png"), "x").unwrap();
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let mut time = 0.0;
+        let mut frame = |app: &mut App, at: egui::Pos2, hovered: &[PathBuf], dropped: &[PathBuf]| {
+            time += 0.05;
+            let hovered_files = hovered.iter().map(|path| egui::HoveredFile { path: Some(path.clone()), ..Default::default() }).collect();
+            let dropped_files = dropped.iter().map(|path| egui::DroppedFile { path: Some(path.clone()), ..Default::default() }).collect();
+            let screen_rect = Some(Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 900.0)));
+            let input = egui::RawInput { screen_rect, time: Some(time), events: vec![egui::Event::PointerMoved(at)], hovered_files, dropped_files, ..Default::default() };
+            let mut left = (0, 0);
+            let _ = ctx.run_ui(input, |ui| {
+                ui.scope_builder(egui::UiBuilder::new().max_rect(Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(296.0, 900.0))), |ui| app.sidebar(ui));
+                left = ui.input(|i| (i.raw.hovered_files.len(), i.raw.dropped_files.len()));
+            });
+            left
+        };
+        let mut drag = |app: &mut App, at: egui::Pos2, paths: &[PathBuf]| {
+            for _ in 0..3 {
+                frame(app, at, &[], &[]);
+            }
+            frame(app, at, paths, &[]);
+            let until = Instant::now() + Duration::from_secs(20);
+            while app.folder_drag.check.is_some() && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(5));
+                frame(app, at, paths, &[]);
+            }
+            (frame(app, at, paths, &[]).0, frame(app, at, &[], paths).1)
+        };
+        drag(&mut app, egui::pos2(600.0, 100.0), &[]);
+        let names = |app: &App| app.core.lock().projects.iter().map(|p| p.name.clone()).collect::<Vec<_>>();
+        let notes = app.core.lock().projects.iter().find(|p| p.name == "notes").unwrap().id.clone();
+        let top = app.slots.iter().find(|s| s.held == Held::Project(notes.clone())).unwrap().head.left_top() + egui::vec2(40.0, 2.0);
+
+        assert_eq!(drag(&mut app, egui::pos2(600.0, 300.0), &[folder("docs")]), (1, 1), "the message keeps a folder dropped on it");
+        assert_eq!(drag(&mut app, top, &[root.join("map.png")]), (1, 1), "a picture goes to the message");
+        assert_eq!(drag(&mut app, top, &[folder("docs"), root.join("map.png")]), (2, 2));
+        assert_eq!(names(&app), ["campus", "notes"]);
+
+        assert_eq!(drag(&mut app, top, &[folder("docs")]), (0, 0));
+        assert_eq!(names(&app), ["campus", "docs", "notes"]);
+        assert_eq!(app.toasts.last().map(|t| t.text.as_str()), Some("Added docs"));
+        let docs = app.core.lock().projects[1].id.clone();
+        assert_eq!(app.project.as_ref(), Some(&docs));
+
+        let shown = app.toasts.len();
+        assert_eq!(drag(&mut app, top, &[folder("campus")]), (0, 0));
+        assert_eq!(names(&app), ["campus", "docs", "notes"], "a listed folder is opened, not added again");
+        assert_eq!((app.toasts.len(), app.project == Some(docs)), (shown, false));
+
+        assert_eq!(drag(&mut app, top, &[root.join("data")]), (0, 0));
+        assert_eq!(app.toasts.last().map(|t| t.text.as_str()), Some("Could not open data"), "leo's own folder is refused");
+        assert_eq!(names(&app).len(), 3);
     }
 
     #[test]

@@ -205,6 +205,7 @@ pub struct App {
     jump: sidebar::Jump,
     settle_job: Option<Job<Vec<String>>>,
     icon_job: Option<Job<Result<(), String>>>,
+    folder_drag: carry::FolderDrag,
     move_ask: Option<carry::MoveAsk>,
     move_job: Option<Job<Result<crate::core::moves::Moved, String>>>,
     /// Turn last viewed per thread this session; a finished turn beyond it is unread.
@@ -487,6 +488,7 @@ impl App {
             sidebar_hidden: false,
             settle_job: None,
             icon_job: None,
+            folder_drag: Default::default(),
             move_ask: None,
             move_job: None,
             seen_turn,

@@ -22,7 +22,7 @@ pub(super) struct SidebarList {
 }
 
 impl SidebarList {
-    fn main_of<'a>(&'a self, id: &'a str) -> &'a str {
+    pub(super) fn main_of<'a>(&'a self, id: &'a str) -> &'a str {
         let find = |id: &str| self.projects.iter().find(|p| p.id == id);
         let parent = find(id).and_then(|p| p.parent.as_deref()).and_then(find);
         parent.filter(|main| main.holds_repos && !main.archived).map_or(id, |main| &main.id)
@@ -1013,6 +1013,7 @@ impl App {
                 }
                 let slots = std::mem::take(&mut self.slots);
                 self.drop_held(ui, &slots, &listed, &mut collapsed, false);
+                self.drop_folders(ui, &slots, &listed, &mut collapsed);
                 self.slots = slots;
             }
             if has_remote_macs {

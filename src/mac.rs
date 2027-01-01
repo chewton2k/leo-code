@@ -223,6 +223,12 @@ mod imp {
         Some(unsafe { win.windowNumber() })
     }
 
+    pub fn mouse_in_window() -> Option<(f32, f32)> {
+        let win = unsafe { NSApplication::sharedApplication(MainThreadMarker::new()?).windows().firstObject() }?;
+        let (at, content) = (unsafe { win.mouseLocationOutsideOfEventStream() }, win.contentView()?.frame());
+        Some(((at.x - content.origin.x) as f32, (content.origin.y + content.size.height - at.y) as f32))
+    }
+
     pub fn set_badge(label: Option<&str>) {
         if let Some(mtm) = MainThreadMarker::new() {
             let tile = unsafe { NSApplication::sharedApplication(mtm).dockTile() };
@@ -547,6 +553,9 @@ mod imp {
     pub fn place_traffic_lights(_: f64, _: f64) {}
     pub fn show_for_tests() {}
     pub fn window_number() -> Option<isize> {
+        None
+    }
+    pub fn mouse_in_window() -> Option<(f32, f32)> {
         None
     }
     pub fn set_badge(_: Option<&str>) {}
