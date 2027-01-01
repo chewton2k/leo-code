@@ -319,6 +319,16 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_app_icon_is_drawn_from_its_largest_size_alone() {
+        let png = crate::mac::app_icon("/System/Applications/Utilities/Terminal.app").unwrap();
+        assert!(image::load_from_memory(&png).unwrap().width() >= 256);
+        let icon = raster(png).unwrap();
+        assert_eq!(icon.size, [64, 64]);
+        assert!(icon.pixels.iter().filter(|pixel| pixel.a() > 200).count() > 2000);
+    }
+
     #[test]
     fn a_project_icon_is_found_in_order_and_junk_is_skipped() {
         let dir = Temp(std::env::temp_dir().join(format!("leo-icon-{}", uuid::Uuid::new_v4())));

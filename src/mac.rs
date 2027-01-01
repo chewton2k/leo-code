@@ -29,6 +29,10 @@ mod imp {
             let image = light_finder
                 .and_then(|file| NSImage::initWithContentsOfFile(NSImage::alloc(), &file))
                 .unwrap_or_else(|| NSWorkspace::sharedWorkspace().iconForFile(&NSString::from_str(path)));
+            let sizes = image.representations();
+            let largest = sizes.iter().min_by_key(|size| std::cmp::Reverse(size.pixelsWide()))?;
+            let image = NSImage::initWithSize(NSImage::alloc(), largest.size());
+            image.addRepresentation(largest);
             let bitmap = NSBitmapImageRep::imageRepWithData(&*image.TIFFRepresentation()?)?;
             let png = bitmap.representationUsingType_properties(NSBitmapImageFileType::PNG, &objc2_foundation::NSDictionary::new())?;
             Some(png.bytes().to_vec())
