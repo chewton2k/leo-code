@@ -1840,7 +1840,12 @@ fn apply(core: &Arc<Core>, srv: &Server, id: &str, number: u64, ev: Ev) {
         }
         Ev::Question { request, asked } => {
             let mut presented = false;
-            if !asked.is_empty() && core.lock().may_ask(id) {
+            if !asked.is_empty() && !core.lock().may_ask(id) {
+                let nobody = vec![crate::claude::NOBODY.to_string()];
+                let _ = srv.write(&json!({"id": request, "result": question_response(&asked, &vec![nobody; asked.len()])}));
+                return;
+            }
+            if !asked.is_empty() {
                 core.edit_turn(id, number, |t| {
                     if t.status == Status::Stopping {
                         return;
@@ -2867,7 +2872,8 @@ mod tests {
         let (srv, reader) = fake_server();
         bound_turn(&core, &srv, &id);
         let written = replies(&core, srv, reader, std::slice::from_ref(&request));
-        assert!(written.contains(r#""id":5"#) && written.contains("-32601"), "{written}");
+        assert_eq!(written.matches("No one can answer questions here").count(), 2, "{written}");
+        assert!(written.contains(r#""id":5"#) && written.contains(r#""db":{"answers""#), "{written}");
         assert_eq!(core.lock().thread(&id).unwrap().status, Status::Running);
 
         core.edit(&id, |t| t.parent = None);

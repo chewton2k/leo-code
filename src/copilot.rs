@@ -864,6 +864,9 @@ impl Host {
             return Err(format!("leo cannot run {} with these arguments: {}. Leave out the unusual ones or use another tool.", truncate(name, 80), truncate(&given, 200)));
         };
         let tool = tool.as_str();
+        if tool == "AskUserQuestion" && !self.core.lock().may_ask(&self.id) {
+            return Err(crate::claude::NOBODY.into());
+        }
         let home = std::env::var_os("HOME").map(PathBuf::from);
         if matches!(tool, "Read" | "Write" | "Edit")
             && let (Some(session), Some(file), Some(home)) = (self.session.get(), field(&input, "file_path"), &home)
@@ -2610,6 +2613,16 @@ pub(crate) mod tests {
             judged.await
         });
         (result, asked)
+    }
+
+    #[test]
+    fn a_question_nobody_can_answer_is_refused_with_what_to_do_instead() {
+        let h = host();
+        let question = || json!({"question": "Which database?"});
+        assert_eq!(approve(&h, "ask_user", question(), |_| ()), (Ok(()), false));
+        h.core.update(|st| st.settings.autonomous = true);
+        h.core.edit(&h.id, |t| t.parent = Some("lead".into()));
+        assert_eq!(approve(&h, "ask_user", question(), |_| ()), (Err(crate::claude::NOBODY.into()), false));
     }
 
     #[test]

@@ -1543,7 +1543,7 @@ fn question(core: &Arc<Core>, id: &str, p: &Arc<AgyProc>, request: &Value, param
     }
     if !core.lock().may_ask(id) {
         core.log_event("approval", id, json!({"how": "deny", "rule": "ask_question"}));
-        let nobody = vec!["No one can answer questions here. Decide, state your assumption in your reply, and continue.".to_string()];
+        let nobody = vec![crate::claude::NOBODY.to_string()];
         p.respond(request, json!({"action": "accept", "content": filled(form, &asked, &vec![nobody; asked.len()])}));
         return;
     }
