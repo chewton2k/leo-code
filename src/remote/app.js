@@ -2573,7 +2573,7 @@ function renderPicker() {
         : pickerTab === "favorites"
           ? catalog.favorites.includes(model.id)
           : pickerTab === prov.id;
-      if (!match) continue;
+      if (!match || (model.hidden && !(choice.provider === prov.id && choice.model === model.id))) continue;
       rows.push({ prov, model });
     }
   }
@@ -2604,7 +2604,7 @@ function renderPicker() {
         star.setAttribute("aria-pressed", String(fav));
         star.setAttribute("aria-label", fav ? `Remove ${model.label} from favorites` : `Add ${model.label} to favorites`);
         star.append(icon("star", ""));
-        wrap.append(pick, ...(may("approve") ? [star] : []));
+        wrap.append(pick, ...(may("approve") && !model.hidden ? [star] : []));
         return wrap;
       }),
     );

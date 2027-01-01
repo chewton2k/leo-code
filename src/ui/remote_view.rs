@@ -80,6 +80,7 @@ pub(super) struct RemoteModelOption {
     pub(super) id: String,
     pub(super) label: String,
     pub(super) own: Option<(Vec<RemoteModelOption>, Option<String>)>,
+    pub(super) hidden: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -369,7 +370,7 @@ fn parse_model_option(v: &Value) -> Option<RemoteModelOption> {
         let efforts = efforts.iter().take(MAX_REMOTE_EFFORTS).filter_map(parse_model_option).collect();
         (efforts, v["defaultEffort"].as_str().map(|s| clean_line(s, 32)).filter(|s| !s.is_empty()))
     });
-    Some(RemoteModelOption { id, label, own })
+    Some(RemoteModelOption { id, label, own, hidden: v["hidden"] == true })
 }
 
 pub(super) fn parse_listing(val: &Value) -> ParsedListing {
@@ -1892,6 +1893,9 @@ impl App {
                         menu_heading(ui, &prov.label);
                         for model in &prov.models {
                             let selected = current.is_some_and(|c| c.provider == prov.id && c.model == model.id);
+                            if model.hidden && !selected {
+                                continue;
+                            }
                             if menu_check(ui, &model.label, selected).clicked() {
                                 let (efforts, default) = prov.efforts_for(&model.id);
                                 let kept = current.filter(|_| prov.id == cur_prov.id).and_then(|c| c.effort.clone());

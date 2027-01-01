@@ -595,6 +595,8 @@ fn cli(program: &Path, args: &[&str], timeout: Duration) -> Option<(bool, String
 
 pub(super) type ProviderChecks = Arc<Mutex<Option<[ProviderInfo; Provider::ALL.len()]>>>;
 
+const MODEL_ROW: f32 = 34.0;
+
 const PROVIDERS: [(Provider, &str); Provider::ALL.len()] = [
     (Provider::Claude, "Claude Code"),
     (Provider::Codex, "Codex"),
@@ -826,6 +828,66 @@ fn provider_default(ui: &mut Ui, id: (&str, &str), value: &mut String, selected:
         for (id, label) in options {
             menu_pick(ui, value, id, &label);
         }
+    });
+}
+
+fn hidden_models_row(ui: &mut Ui, next: &mut Settings, provider: Provider, models: &[(String, String)]) {
+    let r = ui.cursor();
+    ui.painter().hline(r.x_range(), r.min.y, Stroke::new(1.0, p().line));
+    let hidden = models.iter().filter(|(id, _)| next.hidden(provider, id)).count();
+    let note = if hidden == 0 { String::new() } else { format!("{hidden} hidden") };
+    let id = egui::Id::new(("provider-models", provider.name()));
+    let mut open = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
+    let openness = disclosure_openness(ui.ctx(), id, open);
+    ui.add_space(6.0);
+    let (rect, row) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 36.0), Sense::click());
+    row.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::CollapsingHeader, true, open, format!("Models {note}")));
+    ui.painter().rect_filled(rect.expand2(egui::vec2(8.0, 0.0)), 8, row_fill(ui, &row, false));
+    if row.has_focus() {
+        ui.painter().rect_stroke(rect.expand2(egui::vec2(8.0, 0.0)), 8, Stroke::new(2.0, p().text), egui::StrokeKind::Inside);
+    }
+    let mut lead = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(Layout::left_to_right(Align::Center)));
+    lead.spacing_mut().item_spacing.x = 6.0;
+    lead.add(egui::Label::new(RichText::new("Models").color(p().text)).selectable(false));
+    info(&mut lead, "Hides them from the model list only");
+    lead.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        let (caret, _) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), Sense::hover());
+        disclosure_caret(ui, caret, openness, p().muted, 13.0);
+        ui.add(egui::Label::new(RichText::new(&note).size(12.5).color(p().faint)).selectable(false));
+    });
+    ui.add_space(6.0);
+    if row.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+        open = !open;
+        ui.data_mut(|d| d.insert_temp(id, open));
+    }
+    disclosure_body(ui, id, open, |ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        if models.is_empty() {
+            quiet(ui, "No models yet", p().faint);
+        }
+        let list = egui::ScrollArea::vertical().id_salt(id.with("list")).max_height(MODEL_ROW * 7.5).auto_shrink([false, true]);
+        list.show(ui, |ui| {
+            for (model, name) in models {
+                let off = next.hidden(provider, model);
+                let last = !off && models.len() - hidden <= 1;
+                let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), MODEL_ROW), Sense::hover());
+                let mut line = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(Layout::right_to_left(Align::Center)));
+                line.spacing_mut().item_spacing.x = 10.0;
+                let tip = if last { "Keep at least one".to_string() } else { format!("{} {name}", if off { "Show" } else { "Hide" }) };
+                if tip_icon_button(&mut line, if off { icon::EYE_SLASH } else { icon::EYE }, &tip, !last).clicked() {
+                    next.hide_model(provider, model, !off);
+                }
+                line.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    let ink = if off { p().faint } else { p().text };
+                    let default = next.prefs(provider).model == *model;
+                    ui.add(egui::Label::new(RichText::new(name).color(ink)).truncate().selectable(false));
+                    if default {
+                        ui.add(egui::Label::new(RichText::new("Default").size(12.5).color(p().faint)).selectable(false));
+                    }
+                });
+            }
+        });
+        ui.add_space(8.0);
     });
 }
 
@@ -1385,6 +1447,8 @@ impl App {
                         if reset {
                             prefs.model.clear();
                         }
+                        hidden_models_row(ui, next, provider, &models);
+                        let prefs = next.prefs_mut(provider);
                         let listed = self.core.lock().efforts(provider, &prefs.model);
                         if !listed.is_empty() {
                             let (changed, mut reset) = (!prefs.effort.is_empty(), false);

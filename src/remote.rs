@@ -1403,10 +1403,16 @@ fn providers_json(state: &State) -> Vec<Value> {
             let rows = |model: &str| -> Vec<Value> { state.efforts(p, model).iter().map(|e| json!({"id": e, "label": effort_label(e)})).collect() };
             let model_rows: Vec<Value> = models
                 .iter()
-                .map(|(id, label)| match p {
-                    Provider::Copilot => json!({"id": id, "label": label, "efforts": rows(id),
-                        "defaultEffort": default_effort_for(state, p, id).or_else(|| crate::copilot::reasoning(state, id)?.1.clone())}),
-                    _ => json!({"id": id, "label": label}),
+                .map(|(id, label)| {
+                    let mut row = match p {
+                        Provider::Copilot => json!({"id": id, "label": label, "efforts": rows(id),
+                            "defaultEffort": default_effort_for(state, p, id).or_else(|| crate::copilot::reasoning(state, id)?.1.clone())}),
+                        _ => json!({"id": id, "label": label}),
+                    };
+                    if state.settings.left_out(p, id) {
+                        row["hidden"] = json!(true);
+                    }
+                    row
                 })
                 .collect();
             let effort_rows = rows("");
@@ -1722,6 +1728,9 @@ fn set_favorite(core: &Core, body: &Value, peer: IpAddr) -> Result<Value, u16> {
         let models = valid_models(&state, provider);
         if !models.iter().any(|(id, _)| id == model) {
             return Err(400);
+        }
+        if favorite && state.settings.hidden(provider, model) {
+            return Err(409);
         }
         (model.to_string(), favorite)
     };
@@ -6514,6 +6523,13 @@ mod tests {
         assert_eq!(code, 200);
         assert_eq!(out["favorites"], json!(["gpt-test"]));
         assert_eq!(r.core.lock().settings.favorite_models, vec!["gpt-test"]);
+
+        r.core.update(|st| st.settings.hide_model(Provider::Claude, "claude-sonnet-5-6", true));
+        assert_eq!(r.send("/api/favorites", json!({"provider": "claude", "model": "claude-sonnet-5-6", "favorite": true})).0, 409);
+        let listed = r.get("/api/threads").1;
+        let models = listed["providers"].as_array().unwrap().iter().find(|p| p["id"] == "claude").unwrap()["models"].clone();
+        let hidden: Vec<&str> = models.as_array().unwrap().iter().filter(|m| m["hidden"] == true).filter_map(|m| m["id"].as_str()).collect();
+        assert_eq!(hidden, ["claude-sonnet-5-6"]);
     }
 
     #[test]

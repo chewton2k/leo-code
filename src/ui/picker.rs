@@ -37,13 +37,27 @@ fn catalog(st: &State) -> Vec<Model> {
         .collect()
 }
 
+fn matches((provider, _, name): &Model, query: &str) -> bool {
+    name.to_lowercase().contains(query) || provider.short_label().to_lowercase().contains(query)
+}
+
+fn hidden_matches(hidden: &[Model], query: &str) -> Option<String> {
+    let query = query.trim().to_lowercase();
+    match hidden.iter().filter(|model| !query.is_empty() && matches(model, &query)).count() {
+        0 => None,
+        1 => Some("1 hidden model matches".into()),
+        n => Some(format!("{n} hidden models match")),
+    }
+}
+
 fn visible<'a>(models: &'a [Model], view: &View, favorites: &[String]) -> Vec<&'a Model> {
     let query = view.query.trim().to_lowercase();
     models
         .iter()
-        .filter(|(provider, id, name)| {
+        .filter(|model| {
+            let (provider, id, _) = model;
             if !query.is_empty() {
-                name.to_lowercase().contains(&query) || provider.short_label().to_lowercase().contains(&query)
+                matches(model, &query)
             } else if view.favorites {
                 favorites.contains(id)
             } else {
@@ -105,10 +119,10 @@ impl App {
     }
 
     fn picker_panel(&mut self, ui: &mut Ui, id: egui::Id, approvals: bool, allowed: &[Provider]) {
-        let (mut models, mut settings, walled) = {
+        let (mut models, mut settings, walled, own) = {
             let st = self.core.lock();
             let thread = self.thread.as_ref().filter(|_| !self.show_settings).and_then(|id| st.thread(id));
-            (catalog(&st), st.settings.clone(), thread.is_some_and(|t| t.walled))
+            (catalog(&st), st.settings.clone(), thread.is_some_and(|t| t.walled), thread.map(|t| (t.provider, t.model.clone())))
         };
         for by in Provider::ALL {
             if !allowed.contains(&by) {
@@ -116,6 +130,8 @@ impl App {
             }
         }
         models.retain(|(by, ..)| settings.prefs(*by).enabled);
+        let in_use = |by: Provider, id: &str| self.provider == by && self.model == id || own.as_ref().is_some_and(|(p, m)| *p == by && m == id);
+        let (hidden, models): (Vec<Model>, Vec<Model>) = models.into_iter().partition(|(by, id, _)| settings.left_out(*by, id) && !in_use(*by, id));
         let mut view: View = ui.data(|d| d.get_temp(id)).unwrap_or_default();
         menu_rows(ui);
         let width = (ui.ctx().content_rect().width() - 48.0).clamp(240.0, WIDTH);
@@ -129,7 +145,7 @@ impl App {
             ui.separator();
             ui.vertical(|ui| {
                 ui.set_width(width - RAIL - 24.0);
-                self.picker_list(ui, &models, &settings, &mut view);
+                self.picker_list(ui, &models, &hidden, &settings, &mut view);
             });
         });
         if let Some(provider) = self.efforts_for(&view)
@@ -240,7 +256,7 @@ impl App {
         }
     }
 
-    fn picker_list(&mut self, ui: &mut Ui, models: &[Model], settings: &crate::state::Settings, view: &mut View) {
+    fn picker_list(&mut self, ui: &mut Ui, models: &[Model], hidden: &[Model], settings: &crate::state::Settings, view: &mut View) {
         let search = ui.horizontal(|ui| {
             ui.add_space(8.0);
             ui.add(Label::new(ico(icon::MAGNIFYING_GLASS).color(p().muted)).selectable(false));
@@ -261,11 +277,14 @@ impl App {
             ui.close();
         }
         egui::ScrollArea::vertical().auto_shrink(false).max_height(ui.available_height()).show(ui, |ui| {
-            if shown.is_empty() {
+            let lost = hidden_matches(hidden, &view.query);
+            if shown.is_empty() && lost.is_none() {
                 let why = if !view.query.trim().is_empty() {
                     "No model matches"
                 } else if view.favorites {
                     "Star a model to keep it here"
+                } else if view.tab.is_some_and(|tab| hidden.iter().any(|(by, ..)| *by == tab)) {
+                    "Every model is hidden in Settings"
                 } else if view.tab.is_some_and(|tab| settings.prefs(tab).enabled) {
                     "Loading models…"
                 } else {
@@ -282,16 +301,17 @@ impl App {
                 let (provider, id, name) = *model;
                 let selected = self.provider == *provider && self.model == *id;
                 let favorite = settings.favorite_models.contains(id);
+                let hidden = settings.hidden(*provider, id);
                 let mut star = false;
                 let row = row_of(ui, 32.0, name, selected, 0.0, |ui| {
                     ui.add(provider_logo(*provider, 14.0));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let tip = if favorite { "Remove from favorites" } else { "Add to favorites" };
+                        let tip = if hidden { "Hidden in Settings" } else if favorite { "Remove from favorites" } else { "Add to favorites" };
                         let glyph = ico(icon::STAR).color(if favorite { p().warn } else { p().faint });
                         ui.spacing_mut().button_padding = egui::vec2(5.0, 4.0);
                         ui.spacing_mut().interact_size.y = 26.0;
-                        let button = ui.add(Button::new(glyph).frame_when_inactive(false)).on_hover_text(tip);
-                        button.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("{tip} · {name}")));
+                        let button = ui.add_enabled(!hidden, Button::new(glyph).frame_when_inactive(false)).on_hover_text(tip).on_disabled_hover_text(tip);
+                        button.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, !hidden, format!("{tip} · {name}")));
                         if index == 0 {
                             self.hot.insert("picker-star", button.rect);
                         }
@@ -320,6 +340,12 @@ impl App {
                 if index == 0 {
                     self.hot.insert("picker-model", row.rect);
                 }
+            }
+            if let Some(lost) = lost {
+                ui.horizontal(|ui| {
+                    ui.add_space(8.0);
+                    ui.add(text(&lost, p().faint).wrap());
+                });
             }
         });
     }
@@ -417,6 +443,30 @@ mod tests {
         assert_eq!(ids(View { favorites: true, query: " lun ".into(), ..Default::default() }), ["c"]);
         assert_eq!(ids(View { query: "claude".into(), ..Default::default() }), ["a", "b"]);
         assert!(ids(View::default()).is_empty());
+    }
+
+    #[test]
+    fn hidden_models_leave_the_list_but_not_the_ones_in_use() {
+        let model = |provider, id: &str, name: &str| (provider, id.to_string(), name.to_string());
+        let lost = [model(Provider::Claude, "b", "Sonnet"), model(Provider::Codex, "c", "Luna")];
+        assert_eq!(hidden_matches(&lost, " "), None);
+        assert_eq!(hidden_matches(&lost, "opus"), None);
+        assert_eq!(hidden_matches(&lost, "lun").as_deref(), Some("1 hidden model matches"));
+        assert_eq!(hidden_matches(&lost, "n").as_deref(), Some("2 hidden models match"));
+
+        let mut settings = crate::state::Settings { model: "a".into(), favorite_models: vec!["b".into()], ..Default::default() };
+        settings.codex.model = "c".into();
+        for (by, id) in [(Provider::Codex, "a"), (Provider::Codex, "b"), (Provider::Codex, "c")] {
+            settings.hide_model(by, id, true);
+            settings.hide_model(by, id, true);
+        }
+        assert_eq!(settings.hidden_models.len(), 3);
+        assert!(settings.favorite_models.is_empty(), "hiding removes the star");
+        assert!(settings.left_out(Provider::Codex, "b") && !settings.left_out(Provider::Claude, "b"), "hidden by agent and id");
+        assert!(!settings.left_out(Provider::Codex, "a") && !settings.left_out(Provider::Codex, "c"), "a default always shows");
+        settings.hide_model(Provider::Codex, "b", false);
+        assert!(!settings.hidden(Provider::Codex, "b"));
+        assert!(serde_json::from_str::<crate::state::Settings>("{}").unwrap().hidden_models.is_empty());
     }
 
     struct Picker {

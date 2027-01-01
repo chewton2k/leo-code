@@ -1440,6 +1440,7 @@ pub struct Settings {
     /// Named worker presets for `leo.delegate({profile})`.
     pub profiles: Vec<Profile>,
     pub favorite_models: Vec<String>,
+    pub hidden_models: Vec<(Provider, String)>,
     pub shortcuts: std::collections::BTreeMap<String, String>,
     pub diff_split: bool,
     pub diff_wrap: bool,
@@ -1579,6 +1580,7 @@ impl Default for Settings {
             max_procs: 10,
             autonomous: true,
             favorite_models: Vec::new(),
+            hidden_models: Vec::new(),
             shortcuts: Default::default(),
             diff_split: false,
             diff_wrap: false,
@@ -1649,6 +1651,20 @@ impl Settings {
             return inferred;
         }
         self.normalized_order().into_iter().find(|&p| self.prefs(p).enabled).unwrap_or(inferred)
+    }
+    pub fn hidden(&self, provider: Provider, model: &str) -> bool {
+        self.hidden_models.iter().any(|(by, id)| *by == provider && id == model)
+    }
+    pub fn hide_model(&mut self, provider: Provider, model: &str, hide: bool) {
+        self.hidden_models.retain(|(by, id)| *by != provider || id != model);
+        if hide {
+            self.hidden_models.push((provider, model.to_string()));
+            self.favorite_models.retain(|id| id != model);
+        }
+    }
+    pub fn left_out(&self, provider: Provider, model: &str) -> bool {
+        let default = self.model == model && self.model_provider() == provider || self.prefs(provider).model == model;
+        self.hidden(provider, model) && !default
     }
     pub fn prefs(&self, provider: Provider) -> &ProviderPrefs {
         match provider {
