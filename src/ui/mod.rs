@@ -3064,7 +3064,8 @@ mod tests {
         set(&app, &worker, Status::Running);
         open(&mut app, Leaving::Quit);
         let command = egui::Modifiers { command: true, mac_cmd: cfg!(target_os = "macos"), ctrl: !cfg!(target_os = "macos"), ..none };
-        frame(&mut app, vec![key(Key::Q, command), key(Key::Q, command)]);
+        let release = egui::Event::Key { key: Key::Q, physical_key: None, pressed: false, repeat: false, modifiers: command };
+        frame(&mut app, vec![key(Key::Q, command), release, key(Key::Q, command)]);
         assert!(app.quitting);
 
         app.quitting = false;
