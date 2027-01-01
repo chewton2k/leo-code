@@ -499,6 +499,7 @@ pub fn read_usage(core: &Arc<Core>) -> bool {
         return false;
     }
     for (window, used, reset) in &limits {
+        core.usage_warn("AGY", window, *used, *reset);
         if crate::ui::plan_window(window) == Some("7d") {
             core.week_reading(Provider::Agy, *used, *reset);
         }
@@ -2183,6 +2184,22 @@ next"#);
         assert!(!used(Status::Idle, 6_000));
         core.edit(&id, |t| t.provider = Provider::Claude);
         assert!(!used(Status::Running, 9_999));
+    }
+
+    #[test]
+    fn a_nearly_used_plan_warns_once_per_window() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TestDir::new();
+        let core = dir.core();
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let script = dir.0.join("agy");
+        std::fs::write(&script, "#!/bin/sh\nprintf 'Weekly Limit Remaining\\t62%%\\t2027-01-03T08:42:05Z\\nFive Hour Limit Remaining\\t4%%\\t2026-12-29T11:29:24Z\\n'\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        core.update(|st| st.settings.agy.path = script.to_string_lossy().into_owned());
+        assert!(read_usage(&core) && read_usage(&core));
+        let warnings = core.take_usage_warnings();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].0.starts_with("AGY plan has 4% left"), "{warnings:?}");
     }
 
     #[test]

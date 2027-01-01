@@ -412,6 +412,7 @@ fn remember(core: &Core, result: Result<Account, String>) -> bool {
     if let Ok(q) = &result
         && q.unverified.is_none()
     {
+        core.usage_warn("Copilot", "month", 100.0 - q.left, Some(q.reset));
         core.week_reading(Provider::Copilot, 100.0 - q.left, Some(q.reset));
     }
     core.update(|st| match result {
@@ -2044,6 +2045,20 @@ pub(crate) mod tests {
         q.left = 5.0;
         assert_eq!(q.admit(true, None, 5.0), Ok(()));
         assert!(q.admit(false, Some(&q.login), 5.0).is_err());
+    }
+
+    #[test]
+    fn a_nearly_used_allowance_warns_once_and_an_unverified_one_never() {
+        let dir = TestDir::new();
+        let core = dir.core();
+        let warned = |left: f64, unverified: Option<String>| {
+            assert!(remember(&core, Ok(Account { left, reset: 4_000_000_000, unverified, ..quota() })));
+            core.take_usage_warnings().into_iter().map(|(text, _)| text).collect::<Vec<_>>()
+        };
+        assert!(warned(50.0, None).is_empty());
+        assert!(warned(4.0, Some("no balance".into())).is_empty());
+        assert!(warned(4.0, None)[0].starts_with("Copilot plan has 4% left"));
+        assert!(warned(3.0, None).is_empty());
     }
 
     #[test]

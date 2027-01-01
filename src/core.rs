@@ -4847,10 +4847,14 @@ pub(crate) fn clock(at: i64) -> String {
     crate::theme::format_time(tm.tm_hour, tm.tm_min, false)
 }
 
-/// Local `6:02 AM` of a unix time, with the weekday when it is more than half a day away.
+/// Local `6:02 AM` of a unix time, with the weekday when it is more than half a day away and the date when it is more than six days away.
 fn reset_label(at: i64) -> String {
     let tm = local_tm(at);
-    let day = if at - unix_now() > 43_200 { ["Sun ", "Mon ", "Tue ", "Wed ", "Thu ", "Fri ", "Sat "][tm.tm_wday as usize % 7] } else { "" };
+    let day = match at - unix_now() {
+        ..=43_200 => String::new(),
+        ..=crate::ui::DATED => ["Sun ", "Mon ", "Tue ", "Wed ", "Thu ", "Fri ", "Sat "][tm.tm_wday as usize % 7].to_string(),
+        _ => format!("{} ", crate::ui::short_date(at)),
+    };
     format!("{day}{}", crate::theme::format_time(tm.tm_hour, tm.tm_min, true))
 }
 
@@ -7885,6 +7889,15 @@ pub(crate) mod tests {
             begin_turn(t, "go".into());
         });
         core.lock().thread(id).unwrap().turn
+    }
+
+    #[test]
+    fn a_reset_weeks_away_is_told_by_its_date() {
+        let now = unix_now();
+        let day = |at: i64| local_tm(at).tm_mday.to_string();
+        assert!(reset_label(now + 20 * 86_400).starts_with(&format!("{} ", day(now + 20 * 86_400))));
+        assert!(!reset_label(now + 3 * 86_400).starts_with(&format!("{} ", day(now + 3 * 86_400))));
+        assert!(reset_label(now + 3600).starts_with(|c: char| c.is_ascii_digit()));
     }
 
     #[test]
