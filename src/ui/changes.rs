@@ -4338,6 +4338,7 @@ END
         let saved = app.core.lock().thread(&id).unwrap().change_trees["a.txt"].1.clone();
         assert_eq!(saved, kept, "Undo must not record an edit made outside the thread as the thread's");
 
+        app.toasts.clear();
         app.commit_msg = "staged only".into();
         settle(&mut app);
         assert_eq!(app.changes.as_ref().map(|v| v.as_ref().unwrap().staged.len()), Some(1));
