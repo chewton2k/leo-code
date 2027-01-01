@@ -6477,6 +6477,7 @@ mod tests {
                 path: wall_dir.to_string_lossy().into_owned(),
                 archived: false,
                 setup: String::new(),
+                cleanup: String::new(),
                 scripts: vec![],
                 checks: Default::default(),
                 muted: false,

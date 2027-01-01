@@ -43,6 +43,7 @@ pub(super) enum ToastAction {
     ShowImport,
     Pull(String),
     UndoDiscard(Box<diff::Undo>),
+    Copy(String),
 }
 
 impl Toast {
@@ -107,6 +108,27 @@ impl App {
         for (thread, number) in self.core.take_settled_pulls() {
             self.refresh_side();
             self.toast_with_action(format!("Merged #{number}. Thread settled."), "Keep open", ToastAction::Unsettle(vec![thread])).tone = Tone::Good;
+        }
+    }
+
+    pub(super) fn show_cleanup_notes(&mut self) {
+        use crate::core::copies::{CHANGED, CleanupNote};
+        let (mut failed, mut kept) = (vec![], false);
+        for note in self.core.take_cleanup_notes() {
+            match note {
+                CleanupNote::Failed(why, output) => failed.push((why, output)),
+                CleanupNote::Kept => kept = true,
+            }
+        }
+        if let Some((why, _)) = failed.first() {
+            let what = if why.starts_with("timed out") { "took too long" } else { "failed" };
+            let copies = if failed.len() > 1 { "copies were" } else { "copy was" };
+            let text = format!("Clean-up command {what}. The {copies} removed anyway.");
+            let error = failed.iter().map(|(why, output)| format!("{why}\n{output}").trim().to_string()).collect::<Vec<_>>().join("\n\n");
+            self.toast_with_action(text, "Copy error", ToastAction::Copy(error)).tone = Tone::Warn;
+        }
+        if kept {
+            self.toast_as(Tone::Warn, CHANGED);
         }
     }
 
@@ -277,6 +299,7 @@ impl App {
                     self.toast_with_action(text, label, ToastAction::UndoDiscard(undo));
                 }
                 Some((_, ToastAction::UndoDiscard(_))) => {}
+                Some((_, ToastAction::Copy(text))) => ctx.copy_text(text),
                 None => {}
             }
             ctx.request_repaint();

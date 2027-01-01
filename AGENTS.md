@@ -29,6 +29,7 @@ Native desktop app (Rust, eframe/egui 0.35, wgpu) that runs and orchestrates Cla
 | `src/core/opinion.rs` | the plan card: when it shows, and the other provider checking a plan before building |
 | `src/core/checks.rs` | the project's check command after a turn and the review that follows it |
 | `src/core/plan.rs` | each day's share of a provider's weekly plan, estimated per thread |
+| `src/core/copies.rs` | removing a thread's separate copy: what counts as finished, the project's clean-up command, and how it is reported |
 | `src/core/schedule.rs` | scheduled runs: when each is next due, firing it once, and its thread |
 | `src/core/pulls.rs` | watches a thread's pull request: fetching the base branch and asking for conflict resolution, fixing failed checks up to a cap, committing each fix, pushing it when the person clicks Push, merging when ready; whether a folder's Git hooks may run (`ship_hooks`) |
 | `src/core/moves.rs` | moving a thread to another project, what keeps it where it is, and undoing the move |

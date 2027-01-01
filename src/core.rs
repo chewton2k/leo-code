@@ -10,6 +10,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub(crate) mod checks;
+pub(crate) mod copies;
 pub(crate) mod opinion;
 pub(crate) mod moves;
 mod plan;
@@ -650,6 +651,7 @@ pub struct Core {
     pulls: Mutex<HashMap<String, pulls::PullRun>>,
     /// (thread, pull request) merged and settled that the UI has not shown yet.
     settled_pulls: Mutex<Vec<(String, u64)>>,
+    cleanup_notes: Mutex<Vec<copies::CleanupNote>>,
     /// Async steer failures waiting for the UI to toast on the matching open thread. Not persisted.
     steer_notes: Mutex<Vec<(String, String)>>,
     reviews: Mutex<HashSet<String>>,
@@ -792,6 +794,7 @@ impl Core {
             usage_warned: Mutex::default(),
             pulls: Mutex::default(),
             settled_pulls: Mutex::default(),
+            cleanup_notes: Mutex::default(),
             steer_notes: Mutex::default(),
             reviews: Mutex::default(),
             checking: Mutex::default(),
@@ -1129,13 +1132,8 @@ impl Core {
             let _cleanup = self.worktree_cleanup.lock().unwrap();
             let (reclaim, clear, seen) = {
                 let st = self.lock();
-                let claude = self.claude.lock().unwrap();
                 let mut threads = st.threads.iter().filter(|t| t.cwd.as_deref() == Some(path.as_str())).peekable();
-                if threads.peek().is_none() || threads.clone().any(|t| {
-                    t.busy() || t.harness.measuring || claude.contains_key(&t.id) || self.checking.lock().unwrap().contains_key(&t.id)
-                        || t.parent.as_deref().and_then(|id| st.thread(id)).is_some_and(Thread::busy)
-                        || st.descendants(&t.id).iter().any(|id| st.thread(id).is_some_and(Thread::busy))
-                }) {
+                if threads.peek().is_none() || self.copy_busy(&st, &path) {
                     continue;
                 }
                 let merged = |t: &Thread| std::iter::successors(Some(t), |t| st.thread(t.parent.as_deref().or(t.side_of.as_deref())?))
@@ -1155,22 +1153,12 @@ impl Core {
                 }
                 kept.remove(&path);
             }
-            if clear {
-                crate::git::clear_build_files(&repo, &path);
-            }
-            if reclaim && let Some(head) = crate::git::clean_worktree_head(&repo, &path) {
-                {
-                    let mut st = self.lock();
-                    st.reclaimed_worktrees.insert(path.clone(), head.clone());
-                    self.store.save_meta(&st);
-                }
-                if !self.store.worktree_reclaim_saved(&path, &head) {
-                    continue;
-                }
-                if let Err(error) = crate::git::remove_clean_worktree(&repo, &path, &head) {
-                    self.log_event("worktree_remove", "", json!({"path": path, "error": error}));
-                }
+            if reclaim {
+                let copy = copies::Removal { repo: &repo, path: &path, command: self.cleanup_of(&repo), clear, merged: None, keep_record: true };
+                self.remove_copy(&copy, &|| !self.copy_busy(&self.lock(), &path));
                 (self.repaint)();
+            } else if clear {
+                crate::git::clear_build_files(&repo, &path);
             }
             if !manual && (reclaim || clear) && Path::new(&path).is_dir() {
                 self.worktrees_kept.lock().unwrap().insert(path, (now, seen));
@@ -1309,6 +1297,13 @@ impl Core {
         }
         self.end_processes(&own, pids)?;
         let head = crate::git::commit_worktree(&repo, &path)?;
+        let ran = self.run_cleanup(&repo, &path, &self.cleanup_of(&repo));
+        if matches!(ran, copies::Cleanup::Stopped) {
+            return Err("Leo is closing".into());
+        }
+        if matches!(ran, copies::Cleanup::Ran(_)) && !crate::git::untouched_since(&repo, &path, &head) {
+            return Err(copies::CHANGED.into());
+        }
         {
             let mut st = self.lock();
             st.reclaimed_worktrees.insert(path.clone(), head.clone());
@@ -1317,7 +1312,9 @@ impl Core {
         if !self.store.worktree_reclaim_saved(&path, &head) {
             return Err("its saved commit could not be recorded".into());
         }
-        crate::git::remove_saved_worktree(&repo, &path)
+        crate::git::remove_saved_worktree(&repo, &path)?;
+        self.note_cleanup(ran, false);
+        Ok(())
     }
 
     pub fn open_project(&self, path: &str) -> String {
@@ -1332,7 +1329,7 @@ impl Core {
             }
             let name = std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.to_string());
             let id = uuid::Uuid::new_v4().to_string();
-            st.projects.push(Project { id: id.clone(), name, path: path.to_string(), archived: false, setup: String::new(), scripts: vec![], checks: Default::default(), muted: false, overrides: Default::default(), parent: None, holds_repos: false, closed_with_main: false });
+            st.projects.push(Project { id: id.clone(), name, path: path.to_string(), archived: false, setup: String::new(), cleanup: String::new(), scripts: vec![], checks: Default::default(), muted: false, overrides: Default::default(), parent: None, holds_repos: false, closed_with_main: false });
             self.store.save_meta(st);
             id
         })
@@ -2564,12 +2561,16 @@ impl Core {
     /// A new or restored worktree gets the project's local files and runs its setup command, once per command.
     /// False when the turn was stopped meanwhile.
     fn set_up_worktree(self: &Arc<Self>, thread: &str, turn: u64) -> bool {
-        let (repo, path, command, fixing) = {
+        let (repo, path, command, fixing, guarded) = {
             let st = self.lock();
             let Some(t) = st.thread(thread).filter(|t| t.active_turn(turn)) else { return false };
             let (Some(project), Some(path)) = (st.project(&t.project), &t.cwd) else { return true };
-            (project.path.clone(), path.clone(), project.setup.clone(), t.fixing())
+            let guarded = t.fixing() || t.walled || t.harness.from.as_ref().is_some_and(|from| from.fork);
+            (project.path.clone(), path.clone(), project.setup.clone(), t.fixing(), guarded)
         };
+        if guarded && crate::git::managed_worktree(&repo, &path).is_some() {
+            crate::git::never_clean_up(&repo, &path);
+        }
         // A setup command runs the folder's code outside every sandbox. Marked as done, so no later turn runs it on what a fix leaves.
         if fixing {
             if let Ok(dir) = crate::git::worktree_git_dir(&repo, &path) {
@@ -2635,6 +2636,7 @@ impl Core {
         }
         if wanted() {
             let _ = std::fs::write(marker, command);
+            crate::git::allow_clean_up(repo, path);
         }
     }
 
@@ -3262,6 +3264,15 @@ impl Core {
         });
     }
 
+    pub fn set_project_cleanup(&self, project: &str, command: &str) {
+        self.update(|st| {
+            if let Some(p) = st.projects.iter_mut().find(|p| p.id == project) {
+                p.cleanup = command.trim().to_string();
+            }
+            self.store.save_meta(st);
+        });
+    }
+
     pub fn set_project_overrides(&self, project: &str, overrides: Overrides) {
         self.update(|st| {
             if let Some(p) = st.projects.iter_mut().find(|p| p.id == project) {
@@ -3440,7 +3451,10 @@ impl Core {
                 endpoint.revoke(thread, &ids);
             }
             let worktrees: HashSet<_> = st.threads.iter().filter(|t| ids.contains(&t.id))
-                .filter_map(|t| Some((st.project(&t.project)?.path.clone(), t.cwd.clone()?))).collect();
+                .filter_map(|t| {
+                    let project = st.project(&t.project)?;
+                    Some((project.path.clone(), t.cwd.clone()?, project.cleanup.clone()))
+                }).collect();
             let undo_refs: Vec<_> = st.threads.iter().filter(|t| ids.contains(&t.id))
                 .filter_map(|t| Some((st.project(&t.project)?.path.clone(), t.id.clone()))).collect();
             for t in st.threads.iter().filter(|t| ids.contains(&t.id) && State::is_captain_lead(t)) {
@@ -3455,8 +3469,8 @@ impl Core {
             if !states.is_empty() {
                 std::thread::spawn(move || states.iter().for_each(|state| drop(std::fs::remove_dir_all(state))));
             }
-            let worktrees: Vec<_> = worktrees.into_iter().filter(|(_, path)| !st.threads.iter().any(|t| t.cwd.as_ref() == Some(path))).collect();
-            for (_, path) in &worktrees {
+            let worktrees: Vec<_> = worktrees.into_iter().filter(|(_, path, _)| !st.threads.iter().any(|t| t.cwd.as_ref() == Some(path))).collect();
+            for (_, path, _) in &worktrees {
                 st.reclaimed_worktrees.remove(path);
                 st.worktree_branches.remove(path);
             }
@@ -3467,7 +3481,7 @@ impl Core {
         if !worktrees.is_empty() || !undo_refs.is_empty() {
             let (core, thread) = (self.clone(), thread.to_string());
             std::thread::spawn(move || {
-                for (_, path) in &worktrees {
+                for (_, path, _) in &worktrees {
                     core.wait_for_setup(path);
                 }
                 let _cleanup = core.worktree_cleanup.lock().unwrap();
@@ -3476,18 +3490,20 @@ impl Core {
                         core.log_event("undo_ref_remove", &id, json!({"error": error}));
                     }
                 }
-                for (repo, path) in worktrees {
-                    let result = if force {
-                        if !Path::new(&path).exists() { continue }
-                        crate::git::remove_worktree(&repo, &path)
-                    } else {
+                for (repo, path, command) in worktrees {
+                    if !Path::new(&path).exists() {
+                        continue;
+                    }
+                    if !force {
                         // Setup installs what would otherwise keep the folder from counting as clean.
-                        crate::git::clear_build_files(&repo, &path);
-                        let Some(head) = crate::git::clean_worktree_head(&repo, &path) else { continue };
-                        crate::git::remove_clean_worktree(&repo, &path, &head)
-                    };
-                    if let Err(error) = result {
-                        core.log_event("worktree_remove", &thread, json!({"path": path, "error": error}));
+                        let copy = copies::Removal { repo: &repo, path: &path, command, clear: true, merged: None, keep_record: false };
+                        core.remove_copy(&copy, &|| !core.lock().threads.iter().any(|t| t.cwd.as_deref() == Some(path.as_str())));
+                        continue;
+                    }
+                    let ran = core.run_cleanup(&repo, &path, &command);
+                    match crate::git::remove_worktree(&repo, &path) {
+                        Ok(()) => core.note_cleanup(ran, false),
+                        Err(error) => core.log_event("worktree_remove", &thread, json!({"path": path, "error": error})),
                     }
                 }
             });
@@ -5863,6 +5879,125 @@ pub(crate) mod tests {
         assert!(!repo.join("work").exists());
         core.restore_thread_worktree(&ids[1]).unwrap();
         assert_eq!(std::fs::read_to_string(Path::new(&paths[1]).join("work")).unwrap(), "loser");
+    }
+
+    fn set_up_copy(core: &Arc<Core>, thread: &str) {
+        let turn = core.update(|st| {
+            let t = st.thread_mut(thread).unwrap();
+            begin_turn(t, "go".into());
+            t.turn
+        });
+        assert!(core.set_up_worktree(thread, turn));
+        core.edit(thread, |t| t.status = Status::Idle);
+    }
+
+    fn clean_up_with(core: &Arc<Core>, command: &str) {
+        let project = core.lock().projects[0].id.clone();
+        core.set_project_cleanup(&project, command);
+    }
+
+    #[test]
+    fn the_clean_up_command_runs_in_the_copy_before_each_kind_of_removal() {
+        use copies::CleanupNote;
+        let wait_gone = |path: &str| {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while Path::new(path).exists() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(!Path::new(path).exists());
+        };
+        for force in [false, true] {
+            let dir = TestDir::new();
+            let (core, _, worker, path) = isolated_worker(&dir);
+            let log = dir.0.join("ran");
+            set_up_copy(&core, &worker);
+            clean_up_with(&core, &format!("pwd -P >> '{}'; echo broken >&2; exit 1", log.display()));
+            let folder = std::fs::canonicalize(&path).unwrap();
+            if force { core.delete_anyway(&worker) } else { core.delete(&worker).unwrap() }
+            wait_gone(&path);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while core.cleanup_notes.lock().unwrap().is_empty() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert_eq!(std::fs::read_to_string(&log).unwrap().trim(), folder.to_str().unwrap(), "force: {force}");
+            assert_eq!(core.take_cleanup_notes(), [CleanupNote::Failed("exit 1".into(), "broken".into())]);
+        }
+
+        let dir = TestDir::new();
+        let (core, _, worker, path) = isolated_worker(&dir);
+        let log = dir.0.join("ran");
+        clean_up_with(&core, &format!("echo x >> '{}'", log.display()));
+        core.edit(&worker, |t| t.archived = true);
+        core.clean_worktrees(unix_now(), false);
+        assert!(!Path::new(&path).exists() && !log.exists(), "a copy that was never set up");
+        core.restore_thread_worktree(&worker).unwrap();
+        core.edit(&worker, |t| t.archived = false);
+        set_up_copy(&core, &worker);
+        core.edit(&worker, |t| t.archived = true);
+        core.clean_worktrees(unix_now(), false);
+        assert!(!Path::new(&path).exists() && core.take_cleanup_notes().is_empty());
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "x\n");
+
+        let dir = TestDir::new();
+        let (core, _, [winner, loser], [_, other]) = two_attempts(&dir);
+        let log = dir.0.join("ran");
+        set_up_copy(&core, &loser);
+        clean_up_with(&core, &format!("cat work >> '{}'", log.display()));
+        assert_eq!(core.keep(&winner), Ok((crate::git::Brought::Files(1), None)));
+        assert!(!Path::new(&other).exists());
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "loser");
+    }
+
+    #[test]
+    fn a_copy_stays_when_the_clean_up_command_changes_files_and_goes_when_it_hangs() {
+        use copies::CleanupNote;
+        for (command, gone) in [
+            ("echo new > new.txt", false),
+            ("git -c user.name=t -c user.email=t@t commit -q --allow-empty -m more", false),
+            ("sleep 300", true),
+        ] {
+            let dir = TestDir::new();
+            let (core, _, worker, path) = isolated_worker(&dir);
+            set_up_copy(&core, &worker);
+            clean_up_with(&core, command);
+            core.edit(&worker, |t| t.archived = true);
+            core.clean_worktrees(unix_now(), false);
+            assert_eq!(!Path::new(&path).exists(), gone, "{command}");
+            let notes = core.take_cleanup_notes();
+            assert!(matches!(&notes[..], [CleanupNote::Kept] if !gone) || matches!(&notes[..], [CleanupNote::Failed(why, _)] if gone && why.starts_with("timed out")), "{command}: {notes:?}");
+        }
+        let dir = TestDir::new();
+        let (core, _, [winner, loser], [_, other]) = two_attempts(&dir);
+        set_up_copy(&core, &loser);
+        clean_up_with(&core, "echo new > new.txt");
+        assert_eq!(core.keep(&winner).unwrap().1.as_deref(), Some(copies::CHANGED));
+        assert_eq!(std::fs::read_to_string(Path::new(&other).join("work")).unwrap(), "loser");
+    }
+
+    #[test]
+    fn a_copy_that_once_held_a_fix_or_is_walled_never_runs_the_clean_up_command() {
+        for walled in [false, true] {
+            let dir = TestDir::new();
+            let (core, _, worker, path) = isolated_worker(&dir);
+            let log = dir.0.join("ran");
+            clean_up_with(&core, &format!("echo x >> '{}'", log.display()));
+            set_up_copy(&core, &worker);
+            core.edit(&worker, |t| {
+                t.walled = walled;
+                t.harness.pull.fixing = (!walled).then(|| Fixing { turn: 2, ..Default::default() });
+            });
+            set_up_copy(&core, &worker);
+            core.edit(&worker, |t| (t.walled, t.harness.pull.fixing) = (false, None));
+            set_up_copy(&core, &worker);
+            for _ in 0..2 {
+                core.edit(&worker, |t| t.archived = true);
+                core.clean_worktrees(unix_now(), false);
+                assert!(!Path::new(&path).exists() && !log.exists(), "walled: {walled}");
+                core.restore_thread_worktree(&worker).unwrap();
+                core.edit(&worker, |t| t.archived = false);
+                set_up_copy(&core, &worker);
+            }
+        }
     }
 
     #[test]

@@ -330,6 +330,8 @@ pub struct Project {
     /// Shell command run once in each new worktree. Set in leo, never read from the repository.
     #[serde(default)]
     pub setup: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub cleanup: String,
     #[serde(default)]
     pub scripts: Vec<String>,
     #[serde(default, skip_serializing_if = "Checks::is_off")]

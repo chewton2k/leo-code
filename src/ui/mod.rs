@@ -2047,6 +2047,7 @@ impl App {
                     self.toast_usage(text);
                 }
                 self.show_settled_pulls();
+                self.show_cleanup_notes();
                 for (thread, text) in self.core.take_steer_notices() {
                     if self.thread.as_deref() == Some(thread.as_str()) {
                         self.toast_as(Tone::Warn, text);
@@ -2124,6 +2125,7 @@ impl App {
             self.toast_usage(text);
         }
         self.show_settled_pulls();
+        self.show_cleanup_notes();
         for (thread, text) in self.core.take_steer_notices() {
             if self.thread.as_deref() == Some(thread.as_str()) {
                 self.toast_as(Tone::Warn, text);

@@ -12,7 +12,7 @@ const SETTINGS_TABS: [(&str, &str, &str, &str); 9] = [
     (icon::KEYBOARD, "Shortcuts", "tab-shortcuts", "keyboard keybindings keys"),
     (icon::INFO, "About", "tab-about", "version update data folder diagnostics"),
     (icon::PALETTE, "Appearance", "tab-appearance", "theme dark light system background sky bamboo mountain lake planet lighthouse deep sea none strength subtle bright accent color blue green violet amber rose compact sidebar settle finished threads rows comfortable tools activity folded open hidden code terminal text size plan usage clock time 12 24 hour swipe back trackpad reduce motion zoom scale transcript font size chat width reading"),
-    (icon::FOLDERS, "Projects", "tab-projects", "folder repository setup command add clone remove project model effort approvals permissions worktree local branch prefix override"),
+    (icon::FOLDERS, "Projects", "tab-projects", "folder repository setup clean-up command add clone remove project model effort approvals permissions worktree local branch prefix override"),
     (icon::DEVICES, "Environments", "tab-environments", "tailscale remote access mac phone tablet device pair pairing link connect built-in sign in remove level look send approve"),
     (icon::CALENDAR_BLANK, "Scheduled tasks", "tab-schedules", "schedules recurring automation cron repeat daily weekly hourly interval once later missed"),
 ];
@@ -28,6 +28,7 @@ pub(super) const SCHEDULES_TAB: usize = 8;
 const RENAMED: &str = "renamed-profile";
 const SELECTED_PROJECT: &str = "settings-project";
 const SETUP_DRAFT: &str = "settings-project-setup";
+const CLEANUP_DRAFT: &str = "settings-project-cleanup";
 const CHECK_DRAFT: &str = "settings-project-check";
 const RULES_DRAFT: &str = "settings-write-rules";
 const RESET_CONFIRM: &str = "settings-project-reset";
@@ -1706,7 +1707,7 @@ impl App {
         let asked = ui.data(|d| d.get_temp::<String>(egui::Id::new(SELECTED_PROJECT))).or_else(|| self.project.clone());
         let selected = asked.and_then(|id| projects.iter().find(|p| p.id == id)).or_else(|| projects.first());
         let other = |draft| ui.data(|d| d.get_temp::<(String, String)>(egui::Id::new(draft))).is_some_and(|(of, _)| selected.is_none_or(|p| p.id != of));
-        if other(SETUP_DRAFT) || other(CHECK_DRAFT) {
+        if other(SETUP_DRAFT) || other(CLEANUP_DRAFT) || other(CHECK_DRAFT) {
             self.settle_setup(ui.ctx());
         }
         if other(RULES_DRAFT) {
@@ -1996,6 +1997,30 @@ impl App {
                     self.settle_setup(ui.ctx());
                 }
             });
+            let pending = egui::Id::new(CLEANUP_DRAFT);
+            let mut command = ui.data(|d| d.get_temp::<(String, String)>(pending)).map_or_else(|| project.cleanup.clone(), |(_, draft)| draft);
+            stacked(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.label(RichText::new("Before removing a copy").color(p().text));
+                    info(ui, "Runs in that copy");
+                    if reset_arrow(ui, "Before removing a copy", !command.is_empty()) {
+                        command.clear();
+                        ui.data_mut(|d| d.insert_temp(pending, (project.id.clone(), String::new())));
+                        self.settle_setup(ui.ctx());
+                    }
+                });
+                ui.add_space(5.0);
+                let edit = egui::TextEdit::singleline(&mut command).id_salt(("project-cleanup", &project.id)).font(mono(12.5)).hint_text("npm run clean");
+                let response = ui.add(text_field(edit).desired_width(f32::INFINITY));
+                self.hot.insert("project-cleanup", response.rect);
+                if response.changed() {
+                    ui.data_mut(|d| d.insert_temp(pending, (project.id.clone(), command.clone())));
+                }
+                if response.lost_focus() {
+                    self.settle_setup(ui.ctx());
+                }
+            });
             let general = settings.write_rules.trim().lines().next().unwrap_or_default();
             let hint = if general.is_empty() { "Same as all projects".to_string() } else { format!("Same as all projects: {general}") };
             let words = ("How to write commits and pull requests", "Replaces the text in General for this project", hint.as_str());
@@ -2105,6 +2130,12 @@ impl App {
             && self.core.lock().project(&project).is_some_and(|p| p.setup != command.trim())
         {
             self.core.set_project_setup(&project, &command);
+            ctx.data_mut(|d| d.insert_temp(egui::Id::new(SAVED_AT), Instant::now()));
+        }
+        if let Some((project, command)) = take(CLEANUP_DRAFT)
+            && self.core.lock().project(&project).is_some_and(|p| p.cleanup != command.trim())
+        {
+            self.core.set_project_cleanup(&project, &command);
             ctx.data_mut(|d| d.insert_temp(egui::Id::new(SAVED_AT), Instant::now()));
         }
         if let Some((project, command)) = take(CHECK_DRAFT) {

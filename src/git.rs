@@ -1551,6 +1551,8 @@ fn record_branch(repo: &str, path: &str, branch: &str) -> Result<(), String> {
 
 /// Holds, inside a worktree's Git folder, the setup command it was last set up with.
 pub(crate) const SET_UP: &str = "leo-setup";
+const MAY_CLEAN_UP: &str = "leo-clean-up";
+const GUARDED: &str = "leo-guarded";
 /// Lists, inside a worktree's Git folder, the local files leo copied into it.
 const COPIED: &str = "leo-copied";
 
@@ -1658,23 +1660,77 @@ fn managed_branch(repo: &str, path: &str) -> Option<String> {
         .then(|| format!("leo/{name}"))
 }
 
+fn guard_mark(repo: &str, path: &str) -> Result<PathBuf, String> {
+    let common = git_timed(repo, &["rev-parse", "--path-format=absolute", "--git-common-dir"], READ_TIMEOUT)?;
+    let name = Path::new(path).file_name().ok_or("worktree path")?;
+    Ok(Path::new(common.trim_end_matches('\n')).join(GUARDED).join(name))
+}
+
+pub(crate) fn never_clean_up(repo: &str, path: &str) {
+    if let Ok(mark) = guard_mark(repo, path) {
+        let _ = mark.parent().map(std::fs::create_dir_all);
+        let _ = std::fs::write(mark, "");
+    }
+    if let Ok(dir) = worktree_git_dir(repo, path) {
+        let _ = std::fs::remove_file(dir.join(MAY_CLEAN_UP));
+    }
+}
+
+pub(crate) fn allow_clean_up(repo: &str, path: &str) {
+    if let (Ok(mark), Ok(dir)) = (guard_mark(repo, path), worktree_git_dir(repo, path))
+        && !mark.exists()
+    {
+        let _ = std::fs::write(dir.join(MAY_CLEAN_UP), "");
+    }
+}
+
+pub(crate) fn may_clean_up(repo: &str, path: &str) -> bool {
+    managed_worktree(repo, path).is_some_and(|branch| !branch.starts_with(FORK_BRANCH))
+        && guard_mark(repo, path).is_ok_and(|mark| !mark.exists())
+        && worktree_git_dir(repo, path).is_ok_and(|dir| dir.join(MAY_CLEAN_UP).exists())
+}
+
+pub(crate) fn untouched_since(repo: &str, path: &str, head: &str) -> bool {
+    let Ok(dir) = worktree_git_dir(repo, path) else { return false };
+    let read = |args: &[&str]| git_timed_at(path, args, READ_TIMEOUT, Some(&dir), None);
+    read(&["rev-parse", "HEAD"]).is_ok_and(|now| now.trim_end() == head) && read(&["status", "--porcelain", "--untracked-files=all"]).is_ok_and(|out| out.is_empty())
+}
+
 pub(crate) fn clean_worktree_head(repo: &str, path: &str) -> Option<String> {
+    finished_head(repo, path, None, false)
+}
+
+const UNDER_WAY: [&str; 7] = ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG", "rebase-merge", "rebase-apply", "sequencer"];
+
+pub(crate) fn finished_head(repo: &str, path: &str, merged: Option<&str>, builds_go: bool) -> Option<String> {
     let branch = managed_worktree(repo, path)?;
     let dir = worktree_git_dir(repo, path).ok()?;
     let read = |args: &[&str]| git_timed_at(path, args, READ_TIMEOUT, Some(&dir), None).ok();
+    let head = read(&["rev-parse", "HEAD"])?.trim_end().to_owned();
+    let (dirty, ahead) = worktree_counts(repo, path).ok()?;
+    let ignored: String = read(&["ls-files", "--others", "--ignored", "--exclude-standard", "-z"])?
+        .split_inclusive('\0')
+        .filter(|path| !builds_go || !["target/", "node_modules/"].iter().any(|folder| path.starts_with(folder)))
+        .collect();
     if read(&["symbolic-ref", "--short", "HEAD"])?.trim_end() != branch
-        || worktree_counts(repo, path).ok()? != (0, 0)
-        || !only_copies(&dir, Path::new(path), &read(&["ls-files", "--others", "--ignored", "--exclude-standard", "-z"])?)
+        || UNDER_WAY.iter().any(|name| dir.join(name).exists())
+        || dirty > 0
+        || ahead > 0 && merged != Some(head.as_str())
+        || !only_copies(&dir, Path::new(path), &ignored)
         || read(&["ls-files", "-v"])?.lines().any(|line| !line.starts_with("H "))
     {
         return None;
     }
-    Some(read(&["rev-parse", "HEAD"])?.trim_end().to_owned())
+    Some(head)
 }
 
 pub(crate) fn remove_clean_worktree(repo: &str, path: &str, head: &str) -> Result<(), String> {
+    remove_finished_worktree(repo, path, head, None)
+}
+
+pub(crate) fn remove_finished_worktree(repo: &str, path: &str, head: &str, merged: Option<&str>) -> Result<(), String> {
     let branch = managed_worktree(repo, path).ok_or("Not a leo worktree")?;
-    if clean_worktree_head(repo, path).as_deref() != Some(head) {
+    if finished_head(repo, path, merged, false).as_deref() != Some(head) {
         return Err("Worktree changed during cleanup".into());
     }
     git(repo, &["worktree", "remove", "--", path])?;
