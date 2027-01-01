@@ -297,7 +297,8 @@ impl App {
         ui.horizontal(|ui| {
             self.repo_picker(ui, true);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                refresh = icon_button(ui, icon::ARROWS_CLOCKWISE, "Refresh pull requests", false, self.repos.pulls_job.is_none()).on_hover_text("Refresh").clicked();
+                let idle = self.repos.pulls_job.is_none();
+                refresh = reloading(ui, icon::ARROWS_CLOCKWISE, !idle, |ui| icon_button(ui, icon::ARROWS_CLOCKWISE, "Refresh pull requests", false, idle)).on_hover_text("Refresh").clicked();
             });
         });
         ui.add_space(4.0);

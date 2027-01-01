@@ -6613,6 +6613,10 @@ main.sub {
   stroke-width: 1.9;
 }
 
+.pr-pill-btn.is-turning svg {
+  animation: s-spin 0.8s linear infinite;
+}
+
 .pr-action-btn.is-primary,
 .pr-pill-btn.is-primary {
   background: var(--accent);

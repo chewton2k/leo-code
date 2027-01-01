@@ -280,7 +280,7 @@ impl App {
                                     ui.add_space(10.0);
                                     ui.horizontal(|ui| {
                                         ui.spacing_mut().item_spacing.x = 8.0;
-                                        if ui.add_enabled(ready, action_button(icon::ARROW_COUNTER_CLOCKWISE, "Check status", p().text)).clicked()
+                                        if reloading(ui, icon::ARROW_COUNTER_CLOCKWISE, matches!(state, MacState::Checking), |ui| ui.add_enabled(ready, action_button(icon::ARROW_COUNTER_CLOCKWISE, "Check status", p().text))).clicked()
                                             && let Some(remote) = remote
                                         {
                                             self.environments.last_refresh = Some(Instant::now());
@@ -564,7 +564,7 @@ impl App {
                         let msg = if exhausted { "Too many wrong tries. Make a new code." } else { "This code expired." };
                         quiet(ui, msg, p().muted);
                         ui.add_space(6.0);
-                        renew = ui.add(action_button(icon::ARROW_COUNTER_CLOCKWISE, "New code", p().text)).clicked();
+                        renew = reloading(ui, icon::ARROW_COUNTER_CLOCKWISE, false, |ui| ui.add(action_button(icon::ARROW_COUNTER_CLOCKWISE, "New code", p().text))).clicked();
                         return;
                     }
                     match kind {

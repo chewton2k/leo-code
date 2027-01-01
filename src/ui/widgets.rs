@@ -1545,6 +1545,53 @@ fn toggle(ui: &mut Ui, icon: egui::Atom<'static>, text: &str, badge: egui::Widge
     button
 }
 
+const TURN: f64 = 0.8;
+
+pub(super) fn reloading(ui: &mut Ui, glyph: &str, busy: bool, add: impl FnOnce(&mut Ui) -> egui::Response) -> egui::Response {
+    turning(ui, glyph, false, busy, add)
+}
+
+pub(super) fn turning(ui: &mut Ui, glyph: &str, unasked: bool, busy: bool, add: impl FnOnce(&mut Ui) -> egui::Response) -> egui::Response {
+    let (ctx, layer) = (ui.ctx().clone(), ui.layer_id());
+    let drawn = || ctx.graphics_mut(|g| g.entry(layer).next_idx().0);
+    let first = drawn();
+    let response = add(ui);
+    let last = drawn();
+    if ctx.global_style().animation_time == 0.0 {
+        return response;
+    }
+    let (key, now) = (response.id.with("turning"), ctx.input(|i| i.time));
+    let Some((from, mut until)) = ctx.data(|d| d.get_temp::<(f64, f64)>(key)).or_else(|| (response.clicked() || unasked && busy).then_some((now, now + TURN))) else {
+        return response;
+    };
+    if busy {
+        until = from + (((now - from) / TURN).floor() + 1.0) * TURN;
+    }
+    if now >= until {
+        ctx.data_mut(|d| d.remove_temp::<(f64, f64)>(key));
+        return response;
+    }
+    ctx.data_mut(|d| d.insert_temp(key, (from, until)));
+    ctx.request_repaint();
+    let way = if glyph == icon::ARROW_COUNTER_CLOCKWISE { -1.0 } else { 1.0 };
+    let turn = egui::emath::Rot2::from_angle(((now - from) / TURN).fract() as f32 * std::f32::consts::TAU * way);
+    ctx.graphics_mut(|g| {
+        let list = g.entry(layer);
+        for at in first..last {
+            list.mutate_shape(egui::layers::ShapeIdx(at), |shape| {
+                if let egui::Shape::Text(text) = &mut shape.shape
+                    && text.galley.text() == glyph
+                {
+                    let middle = egui::vec2(text.galley.rect.center().x, text.galley.mesh_bounds.center().y);
+                    text.pos += middle - turn * middle;
+                    text.angle = turn.angle();
+                }
+            });
+        }
+    });
+    response
+}
+
 pub(super) fn icon_button(ui: &mut Ui, glyph: &str, label: &str, primary: bool, enabled: bool) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(28.0, 28.0), if enabled { Sense::click() } else { Sense::hover() });
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
@@ -1582,6 +1629,46 @@ pub(super) fn icon_button(ui: &mut Ui, glyph: &str, label: &str, primary: bool, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_reload_button_turns_until_the_work_is_done_and_ends_upright() {
+        let angle = |ctx: &egui::Context, time: f64, press: Option<bool>, busy: bool| {
+            let at = egui::pos2(20.0, 20.0);
+            let events = press.map(|pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() });
+            let input = egui::RawInput { time: Some(time), events: [egui::Event::PointerMoved(at)].into_iter().chain(events).collect(), ..Default::default() };
+            let out = ctx.run_ui(input, |ui| {
+                ui.scope_builder(egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(egui::pos2(6.0, 6.0), egui::Vec2::splat(28.0))), |ui| {
+                    reloading(ui, icon::ARROWS_CLOCKWISE, busy, |ui| icon_button(ui, icon::ARROWS_CLOCKWISE, "Refresh", false, !busy));
+                });
+            });
+            let text = out.shapes.iter().find_map(|s| if let egui::Shape::Text(t) = &s.shape { Some(t.clone()) } else { None }).unwrap();
+            let turn = egui::emath::Rot2::from_angle(text.angle);
+            let middle = egui::vec2(text.galley.rect.center().x, text.galley.mesh_bounds.center().y);
+            (text.angle, text.pos + turn * middle)
+        };
+        for still in [false, true] {
+            let ctx = egui::Context::default();
+            crate::theme::install(&ctx);
+            crate::theme::follow_system(&ctx, "dark", still);
+            angle(&ctx, 0.0, None, true);
+            assert_eq!(angle(&ctx, 0.2, None, true).0, 0.0, "a refresh nobody asked for stays still");
+            angle(&ctx, 0.5, None, false);
+            angle(&ctx, 1.0, Some(true), false);
+            angle(&ctx, 1.01, Some(false), false);
+            let (quarter, middle) = angle(&ctx, 1.21, None, true);
+            let (later, same) = angle(&ctx, 2.01, None, true);
+            let (finishing, _) = angle(&ctx, 2.21, None, false);
+            let rest = angle(&ctx, 2.7, None, false).0;
+            assert_eq!(rest, 0.0);
+            if still {
+                assert_eq!((quarter, later, finishing), (0.0, 0.0, 0.0));
+            } else {
+                assert!((quarter - std::f32::consts::FRAC_PI_2).abs() < 0.01, "{quarter}");
+                assert!(later.abs() > 0.1 && finishing.abs() > 0.1, "{later} {finishing}");
+                assert!(middle.distance(same) < 0.6, "{middle:?} {same:?}");
+            }
+        }
+    }
 
     #[test]
     fn a_fold_mid_animation_takes_only_the_height_it_shows() {

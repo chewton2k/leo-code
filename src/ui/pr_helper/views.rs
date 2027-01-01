@@ -216,7 +216,7 @@ impl Detail {
             if rerunnable {
                 let running = self.rerun.is_some();
                 let button = quiet_button(icon::ARROWS_CLOCKWISE, if running { "Rerunning…" } else { "Rerun" });
-                if ui.add_enabled(!running, button).clicked() {
+                if reloading(ui, icon::ARROWS_CLOCKWISE, running, |ui| ui.add_enabled(!running, button)).clicked() {
                     let (cwd, pr, check_name) = (target.cwd.clone(), only.clone(), name.to_string());
                     self.rerun = Some((name.to_string(), spawn_job(ui.ctx(), move || github::rerun(&cwd, &pr, &check_name))));
                 }

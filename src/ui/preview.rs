@@ -292,17 +292,18 @@ impl Preview {
         let mut outside = false;
         (self.pick_button, self.draw_button) = (None, None);
         Frame::new().inner_margin(Margin { left: 16, right: 20, top: 0, bottom: 8 }).show(ui, |ui| {
+            let busy = self.view.as_ref().is_some_and(|view| view.loading());
             let button = |ui: &mut Ui, ready: bool, glyph, name: &str| {
                 let response = ui.add_enabled(ready, egui::Button::new(ico(glyph).color(p().muted)).frame(false)).on_hover_text(name);
                 response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, name));
-                response.clicked()
+                response
             };
             let ready = self.target.is_some();
             ui.horizontal(|ui| {
                 ui.set_min_height(32.0);
-                reload = button(ui, ready, icon::ARROW_CLOCKWISE, "Reload preview");
+                reload = reloading(ui, icon::ARROW_CLOCKWISE, busy, |ui| button(ui, ready, icon::ARROW_CLOCKWISE, "Reload preview")).clicked();
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    outside = button(ui, ready, icon::ARROW_SQUARE_OUT, "Open in browser");
+                    outside = button(ui, ready, icon::ARROW_SQUARE_OUT, "Open in browser").clicked();
                     let field = text_field(egui::TextEdit::singleline(&mut self.address))
                         .hint_text("localhost:3000 or an .html file")
                         .desired_width(ui.available_width());

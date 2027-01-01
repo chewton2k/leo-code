@@ -1091,18 +1091,10 @@ impl App {
                 (next.provider_order, next.auto_skip) = (usual, vec![]);
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if checks.is_some() {
-                    check_again = ui
-                        .add(egui::Button::new((ico(icon::ARROW_COUNTER_CLOCKWISE).size(13.0).color(p().muted), RichText::new("Check again").size(12.5).color(p().muted))).frame_when_inactive(false).corner_radius(8).min_size(egui::vec2(0.0, 28.0)))
-                        .on_hover_text("Re-check CLI versions and sign-in status")
-                        .clicked();
-                } else {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        loading_spinner(ui, 12.0);
-                        ui.label(RichText::new("Checking…").size(12.5).color(p().muted));
-                    });
-                }
+                let busy = checks.is_none();
+                let word = RichText::new(if busy { "Checking…" } else { "Check again" }).size(12.5).color(p().muted);
+                let button = egui::Button::new((ico(icon::ARROW_CLOCKWISE).size(13.0).color(p().muted), word)).frame_when_inactive(false).corner_radius(8).min_size(egui::vec2(0.0, 28.0));
+                check_again = turning(ui, icon::ARROW_CLOCKWISE, true, busy, |ui| ui.add_enabled(!busy, button)).on_hover_text("Re-check CLI versions and sign-in status").clicked();
             });
         });
         ui.add_space(8.0);

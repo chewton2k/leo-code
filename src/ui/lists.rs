@@ -437,7 +437,7 @@ impl App {
         ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), TOOL), Layout::right_to_left(Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             let idle = fetch.job.is_none();
-            refresh = ui.add_enabled_ui(idle, |ui| tool(ui, icon::ARROWS_CLOCKWISE, None, if idle { "Refresh" } else { "Refreshing" }, false)).inner.clicked();
+            refresh = reloading(ui, icon::ARROWS_CLOCKWISE, !idle, |ui| ui.add_enabled_ui(idle, |ui| tool(ui, icon::ARROWS_CLOCKWISE, None, if idle { "Refresh" } else { "Refreshing" }, false)).inner).clicked();
 
             let short = page.repo.as_deref().map_or("All", |name| name.rsplit('/').next().unwrap_or(name));
             let short = github::one_line(short, 18);

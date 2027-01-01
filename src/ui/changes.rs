@@ -1257,7 +1257,8 @@ impl App {
                         edit.request_focus();
                     }
                 }
-                let refresh = ui.add_enabled(self.editor.files_job.is_none(), egui::Button::new(ico(icon::ARROW_CLOCKWISE).color(p().muted)).frame(false));
+                let busy = self.editor.files_job.is_some();
+                let refresh = reloading(ui, icon::ARROW_CLOCKWISE, busy, |ui| ui.add_enabled(!busy, egui::Button::new(ico(icon::ARROW_CLOCKWISE).color(p().muted)).frame(false)));
                 if refresh.on_hover_text("Refresh file list").clicked() {
                     self.editor.search = None;
                     self.refresh_editor_files(ctx);
@@ -2651,7 +2652,7 @@ impl App {
             ui.horizontal(|ui| {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 3.0;
-                    let refresh = ui.add_enabled_ui(idle, |ui| toggle_button(ui, icon::ARROW_CLOCKWISE, "Refresh changes", "", false)).inner;
+                    let refresh = reloading(ui, icon::ARROW_CLOCKWISE, self.changes_job.is_some(), |ui| ui.add_enabled_ui(idle, |ui| toggle_button(ui, icon::ARROW_CLOCKWISE, "Refresh changes", "", false)).inner);
                     if refresh.clicked() {
                         self.refresh_changes(ui.ctx());
                     }

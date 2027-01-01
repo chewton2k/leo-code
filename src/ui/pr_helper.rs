@@ -95,6 +95,7 @@ struct Detail {
     pull: Option<Arc<PullInfo>>,
     loading: Option<Job<Result<PullInfo, String>>>,
     checked: Option<Instant>,
+    refreshing: bool,
     error: Option<String>,
     tab: DetailTab,
     open_files: HashMap<(usize, String), bool>,
@@ -869,7 +870,8 @@ impl Browser {
                 ui.add_space(8.0);
                 ui.label(RichText::new("This branch").font(medium(12.0)).color(p().muted));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    refresh = icon_button(ui, icon::ARROWS_CLOCKWISE, "Refresh pull requests", false, self.listing.is_none())
+                    let idle = self.listing.is_none();
+                    refresh = reloading(ui, icon::ARROWS_CLOCKWISE, !idle, |ui| icon_button(ui, icon::ARROWS_CLOCKWISE, "Refresh pull requests", false, idle))
                         .on_hover_text("Refresh")
                         .clicked();
                 });
@@ -1013,6 +1015,7 @@ impl Detail {
         }
         if let Some(result) = self.loading.as_ref().and_then(take) {
             self.loading = None;
+            self.refreshing = false;
             self.checked = Some(Instant::now());
             match result {
                 Ok(info) if self.url.as_ref().is_none_or(|url| url.eq_ignore_ascii_case(&info.pr.url)) => {
@@ -1245,6 +1248,9 @@ impl Detail {
                         }
                     }
                 });
+                if self.refreshing {
+                    turning(ui, icon::ARROW_CLOCKWISE, true, true, |ui| ui.add(egui::Label::new(ico(icon::ARROW_CLOCKWISE).size(14.0).color(p().muted)).selectable(false))).on_hover_text("Refreshing");
+                }
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                     let label = egui::Button::new((ico(icon::CARET_LEFT).size(14.0).color(p().muted), RichText::new(format!("{place} {number}")).size(12.5).color(p().muted).atom_shrink(true)))
                         .frame(false)
@@ -1258,6 +1264,7 @@ impl Detail {
         });
         match menu {
             Some(Menu::Refresh) => {
+                self.refreshing = true;
                 self.checked = None;
                 self.diff_head = None;
                 self.diff = None;

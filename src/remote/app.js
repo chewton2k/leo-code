@@ -7786,6 +7786,17 @@ function fmtJobElapsed(startedAt) {
   return mins === 0 ? `${hours} hr` : `${hours} hr ${mins} min`;
 }
 
+function refreshButton() {
+  const refresh = button("", "pr-pill-btn", async () => {
+    refresh.classList.add("is-turning");
+    refresh.disabled = true;
+    await Promise.all([poll(), new Promise((done) => setTimeout(done, 800))]);
+    refresh.classList.remove("is-turning");
+    refresh.disabled = false;
+  });
+  refresh.append(icon("refresh", "glyph"), el("span", "", "Refresh"));
+  return refresh;
+}
 function refreshJobClocks() {
   if (view.name !== "thread") return;
   for (const node of content.querySelectorAll(".job-elapsed[data-started]")) {
@@ -11117,9 +11128,7 @@ function showPulls(data) {
   draw(data, () => {
     const blocks = [];
     const actions = el("div", "pr-top-actions");
-    const refresh = button("", "pr-pill-btn", () => poll());
-    refresh.append(icon("refresh", "glyph"), el("span", "", "Refresh"));
-    actions.append(refresh);
+    actions.append(refreshButton());
     blocks.push(actions);
     const branch = data.branchUrl ? pulls.find((p) => p.url === data.branchUrl) : null;
     if (branch) {
@@ -11375,9 +11384,7 @@ function showPrDetail(data) {
       gh.append(icon("globe", "glyph"), el("span", "", "GitHub"));
       headActions.append(gh);
     }
-    const refresh = button("", "pr-pill-btn", () => poll());
-    refresh.append(icon("refresh", "glyph"), el("span", "", "Refresh"));
-    headActions.append(refresh);
+    headActions.append(refreshButton());
     hc.append(headActions);
     headCard.append(hc);
     blocks.push(headCard, pullChecks(pull));

@@ -272,7 +272,8 @@ impl App {
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     close = toggle_button(ui, icon::X, "Close Usage", "", false).clicked();
-                    if toggle_button(ui, icon::ARROW_CLOCKWISE, "Refresh usage", "", false).clicked() {
+                    let busy = self.spend.loading() || Provider::ALL.iter().any(|&provider| self.core.plan_fetching(provider) == Some(false));
+                    if reloading(ui, icon::ARROW_CLOCKWISE, busy, |ui| toggle_button(ui, icon::ARROW_CLOCKWISE, "Refresh usage", "", false)).clicked() {
                         self.spend.stale = true;
                         refresh = true;
                     }
