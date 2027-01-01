@@ -16,6 +16,7 @@ uuid = { version = "1", features = ["v4"] }
 rfd = { version = "0.15", default-features = false }
 tiny_http = "0.12"
 libc = "0.2"
+memmap2 = "0.9"
 rquickjs = "0.15"
 egui_commonmark = { version = "0.24", default-features = false }
 egui-phosphor = "0.13"

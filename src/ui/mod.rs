@@ -1709,7 +1709,10 @@ impl eframe::App for App {
         };
     }
 
-    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        if let Some(driver) = self.driver.as_mut().filter(|d| !d.done) {
+            driver.watch(frame.info().cpu_usage.unwrap_or_default());
+        }
         if ctx.input(|i| i.time_since_last_scroll()) < SCROLL_KEEPS_DRAWING {
             ctx.request_repaint();
         }

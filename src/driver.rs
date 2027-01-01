@@ -179,6 +179,7 @@ pub struct Driver {
     failures: usize,
     allows: usize,
     shot_requested: bool,
+    last_tick: Instant,
     pub done: bool,
 }
 
@@ -207,8 +208,20 @@ impl Driver {
             failures: 0,
             allows: 0,
             shot_requested: false,
+            last_tick: Instant::now(),
             done: false,
         })
+    }
+
+    pub fn watch(&mut self, frame: f32) {
+        let gap = std::mem::replace(&mut self.last_tick, Instant::now()).elapsed().as_secs_f64();
+        let said = match (frame, gap) {
+            (0.25.., _) => format!("SLOW frame: {frame:.2}s"),
+            (_, 2.0..) => format!("no frames for {gap:.1}s, {frame:.2}s of it drawing"),
+            _ => return,
+        };
+        let _ = writeln!(self.report, "| {} | {said} | | |", self.next + 1);
+        eprintln!("leo-driver: {said}");
     }
 
     fn read_labels(&self, ctx: &egui::Context) {

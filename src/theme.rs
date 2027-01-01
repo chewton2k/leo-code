@@ -542,6 +542,23 @@ static SYSTEM_TEXT: LazyLock<Option<[Vec<u8>; 2]>> = LazyLock::new(|| {
     Some([data.clone(), line_metrics(data, &TEXT_PROSE)])
 });
 
+const WORLD_FONTS: [(&str, &str, f32); 2] = [
+    ("hiragino", "/System/Library/Fonts/Hiragino Sans GB.ttc", 0.25),
+    ("arial-unicode", "/System/Library/Fonts/Supplemental/Arial Unicode.ttf", 0.0),
+];
+
+fn mapped(path: &'static str) -> Option<&'static [u8]> {
+    static MAPS: LazyLock<std::sync::Mutex<std::collections::HashMap<&str, &[u8]>>> = LazyLock::new(Default::default);
+    let mut maps = MAPS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(data) = maps.get(path) {
+        return Some(data);
+    }
+    let file = std::fs::File::open(path).ok()?;
+    let data: &[u8] = Box::leak(Box::new(unsafe { memmap2::Mmap::map(&file) }.ok()?));
+    maps.insert(path, data);
+    Some(data)
+}
+
 fn line_metrics(mut font: Vec<u8>, fields: &[(usize, i16)]) -> Vec<u8> {
     let read = |font: &[u8], at: usize, len: usize| font.get(at..at + len).map(|bytes| bytes.iter().fold(0usize, |n, &b| n << 8 | usize::from(b)));
     let hhea = (0..read(&font, 4, 2).unwrap_or(0))
@@ -588,6 +605,16 @@ pub fn install(ctx: &egui::Context) {
     if let Ok(data) = std::fs::read("/System/Library/Fonts/Apple Symbols.ttf") {
         fonts.font_data.insert("apple-symbols".into(), Arc::new(FontData::from_owned(data)));
         fonts.families.get_mut(&FontFamily::Proportional).unwrap().push("apple-symbols".into());
+    }
+    for (name, path, lower) in WORLD_FONTS {
+        if let Some(data) = mapped(path) {
+            let mut face = FontData::from_static(data);
+            face.tweak.y_offset_factor = lower;
+            fonts.font_data.insert(name.into(), Arc::new(face));
+            for faces in fonts.families.values_mut().filter(|faces| faces[0] != "leo-agent") {
+                faces.push(name.into());
+            }
+        }
     }
     fonts.families.get_mut(&FontFamily::Proportional).unwrap().push("phosphor".into());
     let system = SYSTEM_TEXT.as_ref();
@@ -739,6 +766,22 @@ mod tests {
         let changed: Vec<usize> = (0..font.len()).filter(|&i| font[i] != tall[i]).collect();
         assert!(!changed.is_empty() && changed.len() <= 4 && changed[changed.len() - 1] - changed[0] < 6, "{changed:?}");
         assert_eq!(super::line_metrics(b"not a font".to_vec(), &super::MONO_PROSE), b"not a font");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn text_in_other_scripts_has_its_letters() {
+        use eframe::egui;
+        let ctx = egui::Context::default();
+        super::install(&ctx);
+        ctx.run_ui(Default::default(), |_| {}).textures_delta.clear();
+        ctx.fonts_mut(|fonts| {
+            for font in [super::medium(14.0), super::strong(14.0), egui::FontId::proportional(14.0), egui::FontId::monospace(14.0), super::prose_code(14.0), egui::FontId::new(14.0, egui::FontFamily::Name("prose".into()))] {
+                for text in ["日本語", "汉字", "漢字", "한국어", "עברית", "العربية", "ไทย", "हिन्दी", "Ελληνικά", "Кириллица", "Tiếng Việt"] {
+                    assert!(text.chars().all(|c| fonts.has_glyph(&font, c)), "{text} in {font:?}");
+                }
+            }
+        });
     }
 
     #[test]
