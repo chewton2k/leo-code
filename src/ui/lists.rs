@@ -4,6 +4,7 @@ use crate::github::{self, Entry, Found, Listed, Shelf};
 use std::collections::BTreeSet;
 
 const EVERY: Duration = Duration::from_secs(60);
+const AFTER_FAILURE: Duration = Duration::from_secs(8);
 const WIDTH: f32 = 980.0;
 const SPLIT: f32 = 900.0;
 const WORDS: f32 = 640.0;
@@ -386,7 +387,8 @@ impl App {
         if fetch.job.is_some() || !(forced || ctx.input(|i| i.focused)) {
             return;
         }
-        let wait = fetch.at.filter(|_| !forced && fetch.projects == projects).map_or(Duration::ZERO, |at| EVERY.saturating_sub(at.elapsed()));
+        let every = if fetch.error.is_some() { AFTER_FAILURE } else { EVERY };
+        let wait = fetch.at.filter(|_| !forced && fetch.projects == projects).map_or(Duration::ZERO, |at| every.saturating_sub(at.elapsed()));
         if !wait.is_zero() {
             ctx.request_repaint_after(wait);
             return;
