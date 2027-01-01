@@ -91,7 +91,7 @@ fn shape(text: &str) -> Option<Shape> {
     (!out.headline.is_empty() && out.headline.chars().count() <= HEADLINE).then_some(out)
 }
 
-fn styled(text: &str, size: f32, ink: Color32, lead: Color32) -> LayoutJob {
+pub(in crate::ui) fn styled(text: &str, size: f32, ink: Color32, bolds: bool) -> LayoutJob {
     let mut job = LayoutJob::default();
     let balanced = text.matches('`').count() % 2 == 0;
     for (n, part) in text.split(|c| balanced && c == '`').enumerate() {
@@ -99,21 +99,21 @@ fn styled(text: &str, size: f32, ink: Color32, lead: Color32) -> LayoutJob {
             job.append(part, 0.0, TextFormat { background: p().code_bg, ..TextFormat::simple(mono(size - 1.0), p().text) });
             continue;
         }
-        let closed = part.matches("**").count() % 2 == 0;
+        let closed = bolds && part.matches("**").count() % 2 == 0;
         let mut rest = part;
         let mut bold = false;
         while let Some(at) = rest.find("**").filter(|_| closed) {
-            append(&mut job, &rest[..at], size, bold, ink, lead);
+            append(&mut job, &rest[..at], size, bold, ink);
             (rest, bold) = (&rest[at + 2..], !bold);
         }
-        append(&mut job, rest, size, bold, ink, lead);
+        append(&mut job, rest, size, bold, ink);
     }
     job
 }
 
-fn append(job: &mut LayoutJob, text: &str, size: f32, bold: bool, ink: Color32, lead: Color32) {
+fn append(job: &mut LayoutJob, text: &str, size: f32, bold: bool, ink: Color32) {
     if !text.is_empty() {
-        job.append(text, 0.0, if bold { TextFormat::simple(strong(size), lead) } else { TextFormat::simple(egui::FontId::proportional(size), ink) });
+        job.append(text, 0.0, if bold { TextFormat::simple(strong(size), p().text) } else { TextFormat::simple(egui::FontId::proportional(size), ink) });
     }
 }
 
@@ -140,7 +140,7 @@ pub(super) fn show(ui: &mut Ui, id: egui::Id, text: &str, files: &[FileChange]) 
     ui.vertical(|ui| {
         ui.set_width(ui.available_width());
         ui.spacing_mut().item_spacing.y = 6.0;
-        let mut head = styled(&shape.headline.replace("**", ""), 17.0, p().text, p().text);
+        let mut head = styled(&shape.headline.replace("**", ""), 17.0, p().text, true);
         for section in head.sections.iter_mut().filter(|s| s.format.font_id.family == egui::FontFamily::Proportional) {
             section.format.font_id = strong(17.0);
         }
@@ -155,7 +155,7 @@ pub(super) fn show(ui: &mut Ui, id: egui::Id, text: &str, files: &[FileChange]) 
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 2.0;
                     ui.label(RichText::new(label).size(12.0).color(p().faint));
-                    words(ui, styled(text, 13.0, ink, p().text));
+                    words(ui, styled(text, 13.0, ink, true));
                 });
             };
             if ui.available_width() >= 420.0 {
@@ -208,7 +208,7 @@ fn body(ui: &mut Ui, lines: &[Line], files: &[FileChange]) {
     for line in lines {
         let (indent, mark, text) = match line {
             Line::Text(text) => {
-                words(ui, styled(text, 13.0, p().muted, p().text));
+                words(ui, styled(text, 13.0, p().muted, true));
                 continue;
             }
             Line::Step(n, text) => {
@@ -236,7 +236,7 @@ fn body(ui: &mut Ui, lines: &[Line], files: &[FileChange]) {
             }
             ui.vertical(|ui| {
                 ui.set_width(ui.available_width());
-                words(ui, styled(text, 13.0, p().muted, p().text));
+                words(ui, styled(text, 13.0, p().muted, true));
             });
         });
     }
@@ -271,7 +271,8 @@ mod tests {
         assert_eq!(shape("Use this:\n```\nlet a;\n```"), None);
         assert_eq!(shape(&"long ".repeat(60)), None);
         assert_eq!(shape("Yes.\nBefore: only one side").unwrap().parts[0].1, [Line::Text("Before: only one side".into())]);
-        assert_eq!(styled("a **b** `c**`", 13.0, p().muted, p().text).text, "a b c**");
-        assert_eq!(styled("odd ** and `", 13.0, p().muted, p().text).text, "odd ** and `");
+        assert_eq!(styled("a **b** `c**`", 13.0, p().muted, true).text, "a b c**");
+        assert_eq!(styled("f(**a) and `b`", 13.0, p().muted, false).text, "f(**a) and b");
+        assert_eq!(styled("odd ** and `", 13.0, p().muted, true).text, "odd ** and `");
     }
 }

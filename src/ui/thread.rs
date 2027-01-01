@@ -2729,7 +2729,7 @@ impl App {
     fn review_card(&mut self, ui: &mut Ui, t: &Thread, item: &Item, by: Provider, state: Reviewed) {
         let running = state == Reviewed::Running && self.core.reviewing(&item.id);
         let data = item.review();
-        let (bugs, risks, notes) = data.counts();
+        let counts = data.counts();
         let (file_count, added, removed) = data.totals();
         let edge = if state == Reviewed::Failed {
             Stroke::new(1.0, p().bad.gamma_multiply(0.32))
@@ -2759,13 +2759,13 @@ impl App {
                             Reviewed::Running => chip(ui, "stopped", p().muted, p().tint),
                             Reviewed::Failed => chip(ui, "failed", p().bad, p().bad.gamma_multiply(0.12)),
                             Reviewed::Found(0) => chip(ui, "no issues", p().good, p().good.gamma_multiply(0.12)),
-                            Reviewed::Found(_) if bugs + risks + notes == 0 => {
+                            Reviewed::Found(_) if data.comments.is_empty() => {
                                 chip(ui, "no issues", p().good, p().good.gamma_multiply(0.12));
                             }
                             Reviewed::Found(_) => {
-                                if notes > 0 { review::severity_count_chip(ui, crate::core::Severity::Note, notes); }
-                                if risks > 0 { review::severity_count_chip(ui, crate::core::Severity::Risk, risks); }
-                                if bugs > 0 { review::severity_count_chip(ui, crate::core::Severity::Bug, bugs); }
+                                for (severity, n) in crate::core::Severity::ALL.into_iter().zip(counts).rev().filter(|&(_, n)| n > 0) {
+                                    review::severity_count_chip(ui, severity, n);
+                                }
                             }
                         }
                         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
@@ -2792,7 +2792,7 @@ impl App {
                     Reviewed::Found(_) => {
                         if !data.summary.is_empty() {
                             data.summary.clone()
-                        } else if bugs + risks + notes == 0 {
+                        } else if data.comments.is_empty() {
                             "All flagged findings were dismissed.".into()
                         } else if let Some(first) = data.comments.first() {
                             if !first.title.is_empty() { first.title.clone() } else { first.note.clone() }
@@ -2802,7 +2802,7 @@ impl App {
                     }
                 };
                 if !summary_line.is_empty() {
-                    ui.add(egui::Label::new(RichText::new(summary_line).size(12.5).color(p().muted)).wrap());
+                    ui.add(egui::Label::new(pr_helper::answer::styled(&summary_line, 12.5, p().muted, false)).wrap());
                 }
                 ui.horizontal(|ui| {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {

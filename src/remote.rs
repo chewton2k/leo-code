@@ -2158,8 +2158,8 @@ fn item(provider: Provider, i: &Item) -> Value {
         Kind::Review { by, state } => {
             let data = i.review();
             let (file_count, added, removed) = data.totals();
-            let (bugs, risks, notes) = data.counts();
             let first = data.comments.first();
+            let [critical, high, medium, low] = data.counts();
             let error = if *state == Reviewed::Failed {
                 truncate(i.detail.lines().next().unwrap_or_default().trim(), 400)
             } else {
@@ -2173,9 +2173,10 @@ fn item(provider: Provider, i: &Item) -> Value {
                 "files": file_count,
                 "added": added,
                 "removed": removed,
-                "bugs": bugs,
-                "risks": risks,
-                "notes": notes,
+                "severities": [critical, high, medium, low],
+                "bugs": critical + high,
+                "risks": medium,
+                "notes": low,
                 "comments": data.comments.len(),
                 "firstTitle": first.map_or("", |f| f.title.as_str()),
                 "firstNote": first.map_or("", |f| f.note.as_str()),
@@ -2500,7 +2501,7 @@ fn clean_rel_path(raw: &str) -> Result<PathBuf, (u16, String)> {
     Ok(out)
 }
 
-fn is_secret_name(name: &str) -> bool {
+pub(crate) fn is_secret_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     if lower == ".git"
         || lower.starts_with(".env")
@@ -3885,14 +3886,6 @@ fn pr_action_key(action: crate::core::pr_helper::Action) -> &'static str {
     }
 }
 
-fn pr_severity_key(severity: crate::core::pr_helper::Severity) -> &'static str {
-    match severity {
-        crate::core::pr_helper::Severity::Bug => "bug",
-        crate::core::pr_helper::Severity::Risk => "risk",
-        crate::core::pr_helper::Severity::Note => "note",
-    }
-}
-
 fn pr_delta_key(delta: crate::core::pr_helper::Delta) -> &'static str {
     match delta {
         crate::core::pr_helper::Delta::Plain => "plain",
@@ -4030,7 +4023,7 @@ fn pr_detail_json(core: &Arc<Core>, remote: &Remote, id: &str, query: &str) -> R
                     let lines: Vec<Value> = issue.lines.iter().map(|(n, text)| json!([n, text])).collect();
                     let extra_issue = extra.and_then(|e| e.issues.get(i));
                     json!({
-                        "severity": pr_severity_key(issue.severity),
+                        "severity": issue.severity,
                         "file": issue.file,
                         "line": issue.line,
                         "deleted": issue.deleted,
@@ -4049,7 +4042,7 @@ fn pr_detail_json(core: &Arc<Core>, remote: &Remote, id: &str, query: &str) -> R
                 .iter()
                 .map(|issue| {
                     json!({
-                        "severity": pr_severity_key(issue.severity),
+                        "severity": issue.severity,
                         "file": issue.file,
                         "line": issue.line,
                         "deleted": issue.deleted,
@@ -7848,7 +7841,7 @@ mod tests {
                 new_side: true,
                 text: "if ok { return; }".into(),
                 note: "Condition is inverted.".into(),
-                severity: crate::core::Severity::Bug,
+                severity: crate::core::Severity::High,
                 title: "Inverted check".into(),
                 suggestion: Some("if !ok { return; }".into()),
             }],
@@ -7870,7 +7863,7 @@ mod tests {
         assert_eq!(got["byLabel"], json!("Codex"));
         assert_eq!(got["data"]["summary"], json!("Found one bug."));
         assert_eq!(got["data"]["files"][0]["lines"].as_array().unwrap().len(), 4);
-        assert_eq!(got["data"]["comments"][0]["severity"], json!("bug"));
+        assert_eq!(got["data"]["comments"][0]["severity"], json!("high"));
         assert_eq!(got["data"]["comments"][0]["suggestion"], json!("if !ok { return; }"));
 
         let transcript = r.read();
@@ -7879,9 +7872,8 @@ mod tests {
         assert_eq!(card["review"]["files"], json!(1));
         assert_eq!(card["review"]["added"], json!(1));
         assert_eq!(card["review"]["removed"], json!(1));
-        assert_eq!(card["review"]["bugs"], json!(1));
-        assert_eq!(card["review"]["risks"], json!(0));
-        assert_eq!(card["review"]["notes"], json!(0));
+        assert_eq!(card["review"]["severities"], json!([0, 1, 0, 0]));
+        assert_eq!([&card["review"]["bugs"], &card["review"]["risks"], &card["review"]["notes"]], [&json!(1), &json!(0), &json!(0)]);
 
         assert_eq!(r.request("GET", &format!("/api/threads/{}/review/missing", r.id), &look, "").0, 404);
 
@@ -8969,7 +8961,7 @@ mod tests {
             question: String::new(),
             text: "1. a.rs:8 bug".into(),
             issues: vec![crate::core::pr_helper::Issue {
-                severity: crate::core::pr_helper::Severity::Bug,
+                severity: crate::core::pr_helper::Severity::High,
                 file: "a.rs".into(),
                 line: 8,
                 comment: "Fix nil check".into(),
@@ -9083,7 +9075,7 @@ mod tests {
                 text: "1. app.txt:2 bug".into(),
                 issues: vec![
                     crate::core::pr_helper::Issue {
-                        severity: crate::core::pr_helper::Severity::Bug,
+                        severity: crate::core::pr_helper::Severity::High,
                         file: "app.txt".into(),
                         line: 2,
                         comment: "Check edge case".into(),
@@ -9094,7 +9086,7 @@ mod tests {
                         moved_from: None,
                     },
                     crate::core::pr_helper::Issue {
-                        severity: crate::core::pr_helper::Severity::Note,
+                        severity: crate::core::pr_helper::Severity::Low,
                         file: "app.txt".into(),
                         line: 3,
                         comment: "Minor note".into(),
@@ -9141,7 +9133,7 @@ mod tests {
                 question: String::new(),
                 text: "1. app.txt:2 old".into(),
                 issues: vec![crate::core::pr_helper::Issue {
-                    severity: crate::core::pr_helper::Severity::Risk,
+                    severity: crate::core::pr_helper::Severity::Medium,
                     file: "app.txt".into(),
                     line: 2,
                     comment: "Legacy review finding".into(),

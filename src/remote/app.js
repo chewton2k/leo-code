@@ -6571,10 +6571,15 @@ function reviewPlural(n) {
   return n === 1 ? "" : "s";
 }
 
+const SEVERITIES = ["critical", "high", "medium", "low"];
+
 function reviewSeverityMeta(severity) {
-  if (severity === "bug") return ["Bug", "Bugs", "is-bug"];
-  if (severity === "note") return ["Note", "Notes", "is-note"];
-  return ["Risk", "Risks", "is-risk"];
+  const key = SEVERITIES.includes(severity) ? severity : "medium";
+  return [key[0].toUpperCase() + key.slice(1), "is-" + key];
+}
+
+function reviewSeverityCounts(comments) {
+  return SEVERITIES.map((key) => comments.filter((c) => c.severity === key).length);
 }
 
 function reviewChip(label, cls, pulse) {
@@ -6584,14 +6589,11 @@ function reviewChip(label, cls, pulse) {
   return chip;
 }
 
-function reviewSeverityChips(bugs, risks, notes) {
+function reviewSeverityChips(counts) {
   const wrap = el("div", "rv-chips");
-  for (const [sev, count] of [["bug", bugs], ["risk", risks], ["note", notes]]) {
-    if (count > 0) {
-      const [one, many, cls] = reviewSeverityMeta(sev);
-      wrap.append(reviewChip(`${count} ${count === 1 ? one : many}`, cls));
-    }
-  }
+  SEVERITIES.forEach((key, at) => {
+    if (counts[at] > 0) wrap.append(reviewChip(`${counts[at]} ${key}`, "is-" + key));
+  });
   return wrap;
 }
 
@@ -6605,9 +6607,7 @@ function reviewCard(item) {
   const isFailed = state === "Failed";
   const isFound = state && typeof state === "object" && state.Found !== undefined;
   const foundCount = isFound ? Number(state.Found) || 0 : 0;
-  const bugs = Number(r.bugs) || 0;
-  const risks = Number(r.risks) || 0;
-  const notes = Number(r.notes) || 0;
+  const counts = Array.isArray(r.severities) ? r.severities : [0, r.bugs || 0, r.risks || 0, r.notes || 0];
   const fileCount = Number(r.files) || 0;
   const added = Number(r.added) || 0;
   const removed = Number(r.removed) || 0;
@@ -6625,8 +6625,8 @@ function reviewCard(item) {
   if (isRunning) statusNode = reviewChip("running", "is-busy", true);
   else if (isStopped) statusNode = reviewChip("stopped", "is-quiet");
   else if (isFailed) statusNode = reviewChip("failed", "is-bad");
-  else if (foundCount === 0 || bugs + risks + notes === 0) statusNode = reviewChip("no issues", "is-good");
-  else statusNode = reviewSeverityChips(bugs, risks, notes);
+  else if (foundCount === 0 || !counts.some((n) => n > 0)) statusNode = reviewChip("no issues", "is-good");
+  else statusNode = reviewSeverityChips(counts);
   head.append(title, statusNode);
   card.append(head);
 
@@ -6641,10 +6641,10 @@ function reviewCard(item) {
     summaryText = r.summary || "No issues found in the reviewed changes.";
   } else if (isFound) {
     if (r.summary) summaryText = r.summary;
-    else if (bugs + risks + notes === 0) summaryText = "All flagged findings were dismissed.";
+    else if (!counts.some((n) => n > 0)) summaryText = "All flagged findings were dismissed.";
     else summaryText = r.firstTitle || r.firstNote || "";
   }
-  if (summaryText) card.append(el("p", "rv-card-summary", summaryText));
+  if (summaryText) card.append(ticked(el("p", "rv-card-summary"), summaryText));
 
   const foot = el("div", "rv-card-foot");
   let metaText = `${byLabel} · read only`;
@@ -9904,7 +9904,7 @@ function effectiveReviewFiles(rev) {
 }
 
 function reviewFileOpenDefault(file, fileComments, isFirst, hasAnyPrimary) {
-  if (fileComments.some((c) => c.severity !== "note")) return true;
+  if (fileComments.some((c) => c.severity !== "low")) return true;
   if (!hasAnyPrimary && isFirst && file.lines.length > 0) return true;
   return false;
 }
@@ -9912,6 +9912,19 @@ function reviewFileOpenDefault(file, fileComments, isFirst, hasAnyPrimary) {
 function reviewLineMatches(c, pair) {
   const target = c.new_side ? (Number(pair[1]) || 0) : (Number(pair[0]) || 0);
   return target > 0 && Number(c.line) === target;
+}
+
+function ticked(node, text) {
+  const parts = String(text).split("`");
+  if (parts.length % 2 === 0) node.append(text);
+  else node.append(...parts.map((part, n) => (n % 2 ? el("code", "", part) : part)));
+  return node;
+}
+
+function flushLeft(code) {
+  const lines = String(code).split("\n");
+  const common = Math.min(...lines.filter((l) => l.trim()).map((l) => l.match(/^[ \t]*/)[0].length));
+  return Number.isFinite(common) ? lines.map((l) => l.slice(common)) : lines;
 }
 
 function reviewSuggestionBox(beforeText, afterText) {
@@ -9929,13 +9942,13 @@ function reviewSuggestionBox(beforeText, afterText) {
 
   const code = el("div", "rv-code-scroll rv-sugg-code");
   if (beforeText) {
-    for (const line of String(beforeText).split("\n")) {
+    for (const line of flushLeft(beforeText)) {
       const row = el("div", "rv-sugg-line is-del");
       row.append(el("span", "rv-sugg-sign", "\u2212"), el("span", "rv-sugg-text", line));
       code.append(row);
     }
   }
-  for (const line of String(afterText).split("\n")) {
+  for (const line of flushLeft(afterText)) {
     const row = el("div", "rv-sugg-line is-add");
     row.append(el("span", "rv-sugg-sign", "+"), el("span", "rv-sugg-text", line));
     code.append(row);
@@ -9984,7 +9997,7 @@ function reviewDelta(f) {
 
 function reviewFindingCard(by, f, opts) {
   const isSent = Boolean(opts.isSent);
-  const [sevLabel, , sevCls] = reviewSeverityMeta(f.severity);
+  const [sevLabel, sevCls] = reviewSeverityMeta(f.severity);
   const card = el("div", "rv-finding " + (isSent ? "is-sent" : sevCls));
 
   const head = el("div", "rv-finding-head");
@@ -10000,8 +10013,8 @@ function reviewFindingCard(by, f, opts) {
   card.append(head);
   if (f.title) card.append(el("h4", "rv-finding-title", f.title));
 
-  if (f.note) card.append(el("p", "rv-finding-note", f.note));
-  if (f.suggestion) card.append(reviewSuggestionBox(f.text || "", f.suggestion));
+  if (f.note) card.append(ticked(el("p", "rv-finding-note"), f.note));
+  if (f.suggestion) card.append(reviewSuggestionBox(f.new_side === false ? "" : f.text || "", f.suggestion));
 
   if (opts.canFix || opts.canAsk || opts.canDismiss) {
     const actions = el("div", "rv-actions");
@@ -10052,7 +10065,7 @@ function reviewDiffRows(body, file, findings, isSent, renderFinding) {
       "div",
       "rv-diff-line"
         + (isHunk ? " is-hunk" : isAdd ? " is-add" : isDel ? " is-del" : "")
-        + (stripe ? " has-" + (stripe.severity === "bug" ? "bug" : stripe.severity === "note" ? "note" : "risk") : ""),
+        + (stripe ? " has-finding " + reviewSeverityMeta(stripe.severity)[1] : ""),
     );
     if (!isHunk) {
       row.append(el("span", "rv-num", oldN > 0 ? String(oldN) : ""), el("span", "rv-num", newN > 0 ? String(newN) : ""));
@@ -10078,8 +10091,8 @@ function reviewDiffRows(body, file, findings, isSent, renderFinding) {
 }
 
 function reviewFileCard(by, file, fileComments, opts) {
-  const primary = fileComments.filter((c) => c.severity !== "note");
-  const notes = fileComments.filter((c) => c.severity === "note");
+  const primary = fileComments.filter((c) => c.severity !== "low");
+  const notes = fileComments.filter((c) => c.severity === "low");
   const open = Boolean(opts.open);
   const notesOpen = Boolean(opts.notesOpen);
   const wrap = el("section", "card rv-file-card");
@@ -10114,7 +10127,7 @@ function reviewFileCard(by, file, fileComments, opts) {
     const nLeft = el("div", "rv-notes-left");
     nLeft.append(
       icon("chevronDown", "rv-caret fold-turn" + (notesOpen ? " is-open" : "")),
-      reviewChip(String(notes.length), "is-note"),
+      reviewChip(String(notes.length), "is-low"),
       el("span", "rv-notes-label", `Low-priority note${reviewPlural(notes.length)}`),
     );
     toggle.append(nLeft, el("span", "rv-notes-action", notesOpen ? "Hide" : "Show"));
@@ -10133,14 +10146,7 @@ function reviewFileCard(by, file, fileComments, opts) {
 function reviewSummaryCard(opts) {
   const comments = opts.comments;
   const files = opts.files;
-  let bugs = 0;
-  let risks = 0;
-  let notes = 0;
-  for (const c of comments) {
-    if (c.severity === "bug") bugs += 1;
-    else if (c.severity === "note") notes += 1;
-    else risks += 1;
-  }
+  const counts = reviewSeverityCounts(comments);
   const added = files.reduce((sum, f) => sum + f.added, 0);
   const removed = files.reduce((sum, f) => sum + f.removed, 0);
   const summary = el("section", "card rv-summary");
@@ -10157,11 +10163,11 @@ function reviewSummaryCard(opts) {
     badgeIcon = "okCircle";
     badgeCls = "is-good";
     verdictText = "No issues found";
-  } else if (bugs > 0) {
+  } else if (counts[0] + counts[1] > 0) {
     badgeIcon = "badCircle";
     badgeCls = "is-bad";
     verdictText = "Needs attention";
-  } else if (risks > 0) {
+  } else if (counts[2] > 0) {
     badgeIcon = "warning";
     badgeCls = "is-warn";
     verdictText = "Worth a look";
@@ -10174,8 +10180,8 @@ function reviewSummaryCard(opts) {
   badge.append(icon(badgeIcon, "rv-badge-ico"));
   verdict.append(badge, el("h3", "rv-verdict-title", verdictText));
   top.append(verdict);
-  if (bugs + risks + notes > 0) {
-    top.append(reviewSeverityChips(bugs, risks, notes));
+  if (comments.length > 0) {
+    top.append(reviewSeverityChips(counts));
   }
   summary.append(top);
 
@@ -10189,8 +10195,8 @@ function reviewSummaryCard(opts) {
 
   const bodyText = opts.summaryText
     ? String(opts.summaryText)
-    : (bugs + risks + notes === 0 && opts.foundCount !== 0 ? "All flagged findings are dismissed." : "");
-  if (bodyText) summary.append(el("p", "rv-summary-text", bodyText));
+    : (comments.length === 0 && opts.foundCount !== 0 ? "All flagged findings are dismissed." : "");
+  if (bodyText) summary.append(ticked(el("p", "rv-summary-text"), bodyText));
 
   if (files.length > 0) {
     const fileList = el("div", "rv-file-list");
@@ -10214,7 +10220,7 @@ function reviewSummaryCard(opts) {
         dots.append(icon("check", "rv-check-ok"));
       } else {
         for (const c of fComments.slice(0, 4)) {
-          dots.append(el("span", "rv-dot " + (c.severity === "bug" ? "is-bug" : c.severity === "note" ? "is-note" : "is-risk")));
+          dots.append(el("span", "rv-dot " + reviewSeverityMeta(c.severity)[1]));
         }
       }
       side.append(dots);
@@ -10248,7 +10254,7 @@ function reviewFixedCard(fixed, open, onToggle) {
       fLeft.append(reviewChip("Fixed", "is-good"), el("span", "rv-file-path", `${item.file}:${item.line}`));
       head.append(fLeft, el("span", "rv-line-no", `L${Number(item.line) || 0}`));
       card.append(head);
-      if (item.comment) card.append(el("p", "rv-finding-note", item.comment));
+      if (item.comment) card.append(ticked(el("p", "rv-finding-note"), item.comment));
       box.append(card);
     }
     body.append(box);
@@ -10258,11 +10264,11 @@ function reviewFixedCard(fixed, open, onToggle) {
 }
 
 function reviewFlatFinding(f, opts) {
-  const [label, , sevCls] = reviewSeverityMeta(f.severity);
+  const [label, sevCls] = reviewSeverityMeta(f.severity);
   const done = opts.isSent && !opts.fixing;
   const row = el("div", "rv-flat " + (done ? "is-good" : sevCls));
   const head = el("div", "rv-flat-head");
-  head.append(el("h4", "", f.title || f.note || ""));
+  head.append(ticked(el("h4"), f.title || f.note || ""));
   const delta = !opts.isSent && reviewDelta(f);
   if (delta) {
     const tag = el("span", "rv-tone " + delta[1], delta[0]);
@@ -10271,9 +10277,9 @@ function reviewFlatFinding(f, opts) {
   }
   head.append(el("span", "rv-tone " + sevCls, label));
   row.append(head);
-  if (f.title && f.note) row.append(el("p", "", f.note));
+  if (f.title && f.note) row.append(ticked(el("p"), f.note));
   row.append(el("span", "rv-flat-place", `${f.path}:${Number(f.line) || 0}`));
-  if (f.suggestion) row.append(reviewSuggestionBox(f.text || "", f.suggestion));
+  if (f.suggestion) row.append(reviewSuggestionBox(f.new_side === false ? "" : f.text || "", f.suggestion));
 
   if (opts.isSent || opts.canFix || opts.canAsk) {
     const actions = el("div", "rv-flat-actions");
@@ -10317,7 +10323,7 @@ function reviewFlatFile(file, comments, opts) {
     const dots = el("span", "rv-dots");
     if (comments.length === 0) dots.append(icon("check", "rv-check-ok"));
     for (const c of comments.slice(0, 4)) {
-      dots.append(el("span", "rv-dot " + (c.severity === "bug" ? "is-bug" : c.severity === "note" ? "is-note" : "is-risk")));
+      dots.append(el("span", "rv-dot " + reviewSeverityMeta(c.severity)[1]));
     }
     head.append(dots);
   }
@@ -10329,10 +10335,10 @@ function reviewFlatFile(file, comments, opts) {
   wrap.append(head);
   if (open) {
     const body = el("div", "rv-flat-code");
-    reviewDiffRows(body, file, comments.filter((c) => opts.notesOpen || c.severity !== "note"), opts.isSent, (c) => {
-      const [label, , sevCls] = reviewSeverityMeta(c.severity);
+    reviewDiffRows(body, file, comments.filter((c) => opts.notesOpen || c.severity !== "low"), opts.isSent, (c) => {
+      const [label, sevCls] = reviewSeverityMeta(c.severity);
       const mark = el("div", "rv-flat rv-flat-mark " + (opts.isSent(c) ? "is-good" : sevCls));
-      mark.append(el("span", "", c.title || c.note || ""), el("span", "rv-tone " + sevCls, label));
+      mark.append(ticked(el("span"), c.title || c.note || ""), el("span", "rv-tone " + sevCls, label));
       return mark;
     });
     wrap.append(body);
@@ -10371,7 +10377,7 @@ function showReview(data) {
   subtitle(data.threadTitle || "");
 
   const revObj = data.data || {};
-  const rank = (c) => (c.severity === "bug" ? 0 : c.severity === "note" ? 2 : 1);
+  const rank = (c) => SEVERITIES.indexOf(c.severity);
   const comments = (Array.isArray(revObj.comments) ? revObj.comments : []).slice().sort((a, b) => rank(a) - rank(b));
   const files = effectiveReviewFiles(revObj);
   const locked = Boolean(data.archived || data.closed);
@@ -10379,7 +10385,7 @@ function showReview(data) {
   const canAct = canAsk && !data.walled;
   const told = new Set((revObj.comments || []).filter((_, i) => data.sent?.[i]).map(reviewFindingKey));
   const isSent = (c) => reviewSent.has(reviewFindingKey(c)) || told.has(reviewFindingKey(c));
-  const open = comments.filter((c) => c.severity !== "note" && !isSent(c));
+  const open = comments.filter((c) => c.severity !== "low" && !isSent(c));
   const fixing = Boolean(data.busy) && comments.some(isSent);
   reviewLastRunning = isRunning || fixing;
   syncReviewBar(data, canAct ? open : [], canAct && fixing);
@@ -10404,7 +10410,7 @@ function showReview(data) {
     verdict = "Fixing";
     sentence = "You can close the phone. It keeps going on your Mac.";
   } else if (open.length > 0) {
-    mark = ["alertCircle", open.some((c) => c.severity === "bug") ? "is-bad" : "is-warn"];
+    mark = ["alertCircle", open.some((c) => c.severity === "critical" || c.severity === "high") ? "is-bad" : "is-warn"];
     verdict = `${open.length} to fix`;
     sentence ||= open.length === 1 ? "Fix this before merging." : open.length === 2 ? "Fix both before merging." : "Fix these before merging.";
   } else if (comments.some(isSent)) {
@@ -10429,7 +10435,7 @@ function showReview(data) {
     requestAnimationFrame(() => message.focus());
   };
 
-  const notes = comments.filter((c) => c.severity === "note");
+  const notes = comments.filter((c) => c.severity === "low");
   const finding = (c) => reviewFlatFinding(c, {
     isSent: isSent(c),
     fixing: fixing && isSent(c),
@@ -10452,8 +10458,8 @@ function showReview(data) {
       el("span", "rv-flat-by", byName),
     );
     page.append(head);
-    if (sentence) page.append(el("p", "rv-flat-sentence", sentence));
-    page.append(...comments.filter((c) => c.severity !== "note").map(finding));
+    if (sentence) page.append(ticked(el("p", "rv-flat-sentence"), sentence));
+    page.append(...comments.filter((c) => c.severity !== "low").map(finding));
     if (notes.length > 0) {
       const toggle = button("", "rv-flat-notes", () => {
         reviewNotesOpen = !reviewNotesOpen;
@@ -10917,6 +10923,7 @@ function showPrDetail(data) {
     for (let i = answers.length - 1; i >= 0; i -= 1) {
       const ans = answers[i];
       if (ans.action === "review") {
+        if (ans.stale && ans !== latestReview) continue;
         const sec = el("section", "block pr-review-block");
         if (ans.stale) {
           const card = el("div", "card rv-summary pr-stale-card");
@@ -10928,14 +10935,6 @@ function showPrDetail(data) {
           top.append(verdict, reviewChip("Outdated", "is-warn"));
           card.append(top);
           card.append(el("p", "rv-summary-text", "Re-review to update findings for the latest commit."));
-          if (ans !== latestReview) {
-            const foot = el("div", "rv-actions");
-            const reBtn = button("", "rv-pill is-fix", () => startPrAction("review", ""));
-            reBtn.disabled = busy || !canSend || !allowed.length;
-            reBtn.append(icon("refresh", "rv-btn-ico"), el("span", "", "Re-review"));
-            foot.append(reBtn);
-            card.append(foot);
-          }
           sec.append(card);
           blocks.push(sec);
           continue;
@@ -10963,7 +10962,7 @@ function showPrDetail(data) {
             new_side: !it.deleted,
             text: String(it.codeLine || ""),
             note: String(it.comment || ""),
-            severity: it.severity || "risk",
+            severity: it.severity || "medium",
             title: String(it.title || ""),
             suggestion: it.suggestion || null,
             delta: it.delta || "plain",
@@ -10994,7 +10993,7 @@ function showPrDetail(data) {
           },
         }));
         if (files.length > 0) {
-          const hasAnyPrimary = comments.some((c) => c.severity !== "note");
+          const hasAnyPrimary = comments.some((c) => c.severity !== "low");
           files.forEach((f, idx) => {
             const fComments = comments.filter((c) => c.path === f.path);
             if (f.lines.length === 0 && fComments.length === 0) return;

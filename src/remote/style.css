@@ -23,6 +23,7 @@
   --good-bg: rgba(26, 127, 55, 0.1);
   --bad: #cf222e;
   --warn: #9a6700;
+  --orange: #bc4c00;
   --running: #0969da;
   --warn-bg: #fbf3df;
   --bad-bg: #fdebec;
@@ -87,6 +88,7 @@
     --good-bg: rgba(63, 185, 80, 0.14);
     --bad: #f85149;
     --warn: #e3b341;
+    --orange: #f0883e;
     --running: #58a6ff;
     --warn-bg: rgba(227, 179, 65, 0.12);
     --bad-bg: rgba(248, 81, 73, 0.13);
@@ -7186,19 +7188,24 @@ main.terminal.is-kb .term-tools {
   white-space: nowrap;
 }
 
-.rv-chip.is-bug,
+.rv-chip.is-critical,
 .rv-chip.is-bad {
   color: var(--bad);
   background: var(--bad-bg);
 }
 
-.rv-chip.is-risk,
+.rv-chip.is-high {
+  color: var(--orange);
+  background: color-mix(in srgb, var(--orange) 12%, transparent);
+}
+
+.rv-chip.is-medium,
 .rv-chip.is-warn {
   color: var(--warn);
   background: var(--warn-bg);
 }
 
-.rv-chip.is-note {
+.rv-chip.is-low {
   color: var(--link);
   background: color-mix(in srgb, var(--link) 12%, transparent);
 }
@@ -7444,15 +7451,19 @@ main.terminal.is-kb .term-tools {
   border-radius: 999px;
 }
 
-.rv-dot.is-bug {
+.rv-dot.is-critical {
   background: var(--bad);
 }
 
-.rv-dot.is-risk {
+.rv-dot.is-high {
+  background: var(--orange);
+}
+
+.rv-dot.is-medium {
   background: var(--warn);
 }
 
-.rv-dot.is-note {
+.rv-dot.is-low {
   background: var(--link);
 }
 
@@ -7559,15 +7570,19 @@ main.terminal.is-kb .term-tools {
   background: var(--bad-bg);
 }
 
-.rv-diff-line.has-bug {
-  border-left-color: var(--bad);
-}
-
-.rv-diff-line.has-risk {
+.rv-diff-line.has-finding {
   border-left-color: var(--warn);
 }
 
-.rv-diff-line.has-note {
+.rv-diff-line.is-critical {
+  border-left-color: var(--bad);
+}
+
+.rv-diff-line.is-high {
+  border-left-color: var(--orange);
+}
+
+.rv-diff-line.is-low {
   border-left-color: var(--link);
 }
 
@@ -7619,11 +7634,15 @@ main.terminal.is-kb .term-tools {
   background: var(--warn);
 }
 
-.rv-finding.is-bug::before {
+.rv-finding.is-critical::before {
   background: var(--bad);
 }
 
-.rv-finding.is-note::before {
+.rv-finding.is-high::before {
+  background: var(--orange);
+}
+
+.rv-finding.is-low::before {
   background: var(--link);
 }
 
@@ -7827,14 +7846,19 @@ main[data-screen="review"] {
   --tone: var(--warn);
 }
 
-.rv-flat.is-bug,
-.rv-tone.is-bug,
+.rv-flat.is-critical,
+.rv-tone.is-critical,
 .rv-tone.is-bad {
   --tone: var(--bad);
 }
 
-.rv-flat.is-note,
-.rv-tone.is-note {
+.rv-flat.is-high,
+.rv-tone.is-high {
+  --tone: var(--orange);
+}
+
+.rv-flat.is-low,
+.rv-tone.is-low {
   --tone: var(--link);
 }
 

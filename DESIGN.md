@@ -14,7 +14,7 @@ The goal: a developer tool that a first-time user understands at a glance. Calm,
 ## Color
 
 - Monotone: black, white and grays. Never a blue or warm tint.
-- Color only carries meaning. Blue (`running`) is work in progress, amber (`warn`) needs you, checks are `orange` while running and then `good` or `bad`, and `merged` and `link` mark those states. Provider colors only identify a provider in data.
+- Color only carries meaning. Blue (`running`) is work in progress, amber (`warn`) needs you, checks are `orange` while running and then `good` or `bad`, review findings go `bad`, `orange`, `warn`, `link` from critical to low, and `merged` and `link` mark those states. Provider colors only identify a provider in data.
 - Color should guide the eye quietly. If everything pops, nothing does.
 - All values come from `src/theme.rs`.
 

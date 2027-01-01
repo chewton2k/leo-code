@@ -1525,7 +1525,7 @@ impl Reader {
     fn new(folder: Option<&Path>, home: Option<&Path>, tokens: &Path) -> Result<Self, String> {
         let folder =
             folder.map(|f| f.canonicalize().map_err(|e| format!("Copilot could not open the project folder: {e}"))).transpose()?;
-        let hidden = crate::core::off_limits(home, folder.as_deref().unwrap_or(Path::new("/")), Some(tokens));
+        let hidden = crate::core::off_limits(home, folder.as_deref(), Some(tokens));
         Ok(Self { folder, hidden, session: OnceLock::new() })
     }
 
