@@ -135,9 +135,9 @@ pub struct Fence {
     pub foreign: bool,
 }
 
-pub(crate) const PACKAGE_CACHES: [&str; 22] = [
+pub(crate) const PACKAGE_CACHES: [&str; 23] = [
     "~/.cargo/registry", "~/.cargo/git", "~/.cargo/.package-cache", "~/.cargo/.package-cache-mutate", "~/.cargo/.global-cache", "~/.cargo/.global-cache-journal",
-    "~/.npm/_cacache", "~/.npm/_logs", "~/.cache/uv", "~/.cache/pip", "~/.cache/node-gyp", "~/.bun/install/cache", "~/go/pkg/mod", "~/.gradle/caches", "~/.m2/repository",
+    "~/.npm/_cacache", "~/.npm/_logs", "~/.npm/_npx", "~/.cache/uv", "~/.cache/pip", "~/.cache/node-gyp", "~/.bun/install/cache", "~/go/pkg/mod", "~/.gradle/caches", "~/.m2/repository",
     "~/Library/pnpm/store", "~/Library/Caches/pip", "~/Library/Caches/pnpm", "~/Library/Caches/Yarn", "~/Library/Caches/go-build", "~/Library/Caches/node-gyp", "~/Library/Caches/org.swift.swiftpm",
 ];
 
@@ -218,7 +218,9 @@ pub fn args(t: &Thread, prefs: &Settings, mcp_config: Option<&std::path::Path>, 
         a.extend(["--append-system-prompt".into(), hints]);
     }
     if !t.walled && !t.fixing() && !fence.foreign {
-        settings["sandbox"]["network"] = json!({"allowLocalBinding": true});
+        let temp = format!("tmp/claude-{}", unsafe { libc::getuid() });
+        settings["sandbox"]["network"] = json!({"allowLocalBinding": true, "allowUnixSockets": [format!("/private/{temp}"), format!("/{temp}")]});
+        settings["sandbox"]["enableWeakerNetworkIsolation"] = json!(true);
         settings["sandbox"]["filesystem"]["allowWrite"] = json!(PACKAGE_CACHES);
     }
     if t.fixing() {
@@ -2160,7 +2162,9 @@ pub(crate) mod tests {
     fn a_fix_runs_without_network_user_settings_or_user_mcp_servers() {
         let mut t = worker();
         let sandbox = |t: &Thread| serde_json::from_str::<Value>(args(t, &Settings::default(), None, None, &Fence::default(), false).last().unwrap()).unwrap()["sandbox"].clone();
-        assert_eq!(sandbox(&t)["network"], json!({"allowLocalBinding": true}));
+        assert_eq!((&sandbox(&t)["network"]["allowLocalBinding"], &sandbox(&t)["enableWeakerNetworkIsolation"]), (&json!(true), &json!(true)));
+        let sockets = sandbox(&t)["network"]["allowUnixSockets"].clone();
+        assert!(sockets.as_array().unwrap().iter().all(|path| path.as_str().unwrap().contains("tmp/claude-")), "{sockets}");
         assert_eq!(sandbox(&t)["filesystem"]["allowWrite"], json!(PACKAGE_CACHES));
         t.harness.pull.fixing = Some(Default::default());
         for parent in [None, Some("lead".to_string())] {
@@ -2171,7 +2175,8 @@ pub(crate) mod tests {
             assert!(a.windows(2).any(|w| w[0] == "--disallowedTools" && w[1].contains("WebFetch,WebSearch")));
             assert_eq!((&sandbox(&t)["allowUnsandboxedCommands"], &sandbox(&t)["network"]["deniedDomains"]), (&json!(false), &json!(["*"])));
             assert_eq!(sandbox(&t)["failIfUnavailable"], json!(true));
-            assert!(sandbox(&t)["network"].get("allowLocalBinding").is_none() && sandbox(&t)["filesystem"].get("allowWrite").is_none());
+            assert!(["allowLocalBinding", "allowUnixSockets"].iter().all(|open| sandbox(&t)["network"].get(open).is_none()) && sandbox(&t)["filesystem"].get("allowWrite").is_none());
+            assert!(sandbox(&t).get("enableWeakerNetworkIsolation").is_none());
             let fence = Fence { git: fix_denials("/web"), ..Default::default() };
             let a = args(&t, &Settings::default(), None, None, &fence, false);
             let settings: Value = serde_json::from_str(a.last().unwrap()).unwrap();

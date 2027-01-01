@@ -166,8 +166,9 @@ fn parse_span(text: &str, notes: usize) -> Result<(usize, usize), String> {
 
 fn one_line(text: &str) -> Result<String, String> {
     let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if text.is_empty() || text.chars().count() > NOTE_CHARS {
-        return Err(format!("write one line of 1 to {NOTE_CHARS} characters"));
+    let length = text.chars().count();
+    if !(1..=NOTE_CHARS).contains(&length) {
+        return Err(format!("write one line of 1 to {NOTE_CHARS} characters; this has {length}"));
     }
     if looks_secret(&text) {
         return Err("refused to store content that looks like a secret or private key".into());

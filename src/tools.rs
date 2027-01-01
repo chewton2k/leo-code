@@ -120,9 +120,9 @@ impl Ready {
 
     pub fn codex(&self) -> Value {
         if self.url.is_empty() {
-            json!({"command": SHELL, "args": ["-c", self.command], "env": self.named(), "default_tools_approval_mode": "prompt", "tool_timeout_sec": CALL_LIMIT})
+            json!({"command": SHELL, "args": ["-c", self.command], "env": self.named(), "default_tools_approval_mode": "prompt", "startup_timeout_sec": COMMAND_LIMIT.as_secs(), "tool_timeout_sec": CALL_LIMIT})
         } else {
-            json!({"url": self.url, "http_headers": self.named(), "default_tools_approval_mode": "prompt", "tool_timeout_sec": CALL_LIMIT})
+            json!({"url": self.url, "http_headers": self.named(), "default_tools_approval_mode": "prompt", "startup_timeout_sec": COMMAND_LIMIT.as_secs(), "tool_timeout_sec": CALL_LIMIT})
         }
     }
 
@@ -511,6 +511,7 @@ mod tests {
         assert_eq!(sent[0].claude(), json!({"type": "http", "url": "https://example.com/mcp", "headers": {"Authorization": "Bearer hush-1"}, "timeout": 600_000}));
         assert_eq!(sent[1].claude(), json!({"type": "stdio", "command": "/bin/sh", "args": ["-c", "npx -y notes"], "env": {"NOTES_KEY": "hush-2"}, "timeout": 600_000}));
         assert!(sent.iter().all(|tool| tool.codex()["tool_timeout_sec"] == 600), "every agent waits as long for a slow call");
+        assert!(sent.iter().all(|tool| tool.codex()["startup_timeout_sec"] == 60), "a tool that passed leo's check has as long to start");
         assert_eq!(sent[0].codex()["http_headers"]["Authorization"], "Bearer hush-1");
         assert_eq!((&sent[1].codex()["env"]["NOTES_KEY"], &sent[1].codex()["default_tools_approval_mode"]), (&json!("hush-2"), &json!("prompt")));
         assert_eq!(sent[0].agy()["headers"], json!([{"name": "Authorization", "value": "Bearer hush-1"}]));
