@@ -1509,7 +1509,7 @@ fn summary(state: &State, t: &Thread) -> Value {
             Some(_) => "Snoozed",
             None => status_label,
         },
-        "activity": masked(&[], &crate::ui::agent_activity(t)),
+        "activity": masked_approval(&crate::ui::agent_activity(t)),
         "lastActive": t.last_active,
         "branch": t.cwd.as_deref().filter(|cwd| cwd.contains("/.leo/worktrees/")).map(|cwd| state.branch_of(cwd)),
         "stepsDone": progress.map(|(done, _)| done),
@@ -2225,6 +2225,10 @@ fn waiting(i: &Item) -> bool {
     matches!(i.kind, Kind::Approval { answer: None, .. })
 }
 
+fn masked_approval(text: &str) -> String {
+    if push::carries_credential(text) { HIDDEN.into() } else { masked(&[], text) }
+}
+
 fn item(provider: Provider, i: &Item, level: Level) -> Value {
     let open = waiting(i);
     let (approval, answer) = match i.kind {
@@ -2239,7 +2243,16 @@ fn item(provider: Provider, i: &Item, level: Level) -> Value {
         Kind::Review { by, state } | Kind::Opinion { by, state } => (Some(by.name()), Some(*state)),
         _ => (None, None),
     };
-    let questions = if open { i.questions() } else { None };
+    let restricted = approval && level != Level::Approve;
+    let mut questions = if open { i.questions() } else { None };
+    if restricted && let Some(questions) = &mut questions {
+        for question in questions {
+            question.question = masked_approval(&question.question);
+            for (label, note) in &mut question.options {
+                (*label, *note) = (masked_approval(label), masked_approval(note));
+            }
+        }
+    }
     let opinion = matches!(i.kind, Kind::Opinion { .. }).then(|| {
         let o = i.opinion();
         json!({
@@ -2254,7 +2267,7 @@ fn item(provider: Provider, i: &Item, level: Level) -> Value {
         Kind::Review { by, state } => {
             let data = i.review();
             let (file_count, added, removed) = data.totals();
-            let first = data.comments.first();
+            let first = data.comments.iter().find(|f| !is_secret_path(&f.path));
             let [critical, high, medium, low] = data.counts();
             let error = if *state == Reviewed::Failed {
                 truncate(i.detail.lines().next().unwrap_or_default().trim(), 400)
@@ -2265,7 +2278,7 @@ fn item(provider: Provider, i: &Item, level: Level) -> Value {
                 "by": by.name(),
                 "byLabel": by.short_label(),
                 "running": false,
-                "summary": data.summary,
+                "summary": masked(&[], &data.summary),
                 "files": file_count,
                 "added": added,
                 "removed": removed,
@@ -2274,8 +2287,8 @@ fn item(provider: Provider, i: &Item, level: Level) -> Value {
                 "risks": medium,
                 "notes": low,
                 "comments": data.comments.len(),
-                "firstTitle": first.map_or("", |f| f.title.as_str()),
-                "firstNote": first.map_or("", |f| f.note.as_str()),
+                "firstTitle": masked(&[], first.map_or("", |f| f.title.as_str())),
+                "firstNote": masked(&[], first.map_or("", |f| f.note.as_str())),
                 "error": error,
             }))
         }
@@ -2287,7 +2300,20 @@ fn item(provider: Provider, i: &Item, level: Level) -> Value {
     let signed_out = i.kind == Kind::Notice && crate::core::signed_out(&i.text);
     let (text, detail) = if signed_out {
         (format!("{} is signed out. Sign in on your Mac.", provider.spoken()), String::new())
-    } else if open && level == Level::Approve { (i.text.clone(), i.detail.clone()) } else { (truncate(&crate::github::shown(&i.text), TEXT_CAP), if approval || i.kind == Kind::Tool { tool_output(&masked(&paths, &i.detail), live) } else { truncate(&i.detail, DETAIL_CAP) }) };
+    } else if restricted {
+        let detail = if edit.as_ref().is_some_and(|edit| edit.files.iter().any(|f| is_secret_path(&f.path))) {
+            HIDDEN.into()
+        } else {
+            masked_approval(&i.detail)
+        };
+        (masked_approval(&i.text), detail)
+    } else if open {
+        (i.text.clone(), i.detail.clone())
+    } else if approval || i.kind == Kind::Tool {
+        (truncate(&masked(&[], &crate::github::shown(&i.text)), TEXT_CAP), tool_output(&masked(&paths, &i.detail), live))
+    } else {
+        (truncate(&crate::github::shown(&i.text), TEXT_CAP), truncate(&i.detail, DETAIL_CAP))
+    };
     let detail = if questions.is_some() || opinion.is_some() || review.is_some() { String::new() } else { detail };
     json!({
         "id": i.id,
@@ -2499,7 +2525,7 @@ fn serve_media(core: &Arc<Core>, id: &str, item_id: &str, idx: &str) -> Result<(
 
 fn transcript(core: &Arc<Core>, remote: &Remote, id: &str, level: Level, since: Option<&str>) -> Option<Value> {
     let signed = core.signed_in();
-    let revision = |t: &Thread| format!("{}-{}", remote.run, t.rev);
+    let revision = |t: &Thread| format!("{}-{}-{level:?}", remote.run, t.rev);
     {
         let state = core.lock();
         let t = readable(&state, id)?;
@@ -4216,6 +4242,14 @@ fn pr_fix_eligibility(core: &Core, id: &str, cwd: &str, pull: &crate::github::Pu
     Ok(tip)
 }
 
+fn mask_review_files(files: &mut Vec<crate::core::ReviewFile>) {
+    files.retain(|file| !is_secret_path(&file.path));
+    for file in files {
+        file.summary = masked(&[], &file.summary);
+        file.lines = redact_secret_lines(file.lines.iter().map(String::as_str).collect()).0;
+    }
+}
+
 fn pr_detail_json(core: &Arc<Core>, remote: &Remote, id: &str, query: &str) -> Result<Value, (u16, String)> {
     let (cwd, _) = pr_thread_cwd(core, id, true)?;
     let number = match query_param(query, "number") {
@@ -4265,17 +4299,21 @@ fn pr_detail_json(core: &Arc<Core>, remote: &Remote, id: &str, query: &str) -> R
                 .iter()
                 .enumerate()
                 .map(|(i, issue)| {
-                    let lines: Vec<Value> = issue.lines.iter().map(|(n, text)| json!([n, text])).collect();
+                    if is_secret_path(&issue.file) || crate::memory::looks_secret(&issue.comment) {
+                        return json!({"hidden": true});
+                    }
+                    let rows = redact_secret_lines(issue.lines.iter().map(|(_, text)| text.as_str()).collect()).0;
+                    let lines: Vec<Value> = issue.lines.iter().zip(rows).map(|((n, _), text)| json!([n, text])).collect();
                     let extra_issue = extra.and_then(|e| e.issues.get(i));
                     json!({
                         "severity": issue.severity,
                         "file": issue.file,
                         "line": issue.line,
                         "deleted": issue.deleted,
-                        "codeLine": issue.code_line,
-                        "title": extra_issue.map(|e| e.title.as_str()).unwrap_or(""),
+                        "codeLine": masked(&[], &issue.code_line),
+                        "title": masked(&[], extra_issue.map(|e| e.title.as_str()).unwrap_or("")),
                         "comment": issue.comment,
-                        "suggestion": extra_issue.and_then(|e| e.suggestion.as_deref()).filter(|text| !text.is_empty()),
+                        "suggestion": extra_issue.and_then(|e| e.suggestion.as_deref()).filter(|text| !text.is_empty()).map(|text| masked(&[], text)),
                         "lines": lines,
                         "delta": pr_delta_key(issue.delta),
                         "movedFrom": issue.moved_from,
@@ -4285,6 +4323,7 @@ fn pr_detail_json(core: &Arc<Core>, remote: &Remote, id: &str, query: &str) -> R
             let fixed: Vec<Value> = answer
                 .fixed
                 .iter()
+                .filter(|issue| !is_secret_path(&issue.file) && !crate::memory::looks_secret(&issue.comment))
                 .map(|issue| {
                     json!({
                         "severity": issue.severity,
@@ -4304,7 +4343,7 @@ fn pr_detail_json(core: &Arc<Core>, remote: &Remote, id: &str, query: &str) -> R
                 "stale": answer.head != pull.pr.head,
                 "cut": answer.cut,
                 "question": answer.question,
-                "text": crate::github::clean_text(&answer.text, 32_000),
+                "text": if issues.iter().any(|issue| issue["hidden"] == true) { HIDDEN.into() } else { masked(&[], &crate::github::clean_text(&answer.text, 32_000)) },
                 "skipped": answer.skipped,
                 "postedUrl": s.posted.get(&index),
                 "issues": issues,
@@ -4312,10 +4351,11 @@ fn pr_detail_json(core: &Arc<Core>, remote: &Remote, id: &str, query: &str) -> R
                 "fixed": fixed,
             });
             if is_review {
-                let raw_files = extra
+                let mut raw_files = extra
                     .filter(|e| !e.files.is_empty())
                     .map(|e| e.files.clone())
                     .unwrap_or_else(|| crate::core::pr_helper::legacy_files(&answer.issues));
+                mask_review_files(&mut raw_files);
                 let files: Vec<Value> = raw_files
                     .iter()
                     .filter(|_| answer.head == pull.pr.head)
@@ -4333,7 +4373,7 @@ fn pr_detail_json(core: &Arc<Core>, remote: &Remote, id: &str, query: &str) -> R
                 let mut dismissed: Vec<usize> = s.dismissed.get(&index).map(|set| set.iter().copied().collect()).unwrap_or_default();
                 dismissed.sort_unstable();
                 let sent_fixes = s.active_sent_fixes(index, active_ref);
-                out["summary"] = json!(extra.map(|e| e.summary.as_str()).unwrap_or(""));
+                out["summary"] = json!(masked(&[], extra.map(|e| e.summary.as_str()).unwrap_or("")));
                 out["files"] = json!(files);
                 out["dismissed"] = json!(dismissed);
                 out["sentFixes"] = json!(sent_fixes);
@@ -4835,7 +4875,10 @@ fn review_json(core: &Arc<Core>, id: &str, item_id: &str) -> Result<Value, u16> 
         let Kind::Review { by, state: rev_state } = item.kind else {
             return Err(404);
         };
-        let data = item.review();
+        let mut data = item.review();
+        mask_review_files(&mut data.files);
+        let count = data.comments.len();
+        data.comments.retain(|finding| !is_secret_path(&finding.path) && !crate::memory::looks_secret(&finding.note));
         let ticks: Vec<&String> = data.files.iter().map(|f| &f.viewed).filter(|key| viewed.contains_key(*key)).collect();
         let mut asked: Vec<&str> = t.items.iter().skip_while(|i| i.id != item_id).filter(|i| i.kind == Kind::User).map(|i| i.text.as_str()).collect();
         if t.did_not_finish() && !t.busy() {
@@ -4843,6 +4886,12 @@ fn review_json(core: &Arc<Core>, id: &str, item_id: &str) -> Result<Value, u16> 
         }
         asked.extend(t.queue.iter().map(String::as_str));
         let sent: Vec<bool> = data.comments.iter().map(|f| f.fix_message()).map(|fix| asked.iter().any(|text| text.contains(&fix))).collect();
+        data.summary = masked(&[], &data.summary);
+        for finding in &mut data.comments {
+            finding.title = masked(&[], &finding.title);
+            finding.text = masked(&[], &finding.text);
+            finding.suggestion = finding.suggestion.as_deref().map(|text| masked(&[], text));
+        }
         let closed = state.place(t).is_some_and(|(_, closed)| closed);
         let title = if t.title.is_empty() { "Thread".to_string() } else { t.title.clone() };
         let detail = if rev_state == Reviewed::Failed { truncate(item.detail.trim(), DETAIL_CAP) } else { String::new() };
@@ -4863,6 +4912,7 @@ fn review_json(core: &Arc<Core>, id: &str, item_id: &str) -> Result<Value, u16> 
             "running": false,
             "detail": detail,
             "data": data,
+            "hidden": count > data.comments.len(),
             "ticks": ticks,
             "sent": sent,
         });
@@ -6252,6 +6302,35 @@ mod tests {
     }
 
     #[test]
+    fn only_an_approving_phone_gets_unmasked_approval_text() {
+        let r = Running::new();
+        let key = "ghu_abcdefghijklmnop";
+        let mut ask = command(&format!("echo safe\necho {key}"));
+        ask.text = format!("Run {key}");
+        r.ask(ask);
+        let mut form = question();
+        form.detail = form.detail.replace("Which?", key).replace("first", key);
+        r.ask(form);
+        r.ask(command("PGPASSWORD=hunter2 psql"));
+        let approved = r.read();
+        assert_eq!(approved["items"][1]["questions"][0]["question"], key);
+        assert_eq!(approved["items"][0]["detail"], format!("echo safe\necho {key}"));
+        let path = format!("/api/threads/{}?rev={}", r.id, approved["rev"].as_str().unwrap());
+        for level in [Level::Look, Level::Send] {
+            let token = r.core.remote.get().unwrap().add_device(&r.core, level).0;
+            let (code, body) = r.request("GET", &path, &token, "");
+            assert_eq!(code, 200);
+            assert!(!body.contains(key));
+            let reply: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(reply["items"][0]["waiting"], true);
+            assert_eq!(reply["items"][0]["detail"], "echo safe\n[redacted: looks like a secret]");
+            assert_eq!(reply["items"][1]["questions"][0]["question"], "[redacted: looks like a secret]");
+            assert_eq!(reply["items"][2]["detail"], HIDDEN);
+            assert!(!body.contains("hunter2"));
+        }
+    }
+
+    #[test]
     fn a_waiting_command_is_sent_whole_and_is_answered_once() {
         let r = Running::new();
         let _agent = r.claude();
@@ -6522,7 +6601,7 @@ mod tests {
         ask.detail = "curl -H 'token: ghp_abcdefghijklmnop' example.com".into();
         assert!(item(Provider::Claude, &ask, Level::Approve)["detail"].as_str().unwrap().contains("ghp_"));
         for level in [Level::Look, Level::Send] {
-            assert_eq!(item(Provider::Claude, &ask, level)["detail"], "[redacted: looks like a secret]");
+            assert_eq!(item(Provider::Claude, &ask, level)["detail"], HIDDEN);
         }
     }
 
@@ -7369,15 +7448,27 @@ mod tests {
         let script = include_str!("remote/app.js");
         let start = script.find("function clearSentDraft(").unwrap();
         let end = script[start..].find("\n}").unwrap() + start + 2;
+        let submit = &script[script.find("composer.addEventListener(\"submit\"").unwrap()..];
+        let success = &submit[submit.find("draft = null;").unwrap()..];
+        let success = &success[..success.find("      return;").unwrap()];
+        let later = &submit[submit.find("if (!kept) return;").unwrap()..];
+        let later = &later[later.find("draft = null;").unwrap()..];
+        let later = &later[..later.find("    return;").unwrap()];
         let test = r#"
-            const unsent = new Map([["a", "second"]]), keptKeys = new Map();
-            const draftKey = () => "a", message = {value: "second"};
-            !clearSentDraft("a", "first") && unsent.get("a") === "second" &&
-                clearSentDraft("a", "second") && !unsent.has("a")
+            const key = "a", savedDraftText = "first", sentLocalIds = new Set();
+            const unsent = new Map([[key, "second"]]), keptKeys = new Map(), folderChoices = new Map();
+            const draftKey = () => key, message = {value: "second"}, clearSentFiles = () => {};
+            const sending = new Set(["senda"]);
+            let draft, disabled = true;
+            const updateComposerControls = () => { disabled = sending.has("senda"); };
+        "#;
+        let check = r#"
+            !disabled && unsent.get(key) === "second" && message.value === "second" &&
+                !clearSentDraft(key, "first") && clearSentDraft(key, "second") && !unsent.has(key)
         "#;
         let runtime = rquickjs::Runtime::new().unwrap();
         let context = rquickjs::Context::full(&runtime).unwrap();
-        assert!(context.with(|ctx| ctx.eval::<bool, _>(format!("{}{test}", &script[start..end])).unwrap()));
+        assert!(context.with(|ctx| ctx.eval::<bool, _>(format!("{}{test}{success}{later}{check}", &script[start..end])).unwrap()));
     }
 
     #[test]
@@ -8456,6 +8547,25 @@ mod tests {
                 assert_eq!((t.items.len(), t.queue.len()), (items_before, queue_before), "{action} revoke={revoke}");
             }
         }
+    }
+
+    #[test]
+    fn stored_review_diffs_hide_secret_files_and_matching_source_lines() {
+        let r = Running::new();
+        let key = "rk_live_1234567890abcdef";
+        let mut item = Item::new(Kind::Review { by: Provider::Codex, state: Reviewed::Found(2) }, "Review");
+        let mut data = crate::core::ReviewData::default();
+        for path in [".env", "app.txt"] {
+            data.files.push(crate::core::ReviewFile { path: path.into(), lines: vec![format!("+{key}")], ..Default::default() });
+            data.comments.push(crate::core::Finding { path: path.into(), text: key.into(), ..Default::default() });
+        }
+        item.detail = serde_json::to_string(&data).unwrap();
+        let id = item.id.clone();
+        r.core.edit(&r.id, |t| t.items.push(item));
+        let reply = review_json(&r.core, &r.id, &id).unwrap();
+        assert!(reply["hidden"] == true && reply["data"]["files"][0]["path"] == "app.txt");
+        assert!(!reply.to_string().contains(".env") && !reply.to_string().contains(key));
+        assert_eq!(reply["sent"], json!([false]));
     }
 
     #[test]
@@ -9756,7 +9866,7 @@ mod tests {
                         line: 2,
                         comment: "Check edge case".into(),
                         deleted: false,
-                        lines: vec![(1, " one".into()), (2, "+two-changed".into())],
+                        lines: vec![(1, " ghu_1234567890abcdef".into()), (2, "+two-changed".into())],
                         code_line: "two-changed".into(),
                         delta: crate::core::pr_helper::Delta::New,
                         moved_from: None,
@@ -9786,7 +9896,7 @@ mod tests {
                         summary: "Updates line two".into(),
                         added: 2,
                         removed: 1,
-                        lines: vec!["@@ -1,2 +1,3 @@".into(), " one".into(), "+two-changed".into(), "+three".into()],
+                        lines: vec!["@@ -1,2 +1,3 @@".into(), " sk_live_1234567890abcdef".into(), "+two-changed".into(), "+three".into()],
                         nums: vec![(0, 0), (1, 1), (0, 2), (0, 3)],
                         ..Default::default()
                     }],
@@ -9863,6 +9973,7 @@ mod tests {
         let detail: Value = serde_json::from_str(&detail_raw).unwrap();
         assert_eq!(detail["canFix"], json!(true));
         let rev = &detail["session"]["answers"][1];
+        assert!(!rev.to_string().contains("1234567890abcdef"));
         assert_eq!(rev["summary"], json!("One bug and one note."));
         assert_eq!(rev["files"][0]["path"], json!("app.txt"));
         assert_eq!(rev["files"][0]["summary"], json!("Updates line two"));

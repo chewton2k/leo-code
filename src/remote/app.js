@@ -11303,6 +11303,10 @@ function showReview(data) {
     mark = ["alertCircle", open.some((c) => c.severity === "critical" || c.severity === "high") ? "is-bad" : "is-warn"];
     verdict = `${open.length} to fix`;
     sentence ||= open.length === 1 ? "Fix this before merging." : open.length === 2 ? "Fix both before merging." : "Fix these before merging.";
+  } else if (data.hidden) {
+    mark = ["warning", "is-warn"];
+    verdict = "Some findings are hidden";
+    sentence = "Open the review on your Mac to see them.";
   } else if (comments.some(isSent)) {
     verdict = "Nothing left to send";
     sentence = "Check the changes on your Mac before you push.";
@@ -11848,6 +11852,7 @@ function showPrDetail(data) {
         for (let n = 0; n < rawIssues.length; n += 1) {
           if (dismissedSet.has(n)) continue;
           const it = rawIssues[n];
+          if (it.hidden) continue;
           comments.push({
             id: n,
             path: String(it.file || ""),
@@ -11864,6 +11869,7 @@ function showPrDetail(data) {
         }
         const files = effectiveReviewFiles({ files: ans.files, comments });
         const verdictOverride = comments.length > 0 ? null
+          : rawIssues.some((issue) => issue.hidden) ? { icon: "warning", cls: "is-warn", text: "Some findings are hidden" }
           : rawIssues.length > 0 ? { icon: "x", cls: "is-quiet", text: "All findings dismissed" }
           : fixed.length > 0 ? { icon: "okCircle", cls: "is-good", text: "All findings fixed" }
           : null;
@@ -13250,6 +13256,8 @@ composer.addEventListener("submit", async (event) => {
         message.value = "";
         syncComposerLayout(false);
         replace(made.thread ? threadHash(made.thread, macId) : "", "forward");
+      } else if (draftKey() === key) {
+        updateComposerControls(false);
       }
       return;
     } catch (error) {

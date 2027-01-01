@@ -166,7 +166,7 @@ struct AlertTracker {
     last: HashMap<String, Status>,
 }
 
-fn carries_credential(text: &str) -> bool {
+pub(super) fn carries_credential(text: &str) -> bool {
     const MARKS: &[&str] = &[
         "authorization:", "authorization bearer", "bearer ", "cookie:", "api-key:", "password=", "passwd=", "pwd=", "secret=", "token=", "key=", "--password", "--token", "--secret", "--api-key",
     ];
