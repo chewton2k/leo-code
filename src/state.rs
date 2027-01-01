@@ -393,6 +393,17 @@ pub struct Folder {
     pub closed: bool,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Later {
+    pub id: String,
+    pub text: String,
+    pub images: Vec<String>,
+    pub at: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reset_of: Option<Provider>,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Snooze {
@@ -446,8 +457,14 @@ pub fn project_tint(id: &str) -> u8 {
 }
 
 pub const COMBINED: &str = "project-groups";
+pub const CHATS: &str = "chats";
+pub const NO_PROJECT: &str = "No project";
 
 impl Project {
+    pub fn none() -> Self {
+        Self { name: NO_PROJECT.into(), ..Self::default() }
+    }
+
     pub fn combined(&self) -> bool {
         self.holds_repos && std::path::Path::new(&self.path).parent().and_then(|dir| dir.extension()).is_some_and(|kind| kind == COMBINED)
     }
@@ -906,6 +923,8 @@ pub struct Thread {
     pub muted: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unread: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub later: Vec<Later>,
     /// Messages typed while the thread was busy, sent in order when the turn ends.
     #[serde(default)]
     pub queue: Vec<String>,
@@ -1210,6 +1229,10 @@ impl Thread {
     pub(crate) fn active_turn(&self, turn: u64) -> bool {
         self.turn == turn && self.busy()
     }
+    pub(crate) fn add_later(&mut self, later: Later) {
+        let at = self.later.partition_point(|l| l.at <= later.at);
+        self.later.insert(at, later);
+    }
     /// Makes `out` equal to this thread, copying again only the items that differ. The UI keeps a copy of the
     /// open thread and refreshes it on every streamed delta, when usually just the last item changed.
     pub fn copy_into(&mut self, out: &mut Thread) {
@@ -1281,6 +1304,7 @@ impl Thread {
             place: self.place,
             muted: self.muted,
             unread: self.unread,
+            later: self.later.clone(),
             queue: self.queue.clone(),
             queue_images: self.queue_images.clone(),
             last_active: self.last_active,
@@ -1974,8 +1998,9 @@ impl State {
         let above = |t: &&Thread| self.thread(t.parent.as_deref().or(t.side_of.as_deref())?);
         let any = |is: fn(&Thread) -> bool| std::iter::successors(Some(t), above).take(self.threads.len() + 1).any(is);
         type Rule = (fn(&Thread) -> bool, &'static str);
-        let rules: [Rule; 6] = [
+        let rules: [Rule; 7] = [
             (|t| t.walled, "This thread always asks"),
+            (|t| t.project.is_empty(), "A thread without a project always asks"),
             (|t| t.captain.is_some(), "Not for a captain"),
             (Thread::fixing, "Not while it fixes a pull request"),
             (Thread::on_fork, "Not for code from a fork"),
@@ -2145,7 +2170,7 @@ impl State {
     pub fn place(&self, t: &Thread) -> Option<(&str, bool)> {
         match self.project(&t.project) {
             Some(p) => Some((p.name.as_str(), p.archived)),
-            None => (t.project.is_empty() && t.captain.is_some()).then_some(("Captain", false)),
+            None => t.project.is_empty().then_some((if t.captain.is_some() { "Captain" } else { NO_PROJECT }, false)),
         }
     }
 
@@ -2166,7 +2191,7 @@ impl State {
             keep.extend(git_common_dir(&own).map(real));
         }
         let projects: Vec<_> = self.projects.iter().filter(|p| p.id != t.project && p.parent.as_deref() != Some(t.project.as_str())).map(|p| real(p.path.clone().into())).collect();
-        let homes: Vec<_> = std::fs::read_dir(data.with_extension("captains")).into_iter().flatten().flatten().map(|e| real(e.path())).collect();
+        let homes: Vec<_> = ["captains", CHATS].iter().filter_map(|kind| std::fs::read_dir(data.with_extension(kind)).ok()).flatten().flatten().map(|e| real(e.path())).collect();
         let history = user.iter().flat_map(|home| {
             [".codex/sessions", ".codex/archived_sessions", ".codex/history.jsonl", ".claude/history.jsonl", ".gemini", ".copilot/session-state"].map(|name| home.join(name))
         });
@@ -2180,7 +2205,7 @@ impl State {
             }).map(|entry| entry.path())
         });
         let mut walls = vec![];
-        for wall in projects.iter().chain(&homes).cloned().chain([data.to_path_buf()]).chain(history).chain(transcripts).map(real) {
+        for wall in projects.iter().chain(&homes).cloned().chain([data.to_path_buf(), data.with_extension(CHATS)]).chain(history).chain(transcripts).map(real) {
             carve(wall, &keep, &mut walls);
         }
         walls.sort();
@@ -2281,7 +2306,7 @@ pub(crate) fn private_paths(data: &std::path::Path, own: &std::path::Path, more:
     let secrets = user.iter().flat_map(|home| SECRETS.map(|name| home.join(name)));
     let keep = [own.to_path_buf()];
     let mut walls = vec![];
-    for wall in secrets.chain([data.to_path_buf()]).chain(more).filter(|p| p.exists()) {
+    for wall in secrets.chain([data.to_path_buf(), data.with_extension(CHATS)]).chain(more).filter(|p| p.exists()) {
         carve(wall.canonicalize().unwrap_or(wall), &keep, &mut walls);
     }
     walls
@@ -2755,6 +2780,7 @@ mod tests {
             usage: Default::default(),
             turn: 0,
             archived,
+            later: vec![],
             queue: vec![],
             queue_images: vec![],
             settled: false, snooze: None, folder: None, asked_at: 0, kept: false, settled_pull: 0, merged: false, pinned: false, place: 0,
@@ -2891,6 +2917,7 @@ mod tests {
                 usage: Usage { input: n, claude_cache_writes: n - 1, cached: n * 2, output: n * 3, turns: 1, ..Default::default() },
                 turn: 0,
                 archived: false,
+                later: vec![],
                 queue: vec![],
                 queue_images: vec![],
                 settled: false, snooze: None, folder: None, asked_at: 0, kept: false, settled_pull: 0, merged: false, pinned: false, place: 0,

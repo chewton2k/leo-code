@@ -1984,6 +1984,37 @@ input:focus,
   opacity: 0.68;
 }
 
+.later-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+  font-size: 13px;
+  color: var(--muted);
+}
+
+.later-line.is-held {
+  color: var(--warn);
+}
+
+.later-line .glyph {
+  width: 16px;
+  height: 16px;
+}
+
+.later-pick input {
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 40px;
+  padding: 8px 10px;
+  background: transparent;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  color: var(--text);
+  font: inherit;
+}
+
 .assistant {
   padding: 2px 2px;
   font-size: 16px;

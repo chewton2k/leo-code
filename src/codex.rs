@@ -2425,6 +2425,7 @@ mod tests {
             usage: Default::default(),
             turn: 0,
             archived: false,
+            later: vec![],
             queue: vec![],
             queue_images: vec![],
             settled: false, snooze: None, folder: None, asked_at: 0, kept: false, settled_pull: 0, merged: false, pinned: false, place: 0,

@@ -451,6 +451,10 @@ impl Store {
         let _ = fs::remove_dir_all(self.dir.with_extension("captains").join(thread));
     }
 
+    pub fn chat_home(&self, thread: &str) -> PathBuf {
+        self.dir.with_extension(crate::state::CHATS).join(thread)
+    }
+
     pub fn default_dir() -> PathBuf {
         if let Ok(d) = std::env::var("LEO_DATA_DIR") {
             return PathBuf::from(d);
@@ -747,6 +751,10 @@ impl Store {
             .filter_map(|path| Path::new(path).file_name().map(ToOwned::to_owned)).collect();
         for msg in st.threads.iter().flat_map(|t| &t.queue) {
             queued.extend(attachment_names(msg));
+        }
+        for later in st.threads.iter().flat_map(|t| &t.later) {
+            queued.extend(later.images.iter().filter_map(|path| Path::new(path).file_name().map(ToOwned::to_owned)));
+            queued.extend(attachment_names(&later.text));
         }
         self.tx.send(Job::SweepAttachments(queued));
     }
@@ -1158,9 +1166,11 @@ mod tests {
         let torn_ref = attachment();
         let unused = attachment();
         let recent = attachment();
+        let waiting = attachment();
+        let waiting_text_ref = Store::save_attachment_as(&store.dir, b"waiting note", "txt").unwrap();
         let sent_text_ref = Store::save_attachment_as(&store.dir, b"sent note", "md").unwrap();
         let queued_text_ref = Store::save_attachment_as(&store.dir, b"queued note", "txt").unwrap();
-        for path in [&referenced, &damaged_ref, &torn_ref, &queued, &unused, &sent_text_ref, &queued_text_ref] {
+        for path in [&referenced, &damaged_ref, &torn_ref, &queued, &unused, &sent_text_ref, &queued_text_ref, &waiting, &waiting_text_ref] {
             fs::File::options().write(true).open(path).unwrap().set_modified(SystemTime::now() - Duration::from_secs(90_000)).unwrap();
         }
         let mut st = State::default();
@@ -1170,6 +1180,11 @@ mod tests {
             "queue": [format!("see @\"/Users/me/Application Support/leo-code/attachments/{}\"", queued_text_ref.file_name().unwrap().to_string_lossy())]
         })).unwrap());
         st.threads[0].queue_images = vec![vec![queued.to_string_lossy().into_owned()]];
+        st.threads[0].later = vec![crate::state::Later {
+            text: format!("read @\"{}\"", waiting_text_ref.display()),
+            images: vec![waiting.to_string_lossy().into_owned()],
+            ..Default::default()
+        }];
         let mut item = Item::new(Kind::User, "image");
         item.attachments.push(referenced.to_string_lossy().into_owned());
         let text_item = Item::new(Kind::User, format!("check @\"{}\".", sent_text_ref.display()));
@@ -1186,7 +1201,7 @@ mod tests {
         store.sweep_attachments(&st);
         store.flush();
         assert!(!unused.exists());
-        for path in [referenced, damaged_ref, torn_ref, queued, recent, sent_text_ref, queued_text_ref] {
+        for path in [referenced, damaged_ref, torn_ref, queued, recent, sent_text_ref, queued_text_ref, waiting, waiting_text_ref] {
             assert!(path.exists());
         }
     }
@@ -1496,6 +1511,7 @@ mod tests {
             usage: Default::default(),
             turn: 0,
             archived: false,
+            later: vec![],
             queue: vec![],
             queue_images: vec![],
             settled: false, snooze: None, folder: None, asked_at: 0, kept: false, settled_pull: 0, merged: false, pinned: false, place: 0,

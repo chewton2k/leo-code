@@ -223,6 +223,7 @@ const PATHS = {
   chevronDown: ["M6 9l6 6 6-6"],
   check: ["M5 12.5l4.5 4.5L19 7.5"],
   minus: ["M5 12h14"],
+  arrowUp: ["M12 19V5", "M6 11l6-6 6 6"],
   alertCircle: ["M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18z", "M12 7.5v5.5", "M12 16.5h.01"],
   shuffle: ["M3 7h12M12 4l3 3-3 3M21 17H9M12 14l-3 3 3 3"],
   star: ["M12 2.8l2.8 5.7 6.3.9-4.55 4.4 1.07 6.26L12 17.1l-5.62 2.96 1.07-6.26L2.9 9.4l6.3-.9z"],
@@ -318,6 +319,8 @@ let held = false;
 let reveal = "";
 let catalog = { providers: [], favorites: [], defaultProvider: "", defaultModel: "", defaultEffort: "" };
 let projectsCache = [];
+const NO_PROJECT = { id: "-", name: "No project", worktree: false };
+const placeName = (names, thread) => names.get(thread.project) || (!thread.project && !thread.walled ? NO_PROJECT.name : undefined);
 let activeThread = null;
 let currentSky = "";
 let skyScene = "";
@@ -1486,10 +1489,11 @@ function stateCard(title, body, iconNode, extra) {
 const BLOT = "M50 17.4C55.4 17.3 61.1 21.3 66.6 24.2C72.1 27.1 80.7 30 82.9 35C85 40 80.6 47.9 79.5 54.2C78.4 60.6 79.7 68.3 76.4 72.9C73 77.4 65.1 80.8 59.3 81.7C53.5 82.6 47.6 79.9 41.7 78.4C35.7 76.9 27.3 76.7 23.9 72.6C20.4 68.6 21.7 60.3 20.9 54.2C20.1 48.1 17.1 40.8 19.3 36C21.5 31.1 28.8 28 33.9 25C39 21.9 44.6 17.6 50 17.4Z";
 
 function landing(project, captain) {
+  const loose = project === NO_PROJECT.name && !captain;
   const box = el("div", "landing");
   const blot = shape("svg", { class: "blot", viewBox: "0 0 100 100", "aria-hidden": "true" });
   blot.append(shape("path", { d: BLOT }), shape("circle", { cx: 80, cy: 84, r: 4 }), shape("circle", { cx: 88, cy: 74, r: 2.4 }));
-  box.append(blot, el("h3", "", captain ? `What should ${captain.name} do?` : "What should we build?"));
+  box.append(blot, el("h3", "", captain ? `What should ${captain.name} do?` : loose ? "What do you want to know?" : "What should we build?"));
   if (project) box.append(el("p", "", project));
   return box;
 }
@@ -1645,6 +1649,7 @@ function tile({ name, letters, tint }) {
 }
 
 function projectMark(project) {
+  if (project === NO_PROJECT) return icon("chat", "glyph");
   const version = project.icon || "";
   let cached = projectIcons.get(project.id);
   if (cached && cached.version !== version) {
@@ -1878,6 +1883,7 @@ function updateComposerControls(animateLayout) {
     const separate = folderChoice();
     const label = remote && typeof project?.worktree !== "boolean" ? "Mac default" : separate ? "Separate copy" : "This folder";
     newProject.replaceChildren(!project ? icon("folder") : remote ? tile(project) : projectMark(project), el("span", "", project?.name || "Project"), icon("chevronDown"));
+    newFolder.hidden = project === NO_PROJECT;
     newFolder.replaceChildren(icon(separate ? "branch" : "folder"), el("span", "", label), icon("chevronDown"));
     newProject.disabled = sending.has("send" + key);
     newFolder.disabled = newProject.disabled || (remote && typeof project?.worktree !== "boolean");
@@ -2394,6 +2400,7 @@ function projectGroups() {
 
 function selectedProject() {
   const macId = activeMac();
+  if (!isRemoteMac(macId) && view.arg === NO_PROJECT.id) return NO_PROJECT;
   const projects = isRemoteMac(macId) ? remoteCatalog(macId)?.projects || [] : projectsCache;
   return projects.find((p) => p.id === view.arg);
 }
@@ -2407,6 +2414,7 @@ function startNewThread() {
   if (!group) {
     if (!catalogLoaded) return note("Loading projects…");
     if (may("approve")) go("add", 1);
+    else if (may("send")) go(newHash(NO_PROJECT.id, "home"));
     return;
   }
   setEnvPrefs({ lastMac: group.mac.id });
@@ -2418,8 +2426,10 @@ function openProjectSheet() {
   lastFocusedBeforeSheet = document.activeElement;
   const groups = projectGroups();
   const nodes = [];
-  for (const { mac, projects } of groups) {
-    nodes.push(sHeading(groups.length > 1 ? mac.name : "Project"));
+  const places = groups.map(({ mac, projects }) => [groups.length > 1 ? mac.name : "Project", mac, projects]);
+  if (may("send")) places.push(["", macInfo("home"), [NO_PROJECT]]);
+  for (const [heading, mac, projects] of places) {
+    if (heading) nodes.push(sHeading(heading));
     const card = el("div", "group flat");
     for (const project of projects) {
       const selected = mac.id === activeMac() && project.id === view.arg;
@@ -2457,7 +2467,7 @@ function openProjectSheet() {
     if (selected) row.append(icon("check", "glyph"));
     folders.append(row);
   }
-  nodes.push(sHeading("Folder"), folders);
+  if (selectedProject() !== NO_PROJECT) nodes.push(sHeading("Folder"), folders);
   if (may("approve")) {
     nodes.push(sNavRow("folderPlus", "Add project on this Mac", "", () => {
       closeProjectSheet(false);
@@ -3803,7 +3813,7 @@ function priorityThreads(list, group, projectNames, macId) {
   for (const thread of rows) {
     const row = el("div", "priority-row");
     const asks = Boolean(thread.approval) && mayOn("approve", macId);
-    row.append(homeRow(thread, 0, thread.captain?.name || thread.title, thread.status, projectNames.get(thread.project), false, macId, false, asks ? "Wants to run a command" : ""));
+    row.append(homeRow(thread, 0, thread.captain?.name || thread.title, thread.status, placeName(projectNames, thread), false, macId, false, asks ? "Wants to run a command" : ""));
     if (asks) {
       row.append(approval({ ...thread.approval, who: threadProviderTitle(thread) }, encodeURIComponent(thread.id), macId, true));
     }
@@ -3933,18 +3943,26 @@ function showHome(data) {
       if (projects.length) section.append(sectionLabel(hasMany ? "Projects · " + (envsData?.home?.name || "This Mac") : "Projects"));
       if (!projects.length) {
         section.append(el("p", "hint", may("approve") ? "No projects yet. Tap Add project to start an agent." : "No projects yet. Add one on your Mac."));
+        if (may("send")) {
+          const ask = button("", "row", () => go(newHash(NO_PROJECT.id, "home")));
+          ask.append(icon("chat", "glyph"), el("span", "name", "Ask without a project"), icon("chevron", "row-chevron"));
+          const card = el("div", "flat-list");
+          card.append(ask);
+          section.append(card);
+        }
       }
-      for (const [index, project] of projects.entries()) {
+      const loose = threads.some((t) => !t.project && !t.walled && !leadOf(t));
+      for (const [index, project] of [...projects, ...(loose ? [NO_PROJECT] : [])].entries()) {
         const listEl = el("div", "flat-list");
         listEl.dataset.project = project.id;
         const folders = (data.folders || []).filter((f) => f.project === project.id);
         const head = el("div", "project");
-        const roots = sortThreadsList(threads.filter((t) => !t.captain && t.project === project.id && !leadOf(t)));
+        const roots = sortThreadsList(threads.filter((t) => !t.captain && !leadOf(t) && (project === NO_PROJECT ? !t.project && !t.walled : t.project === project.id)));
         const start = button("", "project-add", () => {
           setEnvPrefs({ lastMac: "home" });
           go("new=" + project.id);
         });
-        start.setAttribute("aria-label", "New thread in " + project.name);
+        start.setAttribute("aria-label", project === NO_PROJECT ? "Ask without a project" : "New thread in " + project.name);
         start.append(shape("svg", { viewBox: "0 0 24 24", "aria-hidden": "true" }));
         start.lastChild.append(shape("path", { d: "M12 5v14M5 12h14" }));
         const open = reveal === project.id || (projectFolds.get(project.id) ?? index === 0);
@@ -3986,7 +4004,7 @@ function showHome(data) {
           }
         }
         const threads = sortThreadsList(rData.threads);
-        const render = (t) => homeRow(t, t.parent ? 1 : 0, t.captain?.name || t.title, t.status, names.get(t.project), false, mac.id, isOff);
+        const render = (t) => homeRow(t, t.parent ? 1 : 0, t.captain?.name || t.title, t.status, placeName(names, t), false, mac.id, isOff);
         const ids = new Set(threads.map((t) => t.id));
         const children = (root) => threads.filter((t) => t.parent === root.id && (isBusyStatus(t.status) || t.status === "Failed")).flatMap((t) => [render(t), ...children(t)]);
         appendThreads(listEl, threads.filter((t) => !ids.has(t.parent)), "mac:" + mac.id, mac.id, isOff, render, children);
@@ -4177,7 +4195,7 @@ function showAgents(data) {
   subtitle(itemsList.length ? (active ? `${active} active · ${itemsList.length} total` : `${itemsList.length} total · all quiet`) : "All quiet");
   const needle = searchingAgents ? agentsSearch.value.trim().toLowerCase() : "";
   const results = needle ? itemsList.filter(({ t, projNames }) =>
-    [t.title, t.captain?.name, t.activity, projNames.get(t.project)].some((value) => value?.toLowerCase().includes(needle))
+    [t.title, t.captain?.name, t.activity, placeName(projNames, t)].some((value) => value?.toLowerCase().includes(needle))
   ) : itemsList;
   const key = JSON.stringify([itemsList.map(({ t, macId }) => [macId, effectiveLevelForMac(macId), t]), data.keepWorking, rowPrefs(), agentFilter, searchingAgents, needle]);
   const focused = document.activeElement === agentsSearch;
@@ -4209,7 +4227,7 @@ function showAgents(data) {
       const card = el("div", "group");
       for (const { t, macId, projNames } of rows) {
         const prefs = rowPrefs();
-        const meta = [projNames.get(t.project), prefs.model && (t.modelLabel || t.provider)];
+        const meta = [placeName(projNames, t), prefs.model && (t.modelLabel || t.provider)];
         if (t.stepsTotal && !prefs.plan) meta.push(`${t.stepsDone || 0}/${t.stepsTotal} steps`);
         if (t.queueCount) meta.push(`${t.queueCount} queued`);
         if (t.contextPercent) meta.push(`${t.contextPercent}% context`);
@@ -6204,7 +6222,7 @@ function showNew(data) {
   else if (Array.isArray(data?.projects)) envListings.set(macId, { ...envListings.get(macId), data, offline: false });
   if (data.background && !remote) syncSky(data.background);
   const cat = remote ? { projects: data.projects || [], providers: data.providers || [] } : data;
-  const project = cat.projects.find((p) => p.id === view.arg);
+  const project = selectedProject() === NO_PROJECT ? NO_PROJECT : cat.projects.find((p) => p.id === view.arg);
   if (!project) return replace("");
   activeThread = null;
   byId("title").textContent = "New thread";
@@ -7204,6 +7222,50 @@ function syncThreadHeaderActions(thread) {
   headerActions.hidden = !caps.showStop && !hasMore;
 }
 
+function openLaterSheet(thread) {
+  const send = (when) => {
+    closeActionSheet(false);
+    if (current !== thread.id) return;
+    sendHeld = false;
+    sendWhen = when;
+    composer.requestSubmit();
+  };
+  const card = el("div", "group flat");
+  const now = button("", "row", () => send(null));
+  now.append(icon("arrowUp", "glyph"), el("span", "name", "Send now"));
+  card.append(now);
+  for (const time of thread.laterTimes) {
+    const row = button("", "row", () => send(time.name));
+    row.append(icon("clockCircle", "glyph"), el("span", "name", time.name), el("span", "row-status", time.at));
+    card.append(row);
+  }
+  const pick = el("div", "row later-pick");
+  const input = el("input");
+  input.type = "datetime-local";
+  input.setAttribute("aria-label", "Pick a time");
+  const set = button("Set", "job-btn is-small", () => send(Math.floor(new Date(input.value).getTime() / 1000)));
+  set.disabled = true;
+  input.addEventListener("input", () => (set.disabled = !(new Date(input.value).getTime() > Date.now())));
+  pick.append(input, set);
+  card.append(pick);
+  openActionSheet("Send later", [card]);
+}
+
+function laterBubble(thread, waiting, canSend) {
+  const node = el("div", "user", waiting.text || "Image");
+  const line = el("div", waiting.held ? "later-line is-held" : "later-line");
+  line.append(icon("clockCircle", "glyph"), el("span", "", waiting.when));
+  if (canSend) {
+    const ask = (action) => act(thread, `later/${waiting.id}`, { action }, "later" + waiting.id, { 409: "It was already sent or removed." });
+    line.append(
+      button("Send now", "job-btn is-small", () => ask("send")),
+      button("Remove", "job-btn is-small", () => confirm("Remove this message?") && ask("remove")),
+    );
+  }
+  node.append(line);
+  return node;
+}
+
 function openSnoozeSheet(thread, macId) {
   const card = el("div", "group flat");
   for (const time of thread.snoozeTimes) {
@@ -7364,6 +7426,7 @@ function openThreadActionsSheet() {
     const row = button("", "row", () => {
       closeActionSheet(false);
       if (thread.project) go(newHash(thread.project, caps.macId));
+      else if (!thread.captain && !thread.walled && !caps.remote) go(newHash(NO_PROJECT.id, "home"));
       else openProjectSheet();
     });
     row.append(icon("compose", "glyph"), el("span", "name", "New thread"), icon("chevron", "row-chevron"));
@@ -7372,7 +7435,7 @@ function openThreadActionsSheet() {
 
   const projects = caps.remote ? (envListings.get(caps.macId)?.data?.projects || []) : projectsCache;
   const about = [
-    projects.find((p) => p.id === thread.project)?.name,
+    placeName(new Map(projects.map((p) => [p.id, p.name])), thread),
     caps.remote ? macInfo(caps.macId)?.name : "",
     caps.showModel ? "" : [threadProviderTitle(thread), thread.modelLabel].filter(Boolean).join(" · "),
   ].filter(Boolean).join(" · ");
@@ -10020,7 +10083,7 @@ function showThread(data) {
   const jobs = thread.jobs || null;
   const openReports = [...openJobReports];
   const jobStops = [...sending].filter((k) => k.startsWith("jobstop"));
-  const key = macId + ":" + current + JSON.stringify([level, canSendHere, canApproveHere, locked, items, ran, planOffer, planBy, thread.engine, thread.status, thread.queue, thread.crew, jobs, openReports, jobStops, thread.model, thread.effort, thread.settled, thread.snoozedUntil, thread.changes, thread.hasRepo, outbound, ruleKey]);
+  const key = macId + ":" + current + JSON.stringify([level, canSendHere, canApproveHere, locked, items, ran, planOffer, planBy, thread.engine, thread.status, thread.queue, thread.later, thread.crew, jobs, openReports, jobStops, thread.model, thread.effort, thread.settled, thread.snoozedUntil, thread.changes, thread.hasRepo, outbound, ruleKey]);
   if (key === shown) return;
   const isInitial = seededThread !== `${macId}:${current}`;
   const atEnd = isInitial || pinnedToBottom;
@@ -10096,6 +10159,10 @@ function showThread(data) {
     nodes.push(cached("plan-offer:" + current, { planOffer, picked, canSend }, () => planOfferCard(planOffer, picked, canSend), false));
   }
   for (const text of thread.queue) nodes.push(cached("queue:" + text, text, () => el("div", "user queued", "Queued: " + text), false));
+  for (const waiting of thread.later || []) {
+    const canSend = canSendHere && !locked && !remote;
+    nodes.push(cached("later:" + waiting.id, { waiting, canSend }, () => laterBubble(current, waiting, canSend), false));
+  }
   for (const out of keptOutbound) nodes.push(cached("out:" + out.id, out, () => pendingBubble(out), true));
   if (offer && ruleState) nodes.push(cached("rule:" + offer.id, ruleKey, () => renderRuleCard(thread.id, offer, ruleState), false));
   if ((thread.settled || thread.snoozed) && !locked) {
@@ -10115,7 +10182,7 @@ function showThread(data) {
   }
   if (!nodes.length) {
     const pList = remote ? (envListings.get(macId)?.data?.projects || []) : projectsCache;
-    nodes.push(landing(pList.find((p) => p.id === thread.project)?.name, thread.captain));
+    nodes.push(landing(placeName(new Map(pList.map((p) => [p.id, p.name])), thread), thread.captain));
   }
   place(nodes);
   if (atEnd) {
@@ -12250,7 +12317,7 @@ function route() {
     const macId = activeMac();
     const remote = isRemoteMac(macId);
     const pList = remote ? (envListings.get(macId)?.data?.projects || []) : projectsCache;
-    const project = pList.find((p) => p.id === view.arg);
+    const project = selectedProject() || pList.find((p) => p.id === view.arg);
     const mac = remote ? macInfo(macId) : null;
     if (project) {
       subtitle([project.name, mac?.name].filter(Boolean).join(" · "));
@@ -12734,12 +12801,22 @@ unarchiveBtn.addEventListener("click", () => {
 });
 let sendHoldTimer = 0;
 let sendAltMode = "";
+let sendHeld = false;
+let sendWhen = null;
 sendBtn.addEventListener("pointerdown", (event) => {
-  if (view.name !== "thread" || !activeThread?.busy || sendBtn.disabled) return;
+  sendHeld = false;
+  if (view.name !== "thread" || !activeThread || sendBtn.disabled) return;
+  if (!activeThread.busy && (!activeThread.laterTimes || isRemoteMac(activeMac()))) return;
   if (event.button !== undefined && event.button !== 0) return;
   clearTimeout(sendHoldTimer);
   sendAltMode = "";
   sendHoldTimer = setTimeout(() => {
+    if (!activeThread?.busy) {
+      if (!activeThread?.laterTimes) return;
+      sendHeld = true;
+      openLaterSheet(activeThread);
+      return;
+    }
     const other = chatPrefs().run === "steer" ? "queue" : "steer";
     sendAltMode = other;
     sendBtn.classList.add("is-alt-mode");
@@ -12749,6 +12826,7 @@ sendBtn.addEventListener("pointerdown", (event) => {
 for (const ev of ["pointerup", "pointercancel", "pointerleave"]) {
   sendBtn.addEventListener(ev, () => {
     clearTimeout(sendHoldTimer);
+    setTimeout(() => (sendHeld = false), 300);
     sendBtn.classList.remove("is-alt-mode");
     if (ev !== "pointerup" || sendBtn.disabled) {
       const hadAlt = Boolean(sendAltMode);
@@ -12784,6 +12862,9 @@ pickerEffort.addEventListener("change", () => {
 });
 composer.addEventListener("submit", async (event) => {
   event.preventDefault();
+  const when = sendWhen;
+  sendWhen = null;
+  if (sendHeld) return;
   const altMode = sendAltMode;
   clearTimeout(sendHoldTimer);
   sendAltMode = "";
@@ -12866,6 +12947,26 @@ composer.addEventListener("submit", async (event) => {
 
   const thread = current;
   const targetMac = activeMac();
+  if (when !== null) {
+    const body = { text, id: draftId(key, text, attachments), when };
+    if (attachments.length) body.attachments = attachments;
+    const kept = await act(thread, "messages", body, "send" + body.id, {
+      400: LEO_ONLY,
+      403: WALLED_FILE,
+      409: "That time has passed, or ten messages are already waiting.",
+      413: "Attachments exceed the size limit.",
+    });
+    if (!kept) return;
+    draft = null;
+    unsent.delete(key);
+    keptKeys.delete(key);
+    clearSentFiles(thread, sentLocalIds);
+    if (current === thread && message.value.trim() === text) {
+      message.value = "";
+      updateComposerControls(true);
+    }
+    return;
+  }
   const reqId = draftId(draftKey(), text, isRemoteMac(targetMac) ? [] : attachments);
   const sendMode = altMode || chatPrefs().run;
   const hasImages = !isRemoteMac(targetMac) && files.some((f) => f.image);

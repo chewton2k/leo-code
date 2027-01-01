@@ -39,6 +39,7 @@ pub(super) enum ToastAction {
     Restart(PathBuf), Unarchive(String),
     Unsettle(Vec<String>),
     Unsnooze(String, bool),
+    PutLater(String, crate::state::Later),
     Refile(crate::core::folders::Refile),
     UndoMove(Box<crate::core::moves::Moved>),
     OpenProject(String),
@@ -272,6 +273,7 @@ impl App {
                     self.core.undo_snooze(&id, settled);
                     self.pinned_at = Some((id, Instant::now()));
                 }
+                Some((_, ToastAction::PutLater(thread, later))) => self.core.put_later(&thread, later),
                 Some((_, ToastAction::Refile(undo))) => self.core.undo_refile(undo),
                 Some((_, ToastAction::UndoMove(moved))) => self.undo_move(&moved),
                 Some((_, ToastAction::Unarchive(id))) => self.core.set_archived(&id, false),

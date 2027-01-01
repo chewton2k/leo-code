@@ -34,6 +34,7 @@ Native desktop app (Rust, eframe/egui 0.35, wgpu) that runs and orchestrates Cla
 | `src/core/suggest.rs` | a likely next message after a reply: when one may be shown, asking for it, and what text is refused |
 | `src/core/folders.rs` | folders inside a project, which are only a label on its threads: making, renaming, ordering, filing and undo |
 | `src/core/snooze.rs` | snoozed threads: what puts one away, what brings it back, and the times offered |
+| `src/core/later.rs` | messages that wait for a time: what holds one back, sending it once, and when a plan limit resets |
 | `src/core/schedule.rs` | scheduled runs: when each is next due, firing it once, and its thread |
 | `src/core/pulls.rs` | watches a thread's pull request: fetching the base branch and asking for conflict resolution, fixing failed checks up to a cap, committing each fix, pushing it when the person clicks Push, merging when ready; whether a folder's Git hooks may run (`ship_hooks`) |
 | `src/core/moves.rs` | moving a thread to another project, what keeps it where it is, and undoing the move |
@@ -69,7 +70,7 @@ Native desktop app (Rust, eframe/egui 0.35, wgpu) that runs and orchestrates Cla
 | `src/ui/sidebar.rs` | the project bar, the project and thread list, and the fixed sidebar button |
 | `src/ui/peek.rs` | the card beside a thread in the sidebar while the pointer rests on it: what it did, its branch, model and pull requests |
 | `src/ui/carry.rs` | dragging projects and threads in the sidebar: reordering, combining projects and splitting them up |
-| `src/ui/later.rs` | the menu of times, the "Pick a time" card, and snoozing from them |
+| `src/ui/later.rs` | the menu of times, the "Pick a time" card, snoozing from them, and the Send later menu and waiting rows |
 | `src/ui/nav.rs` | back and forward between pages: mouse side buttons and two-finger swipes |
 | `src/ui/limits.rs` | the sidebar's usage button and the Usage window: plan limits, weekly use, tokens |
 | `src/ui/spend.rs` | the Usage window's Cost and Tokens pages |

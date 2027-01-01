@@ -102,6 +102,7 @@ impl App {
         for section in order.clone() {
             let no_project = self.focused.as_ref().is_some_and(|(_, t)| t.project.is_empty());
             if section == Section::Agent && self.focused.is_none()
+                || section == Section::Workspace && self.focused.is_none() && self.project.as_deref() == Some("")
                 || section == Section::Git && (no_project || self.side.dir.is_none())
                 || section == Section::Task && task.is_empty()
                 || !self.section_shown(section)

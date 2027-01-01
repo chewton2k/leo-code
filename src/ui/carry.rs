@@ -401,7 +401,7 @@ impl App {
                 }
             }
             _ => {
-                let more = egui::containers::menu::SubMenuButton::from_button(egui::Button::new((ico(icon::ARROW_RIGHT).size(14.0), "Move to")).right_text(ico(icon::CARET_RIGHT).size(12.0)));
+                let more = egui::containers::menu::SubMenuButton::from_button(egui::Button::new((ico(icon::ARROW_RIGHT).size(14.0), if t.project.is_empty() { "Move to project" } else { "Move to" })).right_text(ico(icon::CARET_RIGHT).size(12.0)));
                 more.ui(ui, |ui| {
                     menu_rows(ui);
                     ui.set_width(200.0);
@@ -433,8 +433,12 @@ impl App {
         let words = {
             let st = self.core.lock();
             st.thread(&thread).and_then(|t| {
-                let (from, to) = (&st.project(&t.project)?.name, &st.project(&project)?.name);
-                Some((format!("Move to {to}?"), format!("{} continues there with a summary. Files it changed stay in {from}.", t.provider.spoken())))
+                let to = &st.project(&project)?.name;
+                let stay = match st.project(&t.project) {
+                    Some(from) => format!("Files it changed stay in {}.", from.name),
+                    None => "Files it made stay in its own folder.".into(),
+                };
+                Some((format!("Move to {to}?"), format!("{} continues there with a summary. {stay}", t.provider.spoken())))
             })
         };
         let Some((title, body)) = words else {

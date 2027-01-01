@@ -830,6 +830,15 @@ impl App {
                     clicked = Some(FirstRunEffect::OpenProject);
                 }
                 ui.add_space(8.0);
+                let ask = ui.add(egui::Button::new(RichText::new("Ask without a project").color(p().muted)).frame_when_inactive(false).corner_radius(8).min_size(egui::vec2(0.0, 30.0)));
+                if ask.gained_focus() {
+                    ask.scroll_to_me(None);
+                }
+                self.hot.insert("first-run-ask", ask.rect);
+                if ask.clicked() {
+                    clicked = Some(FirstRunEffect::Ask);
+                }
+                ui.add_space(8.0);
                 ui.label(RichText::new("A folder, a Git URL or a past terminal chat").size(12.0).color(p().faint));
                 ui.add_space(24.0);
             });
@@ -878,6 +887,7 @@ impl App {
             }
             FirstRunEffect::Settings => self.open_providers(),
             FirstRunEffect::OpenProject => self.open_project(),
+            FirstRunEffect::Ask => self.ask_without_project(),
         }
     }
 
@@ -1005,6 +1015,7 @@ impl App {
         let home = std::env::var("HOME").unwrap_or_default();
         let shown = tilde(&full_path, &home);
         let captain = self.focused_captain();
+        let outside = self.no_project();
         let is_new_thread = self.thread.is_none();
         let uncommitted = if is_new_thread && !full_path.is_empty() {
             self.uncommitted.count(ui.ctx(), &full_path).filter(|&n| n > 0)
@@ -1038,6 +1049,10 @@ impl App {
                 }
                 ui.add_space(24.0);
                 self.captain_starters(ui);
+                return;
+            }
+            if outside {
+                ui.label(RichText::new("What do you want to know?").font(medium(22.0)).color(p().text));
                 return;
             }
             if is_new_thread && !project_name.is_empty() {
@@ -2194,6 +2209,13 @@ impl App {
                                 self.core.switch_provider(&t.id, provider, &model, None);
                             }
                         });
+                    }
+                }
+                Kind::Notice if item.text.ends_with(crate::core::moves::LEFT_BEHIND) && !item.detail.is_empty() => {
+                    let ink = arrive(ui, item, p().muted, old);
+                    ui.add(egui::Label::new(RichText::new(&item.text).color(ink)).wrap());
+                    if ui.add(secondary_button("Show in Finder")).on_hover_text(&item.detail).clicked() {
+                        details::open_in(None, item.detail.clone());
                     }
                 }
                 Kind::Notice if model_switch_notice(&item.text) => {
@@ -4285,6 +4307,7 @@ enum FirstRunEffect {
     Stop,
     Settings,
     OpenProject,
+    Ask,
 }
 
 impl FirstRunEffect {
@@ -6595,6 +6618,20 @@ mod tests {
 
         first_run_click(&mut app, &ctx, size, "first-run-open");
         assert!(app.import.is_some());
+    }
+
+    #[test]
+    fn first_run_can_ask_without_a_project() {
+        let dir = crate::core::tests::TestDir::new();
+        let mut app = first_run_app(&dir);
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let size = egui::vec2(940.0, 900.0);
+        first_run_frame(&mut app, &ctx, size, vec![]);
+        first_run_click(&mut app, &ctx, size, "first-run-ask");
+        assert!(app.project.as_deref() == Some("") && app.composing);
+        first_run_frame(&mut app, &ctx, size, vec![]);
+        assert!(app.hot.contains_key("project-picker") && app.no_project());
     }
 
     #[test]

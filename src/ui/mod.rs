@@ -43,6 +43,7 @@ mod spend;
 mod task;
 mod media;
 mod nav;
+pub(crate) use later::{evening, when as later_when};
 pub(crate) use media::{PAGE_CAP as MEDIA_PAGE_CAP, file_refs as media_file_refs, is_picture, resolve as media_resolve};
 mod palette;
 mod picker;
@@ -252,6 +253,7 @@ pub struct App {
     active_at: Instant,
     agents_busy: bool,
     listed: Option<Arc<sidebar::SidebarList>>,
+    left_files: Option<(String, Job<usize>, usize)>,
     changes_job: Option<(String, Job<Result<crate::git::ChangeView, String>>)>,
     git_job: Option<GitJob>,
     review: diff::Review,
@@ -446,7 +448,7 @@ impl App {
         let settings = st.settings.clone();
         let folds = st.folds.clone();
         let thread = st.threads.iter().rev().find(|t| {
-            t.parent.is_none() && !t.is_side_chat() && !t.archived && !t.settled && t.snooze.is_none() && st.project(&t.project).is_some_and(|p| !p.archived)
+            t.parent.is_none() && !t.is_side_chat() && !t.archived && !t.settled && t.snooze.is_none() && !State::is_captain_lead(t) && st.place(t).is_some_and(|(_, closed)| !closed)
         });
         let project = thread.map(|t| t.project.clone()).or_else(|| st.projects.iter().find(|p| !p.archived).map(|p| p.id.clone()));
         let thread = thread.map(|t| t.id.clone());
@@ -555,6 +557,7 @@ impl App {
             active_at: Instant::now(),
             agents_busy: false,
             listed: None,
+            left_files: None,
             changes_job: None,
             git_job: None,
             review: Default::default(),
@@ -805,9 +808,10 @@ impl App {
         self.clear_remote();
         self.editor.expanded = false;
         self.shells.wants_focus = false;
+        let none = self.no_project();
         let st = self.core.lock();
         if self.project.as_ref().is_some_and(|id| st.project(id).is_none_or(|p| p.archived)) {
-            self.project = st.projects.iter().find(|p| !p.archived).map(|p| p.id.clone());
+            self.project = st.projects.iter().find(|p| !p.archived).map(|p| p.id.clone()).or_else(|| none.then(String::new));
             self.drawer_shells.discard_shown();
         }
         drop(st);
@@ -822,13 +826,49 @@ impl App {
         self.focus_composer = true;
     }
 
+    fn ask_without_project(&mut self) {
+        self.new_thread();
+        if self.project.as_deref() != Some("") {
+            self.project = Some(String::new());
+            self.drawer_shells.discard_shown();
+        }
+    }
+
+    fn no_project(&self) -> bool {
+        self.project.as_deref() == Some("") && self.thread.as_deref().is_none_or(|id| self.core.lock().thread(id).is_some_and(|t| t.captain.is_none()))
+    }
+
+    fn start_in(&mut self, id: String) {
+        self.sync_draft();
+        let from = self.project.clone().unwrap_or_default();
+        if from == id || self.thread.is_some() {
+            return;
+        }
+        let images = composer::take_images(Some(&from));
+        let (text, pastes) = (std::mem::take(&mut self.draft), std::mem::take(&mut self.pastes));
+        self.desk.forget(&from);
+        if id.is_empty() {
+            self.ask_without_project();
+        } else {
+            self.select_project(id.clone());
+            self.composing = true;
+        }
+        self.sync_draft();
+        images.into_iter().for_each(|path| composer::add_image(&id, path));
+        if self.draft.trim().is_empty() {
+            (self.draft, self.pastes) = (text, pastes);
+        } else if !text.trim().is_empty() {
+            self.draft = format!("{}\n\n{}", self.draft.trim_end(), composer::expand_pastes(&text, &pastes));
+        }
+    }
+
     fn draft_key(&self) -> Option<&str> {
         self.thread.as_deref().or(self.project.as_deref())
     }
 
     /// Drafts follow their thread or project.
     fn sync_draft(&mut self) {
-        if self.thread.is_none() && self.project.as_deref() == Some("") {
+        if self.thread.is_none() && !self.composing && self.project.as_deref() == Some("") {
             self.project = self.core.lock().projects.iter().find(|p| !p.archived).map(|p| p.id.clone());
         }
         self.seed_defaults();
@@ -913,7 +953,7 @@ impl App {
 
     fn can_copy(&self) -> bool {
         let st = self.core.lock();
-        self.project.as_ref().and_then(|id| st.project(id)).is_none_or(|p| !p.holds_repos)
+        self.project.as_deref() != Some("") && self.project.as_ref().and_then(|id| st.project(id)).is_none_or(|p| !p.holds_repos)
     }
 
     fn page_open(&self) -> bool {
@@ -934,10 +974,20 @@ impl App {
     }
 
     fn send(&mut self) {
+        self.send_at(None);
+    }
+
+    fn send_at(&mut self, when: Option<(i64, Option<Provider>)>) {
         if self.remote_open() {
             return;
         }
         self.sync_draft();
+        if let Some((at, _)) = when
+            && let Some(why) = self.later_blocked().or_else(|| (at <= crate::core::unix_now()).then_some("That time has passed. Pick another."))
+        {
+            self.toast_as(Tone::Warn, why);
+            return;
+        }
         if composer::PASTING.load(std::sync::atomic::Ordering::SeqCst) > 0 {
             return;
         }
@@ -1005,7 +1055,7 @@ impl App {
         let id = match &self.thread {
             Some(t) => t.clone(),
             None => {
-                let t = self.core.new_thread(&project, self.provider, &self.model, None);
+                let t = if project.is_empty() { self.core.new_chat(self.provider, &self.model) } else { self.core.new_thread(&project, self.provider, &self.model, None) };
                 let effort = self.effort.clone();
                 self.core.edit(&t, |x| {
                     x.effort = Some(effort).filter(|e| !e.is_empty());
@@ -1022,8 +1072,17 @@ impl App {
                 t
             }
         };
-        self.core.send_with(&id, &text, images);
-        self.record_rule_offer(&id, &raw_text);
+        if let Some((at, reset_of)) = when {
+            let paths = images.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+            if let Err(why) = self.core.send_later(&id, &text, paths, at, reset_of) {
+                images.into_iter().for_each(|path| composer::add_image(&id, path));
+                self.toast_as(Tone::Warn, why);
+                return;
+            }
+        } else {
+            self.core.send_with(&id, &text, images);
+            self.record_rule_offer(&id, &raw_text);
+        }
         self.clear_draft();
         self.focus_composer = true;
     }
@@ -1339,8 +1398,10 @@ impl App {
         let list = self.sidebar_list();
         let query = ui.data(|d| d.get_temp::<String>(egui::Id::new(sidebar::FILTER))).unwrap_or_default();
         let sections = self.rows(&list, None, &query, &Default::default());
-        let mut threads = match sections.of(&project) {
+        let none = self.no_project();
+        let mut threads = match sections.of(&project).filter(|_| none || !project.is_empty()) {
             Some(section) => section.threads(),
+            None if none => vec![],
             None => list.captains().into_iter().filter(|t| t.project == project).collect(),
         };
         if query.is_empty() && ui.data(|d| d.get_temp::<bool>(egui::Id::new(sidebar::SETTLED))).unwrap_or(false) {
@@ -2027,7 +2088,10 @@ impl App {
 
     fn leave_dialog(&mut self, ctx: &egui::Context) {
         let Some(how) = &self.leaving else { return };
-        let count = crate::core::agents_at_work(&self.core.lock());
+        let (count, waiting) = {
+            let st = self.core.lock();
+            (crate::core::agents_at_work(&st), st.waiting_messages(crate::core::unix_now()))
+        };
         if count == 0 {
             self.leaving = None;
             return;
@@ -2039,6 +2103,10 @@ impl App {
             ui.spacing_mut().item_spacing = egui::vec2(8.0, 5.0);
             ui.add(egui::Label::new(RichText::new(title).font(medium(16.0)).color(p().text)).wrap());
             ui.add(egui::Label::new(RichText::new(format!("{they} stop if you {}.", verb.to_lowercase())).color(p().muted)).wrap());
+            if waiting > 0 {
+                let words = if waiting == 1 { "1 message is waiting to be sent.".to_string() } else { format!("{waiting} messages are waiting to be sent.") };
+                ui.add(egui::Label::new(RichText::new(words).color(p().muted)).wrap());
+            }
             ui.add_space(15.0);
             ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 32.0), Layout::right_to_left(Align::Center), |ui| {
                 let stay = ui.add(primary_button("Keep working").min_size(egui::vec2(0.0, 32.0)));
@@ -3107,6 +3175,8 @@ mod tests {
         assert!(words.iter().any(|w| w == "1 agent is still working") && words.iter().any(|w| w == "It’ll stop if you quit."), "{words:?}");
         set(&app, &leads[1], Status::WaitingApproval);
         assert!(frame(&mut app, vec![]).iter().any(|w| w == "2 agents are still working"));
+        app.core.send_later(&leads[0], "and the docs", vec![], crate::core::unix_now() + 600, None).unwrap();
+        assert!(frame(&mut app, vec![]).iter().any(|w| w == "1 message is waiting to be sent."));
         for stay in [Key::Enter, Key::Escape] {
             open(&mut app, Leaving::Quit);
             frame(&mut app, vec![key(stay, none)]);

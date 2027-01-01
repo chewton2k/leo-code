@@ -21,6 +21,7 @@ pub fn start(core: &Arc<Core>) {
             std::thread::sleep(TICK);
             let Some(core) = weak.upgrade() else { return };
             core.tend_runs(TICK.as_secs());
+            core.send_due(unix_now());
             core.run_schedules(unix_now());
         }
     });

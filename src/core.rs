@@ -20,6 +20,7 @@ pub(crate) mod pictures;
 pub(crate) mod pulls;
 pub(crate) mod pr_helper;
 mod review;
+pub(crate) mod later;
 mod run;
 mod settle;
 pub(crate) mod suggest;
@@ -1511,6 +1512,19 @@ impl Core {
         })
     }
 
+    pub fn new_chat(&self, provider: Provider, model: &str) -> String {
+        let id = self.new_thread("", provider, model, None);
+        let home = self.store.chat_home(&id);
+        let _ = std::fs::create_dir_all(&home);
+        self.edit(&id, |t| t.cwd = Some(home.to_string_lossy().into_owned()));
+        id
+    }
+
+    fn keep_home(&self, thread: &str) -> Result<(), String> {
+        let home = self.lock().thread(thread).filter(|t| t.project.is_empty()).and_then(|t| t.cwd.clone());
+        home.map_or(Ok(()), |home| std::fs::create_dir_all(home).map_err(|e| format!("Could not make this thread's folder: {e}")))
+    }
+
     /// A thread that carries on a terminal chat, or `None` when a thread already holds that session.
     pub fn import_chat(&self, project: &str, chat: &crate::chats::Chat, items: Vec<Item>) -> Option<String> {
         self.update(|st| {
@@ -2075,18 +2089,25 @@ impl Core {
                 t.queue_insert(t.queue.len(), text, images);
                 None
             } else {
-                let next = st.thread(thread).and_then(|t| auto_next(st, t));
-                let (main, note) = project_place(st, thread);
-                let t = st.thread_mut(thread)?;
-                let why = self.auto_apply(t, next);
-                let start = self.start_request(t, (&main, note), text, images);
-                set_why(t, why);
-                self.save_thread(t);
+                let start = self.start_asked(st, thread, text, images)?;
+                if let Some(t) = st.thread(thread) {
+                    self.save_thread(t);
+                }
                 Some(start)
             };
             self.store.save_meta(st);
             start
         })
+    }
+
+    fn start_asked(&self, st: &mut State, thread: &str, text: String, images: Vec<String>) -> Option<TurnStart> {
+        let next = st.thread(thread).and_then(|t| auto_next(st, t));
+        let (main, note) = project_place(st, thread);
+        let t = st.thread_mut(thread)?;
+        let why = self.auto_apply(t, next);
+        let start = self.start_request(t, (&main, note), text, images);
+        set_why(t, why);
+        Some(start)
     }
 
     /// Put `text` into a running turn without waiting for it to end; an idle thread just gets a normal send.
@@ -2672,6 +2693,11 @@ impl Core {
         std::thread::spawn(move || {
             core.lift_workers(&id);
             core.end_fix_shells();
+            if let Err(error) = core.keep_home(&id) {
+                core.end_turn(&id, turn, TurnEnd::SendFailed(error));
+                core.wake(&id);
+                return;
+            }
             let prepared = {
                 let _cleanup = core.worktree_cleanup.lock().unwrap();
                 core.restore_thread_worktree(&id).map(|()| core.prepare_worktree(&id, turn))
@@ -3619,12 +3645,20 @@ impl Core {
             for t in st.threads.iter().filter(|t| ids.contains(&t.id) && State::is_captain_lead(t)) {
                 self.memory.forget_journal(&self.store, &t.id);
             }
+            let homes: Vec<_> = st.threads.iter().filter(|t| ids.contains(&t.id) && t.parent.is_none()).map(|t| (self.store.chat_home(&t.id), t.project.is_empty())).collect();
             st.threads.retain(|t| !ids.contains(&t.id));
             for id in &ids {
                 self.store.remove_items(id);
                 self.store.remove_captain_home(id);
             }
-            let states: Vec<_> = ids.iter().map(|id| self.store.dir().join("agy").join(id)).filter(|state| state.exists()).collect();
+            let mut states: Vec<_> = ids.iter().map(|id| self.store.dir().join("agy").join(id)).filter(|state| state.exists()).collect();
+            for (home, own) in homes.into_iter().filter(|(home, _)| home.exists()) {
+                if own {
+                    states.push(home);
+                } else {
+                    let _ = std::fs::remove_dir(home);
+                }
+            }
             if !states.is_empty() {
                 std::thread::spawn(move || states.iter().for_each(|state| drop(std::fs::remove_dir_all(state))));
             }
@@ -3895,7 +3929,7 @@ impl Core {
 
     pub fn set_folded(&self, mut folded: HashSet<String>) {
         self.update(|st| {
-            folded.retain(|id| st.project(id).is_some());
+            folded.retain(|id| id.is_empty() || st.project(id).is_some());
             st.folded = folded;
             self.store.save_meta(st);
         });
@@ -4055,6 +4089,7 @@ pub(crate) fn blank_thread<'a>(st: &'a mut State, project: &str, provider: Provi
         usage: Default::default(),
         turn: 0,
         archived: false,
+        later: vec![],
         queue: vec![],
         queue_images: vec![],
         settled: false, snooze: None, folder: None, asked_at: 0, kept: false, settled_pull: 0, merged: false, pinned: false, place: 0,
@@ -5067,6 +5102,7 @@ pub(crate) mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(self.0.with_extension("captains"));
             let _ = std::fs::remove_dir_all(self.0.with_extension(crate::state::COMBINED));
+            let _ = std::fs::remove_dir_all(self.0.with_extension(crate::state::CHATS));
             // The store's writer thread may still be finishing a save, which makes one removal fail on a new file.
             for _ in 0..50 {
                 if std::fs::remove_dir_all(&self.0).is_ok() || !self.0.exists() {

@@ -17,6 +17,7 @@ const SETTLED_HEIGHT: f32 = 34.0;
 pub(super) struct SidebarList {
     revision: u64,
     pub(super) projects: Vec<Project>,
+    none: Project,
     pub(super) threads: Vec<Thread>,
     pub(super) folders: Vec<Folder>,
     index: HashMap<String, usize>,
@@ -553,14 +554,14 @@ impl App {
             let index: HashMap<_, _> = threads.iter().enumerate().map(|(at, t)| (t.id.clone(), at)).collect();
             let agents = agent_counts(&threads).into_iter().map(|(id, counts)| (id.to_string(), counts)).collect();
             let lead = |t: &&Thread| {
-                !t.archived && t.parent.is_none() && !t.is_side_chat() && !State::is_captain_lead(t)
-                    && st.project(&t.project).is_some_and(|p| !p.archived)
+                !t.archived && t.parent.is_none() && !t.is_side_chat() && !State::is_captain_lead(t) && !(t.project.is_empty() && t.walled)
+                    && st.place(t).is_some_and(|(_, closed)| !closed)
             };
             let settled = settled_order(threads.iter().filter(|t| t.settled && lead(t)).collect()).iter().map(|t| index[&t.id]).collect();
             let mut snoozed: Vec<&Thread> = threads.iter().filter(|t| !t.settled && t.snooze.is_some() && lead(t)).collect();
             snoozed.sort_by_key(|t| (t.snooze.map(|s| s.until), t.pair.clone()));
             let snoozed = snoozed.iter().map(|t| index[&t.id]).collect();
-            Arc::new(SidebarList { revision: self.core.revision(), projects: st.projects.clone(), folders: st.folders.clone(), threads, index, agents, settled, snoozed })
+            Arc::new(SidebarList { revision: self.core.revision(), projects: st.projects.clone(), none: Project::none(), folders: st.folders.clone(), threads, index, agents, settled, snoozed })
         };
         self.listed = Some(list.clone());
         list
@@ -831,7 +832,7 @@ impl App {
                 _ => continue,
             };
             let crew = standing(t) || t.parent.as_deref().and_then(|id| list.get(id)).is_some_and(standing);
-            let place = if crew { "" } else { list.main_of(&t.project) };
+            let place = if crew { "" } else if t.project.is_empty() { NO_PROJECT } else { list.main_of(&t.project) };
             let seen = news.entry(place.to_string()).or_default();
             if state > *seen {
                 *seen = state;
@@ -861,9 +862,10 @@ impl App {
         let all = bar_cell(ui, "All projects", self.bar.is_none());
         let ink = if self.bar.is_none() || all.hovered() { p().text } else { p().muted };
         ui.painter().text(all.rect.center(), egui::Align2::CENTER_CENTER, icon::SQUARES_FOUR, icon_font(19.0), ink);
-        bar_dot(ui, all.rect, of(""));
+        let (crew, loose) = (of(""), of(NO_PROJECT));
+        bar_dot(ui, all.rect, if loose > crew { loose } else { crew });
         self.hot.insert("bar-all", all.rect);
-        if all.on_hover_text(format!("All projects{}", of("").words().replace(" · ", " · Captains: "))).clicked() {
+        if all.on_hover_text(format!("All projects{}{}", crew.words().replace(" · ", " · Captains: "), loose.words().replace(" · ", " · No project: "))).clicked() {
             self.show_project(None);
         }
         let (rule, _) = ui.allocate_exact_size(egui::vec2(BAR_CELL, 5.0), Sense::hover());
@@ -1089,6 +1091,17 @@ impl App {
         }
         if let Some(id) = ui.data(|data| data.get_temp::<String>(delete_id)) {
             if let Some(t) = threads.iter().find(|t| t.id == id) {
+                let outside = t.project.is_empty() && t.captain.is_none();
+                if outside && self.left_files.as_ref().is_none_or(|(of, ..)| *of != id) {
+                    let home = self.core.store.chat_home(&id);
+                    self.left_files = Some((id.clone(), spawn_job(ui.ctx(), move || crate::core::moves::count_files(&home)), 0));
+                }
+                if let Some((_, job, files)) = &mut self.left_files
+                    && let Some(found) = details::take(job)
+                {
+                    *files = found;
+                }
+                let files = self.left_files.as_ref().map_or(0, |(.., files)| *files);
                 let body = {
                     let st = self.core.lock();
                     let family = st.family_ids(&id);
@@ -1103,7 +1116,13 @@ impl App {
                         (false, 1) => "The chat and its worker are removed.".into(),
                         (false, n) => format!("The chat and its {n} workers are removed."),
                     };
-                    let kept = if has_worktree { "The project folder and merged commits stay." } else { "The files it changed stay." };
+                    let kept = if outside {
+                        match files {
+                            0 => "This can't be undone.".to_string(),
+                            1 => "Its 1 file is deleted too.".into(),
+                            n => format!("Its {} are deleted too.", crate::core::moves::files_word(n)),
+                        }
+                    } else if has_worktree { "The project folder and merged commits stay.".into() } else { "The files it changed stay.".into() };
                     format!("{removed} {kept}")
                 };
                 let (core, tid) = (self.core.clone(), id.clone());
@@ -1120,6 +1139,8 @@ impl App {
                 ui.data_mut(|data| data.remove::<Phase>(delete_id.with("phase")));
                 self.forget(None);
             }
+        } else {
+            self.left_files = None;
         }
     }
 
@@ -1143,7 +1164,7 @@ impl App {
         let hit = |p: &Project| !filtering || named(p) || list.folders.iter().any(|f| f.project == p.id && called(f)) || scope.iter().any(|t| t.project == p.id && visible.contains(t.id.as_str()));
         let held = |p: &Project| shown.iter().any(|main| main.holds_repos && p.parent.as_ref() == Some(&main.id));
         let section = |project: &'a Project, inside: bool, repos: Vec<Section<'a>>| {
-            let mut leads: Vec<&'a Thread> = scope.iter().copied().filter(|t| t.project == project.id && t.parent.is_none() && visible.contains(t.id.as_str())).rev().collect();
+            let mut leads: Vec<&'a Thread> = scope.iter().copied().filter(|t| t.project == project.id && !(t.project.is_empty() && t.walled) && t.parent.is_none() && visible.contains(t.id.as_str())).rev().collect();
             let had_threads = !leads.is_empty();
             leads.retain(|t| filtering || !t.settled && t.snooze.is_none());
             let leads = arrange(leads, sort, |t| list.agents(&t.id).1 > 0, |t| self.thread_unread(t));
@@ -1164,12 +1185,15 @@ impl App {
             }
             Section { project, inside, folded: !filtering && folded.contains(&project.id), had_threads, pinned, folders, loose, repos }
         };
-        let sections = shown.iter().copied().filter(|p| !held(p)).filter_map(|main| {
+        let mut sections: Vec<_> = shown.iter().copied().filter(|p| !held(p)).filter_map(|main| {
             let repos: Vec<_> = shown.iter().copied()
                 .filter(|repo| main.holds_repos && repo.parent.as_ref() == Some(&main.id) && (named(main) || hit(repo)))
                 .map(|repo| section(repo, true, vec![])).collect();
             (hit(main) || !repos.is_empty()).then(|| section(main, false, repos))
         }).collect();
+        if bar.is_none() {
+            sections.extend(Some(section(&list.none, false, vec![])).filter(|none| !none.threads().is_empty()));
+        }
         Sections { list: sections, matches: visible.len() }
     }
 
@@ -1197,6 +1221,7 @@ impl App {
 
     fn project_section(&mut self, ui: &mut Ui, section: &Section, list: &SidebarList, filtering: bool, collapsed: &mut HashSet<String>) {
         let (proj, inside, folded) = (section.project, section.inside, section.folded);
+        let none = proj.id.is_empty();
         let selected_project = self.project.as_deref() == Some(&proj.id);
         let barred = !inside && self.bar.is_none();
         let project_rename_id = egui::Id::new(PROJECT_RENAME);
@@ -1208,7 +1233,7 @@ impl App {
         let here = selected_project && self.thread.is_none() && !self.page_open() && !self.show_settings;
         let mut header = None;
         let mut settle = false;
-        let can_settle = !proj.archived && list.threads.iter().any(|t| t.project == proj.id && !t.settled && t.snooze.is_none() && !t.kept && t.can_fold() && !self.thread_unread(t));
+        let can_settle = !proj.archived && list.threads.iter().any(|t| t.project == proj.id && !(none && t.walled) && !t.settled && t.snooze.is_none() && !t.kept && t.can_fold() && !self.thread_unread(t));
         let hidden_threads = if folded { section.pinned.len() + section.folders.iter().map(|g| g.all.len()).sum::<usize>() + section.loose.len() } else { 0 };
         let fold_id = egui::Id::new(("project-fold", &proj.id));
         let openness = disclosure_openness(ui.ctx(), fold_id, !folded);
@@ -1268,7 +1293,10 @@ impl App {
                 }
                 None
             };
-            let more = draft.is_none().then(|| {
+            if none {
+                ui.allocate_space(egui::vec2(23.0, 20.0));
+            }
+            let more = (draft.is_none() && !none).then(|| {
                 let button = ui.add_sized([23.0, 20.0], egui::Button::new(ico(icon::DOTS_THREE).color(p().muted.gamma_multiply(quiet))).frame(false));
                 button.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Project actions"));
                 button.on_hover_text("Project actions")
@@ -1285,16 +1313,18 @@ impl App {
         let row = if barred { header_bar(ui, draw) } else { draw(ui) };
         let Some((caret, badge, label, more)) = header else { return };
         ui.set_opacity(opacity);
-        let within = proj.parent.clone().filter(|_| inside).unwrap_or_default();
+        let within = if none { NO_PROJECT.into() } else { proj.parent.clone().filter(|_| inside).unwrap_or_default() };
         self.slots.push(carry::Slot { held: held.clone(), within, rect: row.rect, head: row.rect });
-        if draft.is_none() && !filtering {
+        if draft.is_none() && !filtering && !none {
             self.hold(&row, held);
         }
         if settle {
             let (core, project) = (self.core.clone(), proj.id.clone());
             self.settle_job = Some(spawn_job(ui.ctx(), move || core.settle_finished(Some(&project))));
         }
-        if badge.clicked() && !proj.archived {
+        if none && (badge.clicked() || row.clicked()) {
+            self.ask_without_project();
+        } else if badge.clicked() && !proj.archived {
             self.select_project(proj.id.clone());
         }
         if caret.as_ref().is_some_and(egui::Response::clicked) && !collapsed.remove(&proj.id) {
@@ -1698,7 +1728,7 @@ impl App {
         let mut wake = false;
         let mut over_action = false;
         let unread = !t.archived && (t.unread || (!selected && self.thread_unread(t)));
-        let project = list.projects.iter().find(|p| p.id == t.project);
+        let project = list.projects.iter().find(|p| p.id == t.project).or_else(|| t.project.is_empty().then_some(&list.none));
         let pull = if !t.settled && t.snooze.is_none() && !t.archived && t.status == Status::Idle {
             row_pull(t, ui.data(|d| d.get_temp(egui::Id::new(("thread-pull", &t.id)))))
         } else { None };
@@ -1814,7 +1844,12 @@ impl App {
                 },
             );
         };
+        let later = t.later.first().map(|later| later::when(&self.core.lock(), t, later, now));
         let marks = |ui: &mut Ui| {
+            if let Some((words, held)) = &later {
+                let tip = if *held { words.clone() } else { format!("Waiting message: {words}") };
+                ui.label(ico(icon::CLOCK).size(12.0).color(p().faint)).on_hover_text(tip);
+            }
             if unread && !away {
                 let (at, seen) = ui.allocate_exact_size(egui::vec2(8.0, 16.0), Sense::hover());
                 ui.painter().circle_filled(at.center(), 4.0, p().agent);
@@ -2002,7 +2037,12 @@ impl App {
             }
             self.core.set_archived(&t.id, !t.archived);
             if !t.archived {
-                self.toast_with_action(format!("Archived “{}”", t.title), "Undo", ToastAction::Unarchive(t.id.clone()));
+                let held = match t.later.len() {
+                    0 => String::new(),
+                    1 => ". Its waiting message is held".into(),
+                    n => format!(". Its {n} waiting messages are held"),
+                };
+                self.toast_with_action(format!("Archived “{}”{held}", t.title), "Undo", ToastAction::Unarchive(t.id.clone()));
             }
         } else if resp.clicked() {
             self.open_thread(t.project.clone(), t.id.clone());
@@ -2267,6 +2307,46 @@ mod tests {
 
     fn place_of(shown: &[(String, egui::Pos2)], text: &str) -> egui::Pos2 {
         shown.iter().find(|(s, _)| s == text).unwrap_or_else(|| panic!("{text}: {shown:?}")).1
+    }
+
+    #[test]
+    fn threads_without_a_project_get_a_group_only_when_there_are_some() {
+        let mut stage = Stage::new();
+        let project = stage.project("campus");
+        stage.thread(&project, "Campus work");
+        let group = |stage: &mut Stage| stage.rest().iter().any(|(text, _)| text == NO_PROJECT);
+        assert!(!group(&mut stage));
+        let captain = stage.thread("", "A walled job");
+        stage.core.edit(&captain, |t| t.walled = true);
+        assert!(!group(&mut stage), "a captain's job is not a question");
+        let id = stage.core.new_chat(Provider::Claude, "default");
+        stage.core.rename(&id, "Why is the sky blue");
+        assert!(group(&mut stage));
+        assert!(stage.titles().contains(&"Why is the sky blue".to_string()));
+        stage.app.bar = Some(project);
+        assert!(!group(&mut stage), "a single project shows only its own threads");
+    }
+
+    #[test]
+    fn a_draft_follows_the_picked_project_and_back() {
+        let mut stage = Stage::new();
+        let project = stage.project("campus");
+        stage.app.project = Some(project.clone());
+        stage.app.new_thread();
+        stage.app.sync_draft();
+        stage.app.draft = "why is the sky blue".into();
+        stage.app.start_in(String::new());
+        assert_eq!((stage.app.project.as_deref(), stage.app.draft.as_str()), (Some(""), "why is the sky blue"));
+        assert!(stage.app.no_project() && !stage.app.can_copy());
+        stage.app.sync_draft();
+        assert_eq!(stage.app.project.as_deref(), Some(""), "the choice stays while writing");
+        stage.app.start_in(project.clone());
+        assert_eq!((stage.app.project.as_ref(), stage.app.draft.as_str()), (Some(&project), "why is the sky blue"));
+        stage.app.ask_without_project();
+        stage.app.sync_draft();
+        assert_eq!(stage.app.draft, "", "the text moved, it was not copied");
+        stage.app.new_thread();
+        assert_eq!(stage.app.project, Some(project), "a plain new thread goes back to a project");
     }
 
     #[test]

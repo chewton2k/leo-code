@@ -384,6 +384,16 @@ pub(super) fn is_leo_command(draft: &str) -> bool {
     name.is_some_and(|name| crate::skills::LEO_COMMANDS.iter().any(|(command, _)| *command == name))
 }
 
+pub(super) fn queue_button(ui: &mut Ui, content: egui::Button<'_>, name: &'static str, blocked: Option<&str>) -> bool {
+    let enabled = blocked.is_none();
+    let response = ui
+        .add_enabled(enabled, content.small().frame_when_inactive(false).min_size(egui::Vec2::splat(24.0)))
+        .on_hover_text(name)
+        .on_disabled_hover_text(blocked.unwrap_or_default());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, name));
+    response.clicked()
+}
+
 pub(super) fn has_images(owner: Option<&str>) -> bool {
     owner.is_some_and(|owner| images().get(owner).is_some_and(|draft| !draft.is_empty()))
 }
@@ -1360,6 +1370,10 @@ impl App {
                 let queue_height = (ui.available_height() * 0.3).clamp(0.0, 176.0);
                 self.queued_messages(ui, t, queue_height);
             }
+            if !t.later.is_empty() {
+                let waiting_height = (ui.available_height() * 0.3).clamp(0.0, 176.0);
+                self.waiting_messages(ui, t, waiting_height);
+            }
         }
         let worker = t
             .filter(|t| pending_approval(t).is_none() && pending_question(t).is_none())
@@ -1493,9 +1507,10 @@ impl App {
                     job.keep_trailing_whitespace = true;
                     ui.fonts_mut(|f| f.layout_job(job))
                 };
+                let outside = self.no_project();
                 let edit = egui::TextEdit::multiline(&mut self.draft)
                     .id(edit_id)
-                    .hint_text(RichText::new(if suggestion.is_some() { "" } else if linked { "Or say what you want done" } else { "Describe the task, / for skills, @ for files" }).font(writing(14.0)).color(p().faint))
+                    .hint_text(RichText::new(if suggestion.is_some() { "" } else if linked { "Or say what you want done" } else if outside { "Ask anything" } else { "Describe the task, / for skills, @ for files" }).font(writing(14.0)).color(p().faint))
                     .font(writing(14.0))
                     .layouter(&mut layouter)
                     .desired_rows(2)
@@ -1774,7 +1789,7 @@ impl App {
                 let now = icon_button(ui, icon::LIGHTNING, "Send now", true, can_send)
                     .on_hover_text("Send now: delivered after the agent's current step")
                     .on_disabled_hover_text(if held { super::drafts::CHOOSE_FIRST } else { "Write a message to send" });
-                if now.clicked() {
+                if !self.send_menu(ui, Some(t), &now, can_send) && now.clicked() {
                     self.steer();
                 }
                 if has_draft && icon_button(ui, icon::ARROW_UP, "Queue", false, can_send).on_hover_text("Queue for after this turn").clicked() {
@@ -1785,7 +1800,7 @@ impl App {
                 let queue = icon_button(ui, icon::ARROW_UP, "Queue", true, can_send)
                     .on_hover_text("Queue for after this turn")
                     .on_disabled_hover_text(if held { super::drafts::CHOOSE_FIRST } else { "Write a message to queue" });
-                if queue.clicked() {
+                if !self.send_menu(ui, Some(t), &queue, can_send) && queue.clicked() {
                     self.send();
                 }
                 if has_draft && can_steer && icon_button(ui, icon::LIGHTNING, "Send now", false, can_send).on_hover_text("Send now: delivered after the agent's current step").clicked() {
@@ -1804,7 +1819,7 @@ impl App {
             let send = icon_button(ui, icon::ARROW_UP, label, true, can_send && !blocked)
                 .on_hover_text(label)
                 .on_disabled_hover_text(why);
-            if send.clicked() {
+            if !self.send_menu(ui, t, &send, can_send && !blocked) && send.clicked() {
                 self.send();
             }
             hint = Some((send_key, "to send"));
@@ -1829,7 +1844,7 @@ impl App {
             self.focus_composer = true;
             ui.ctx().request_repaint();
         }
-        if t.is_none() {
+        if t.is_none() && !self.no_project() {
             self.issues_button(ui);
         }
         let (tip, glyph) = if *preview { ("Back to editing", icon::PENCIL_SIMPLE) } else { ("Preview Markdown", icon::EYE) };
@@ -1857,6 +1872,7 @@ impl App {
                 ui.add(egui::Label::new(tag(&branch)).truncate());
             }
         } else {
+            self.project_picker(ui);
             self.model_menu(ui, Approve::Draft, &Provider::ALL);
             self.effort_note_ui(ui, draft_id().with(self.draft_key().unwrap_or_default()));
             if !self.can_copy() {
@@ -1906,6 +1922,46 @@ impl App {
                 self.second = (!both).then(|| self.default_second());
             }
             self.project_pills(ui, worktree);
+        }
+    }
+
+    fn project_picker(&mut self, ui: &mut Ui) {
+        let own = self.project.clone().unwrap_or_default();
+        let (name, projects) = {
+            let st = self.core.lock();
+            let projects: Vec<(String, String)> = st.projects.iter().filter(|p| !p.archived).map(|p| (p.id.clone(), st.full_name(p))).collect();
+            (st.project(&own).map_or_else(|| NO_PROJECT.to_string(), |p| st.full_name(p)), projects)
+        };
+        let short = if name.chars().count() > 22 { name.chars().take(21).chain(['…']).collect() } else { name.clone() };
+        let glyph = if own.is_empty() { icon::CHAT_CIRCLE } else { icon::FOLDER };
+        let content = (ico(glyph).size(14.0).color(p().muted), RichText::new(short).color(p().muted), ico(icon::CARET_DOWN).size(12.0).color(p().muted));
+        let pill = ui.add(egui::Button::new(content).frame_when_inactive(false).corner_radius(8));
+        pill.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("Project: {name}")));
+        self.hot.insert("project-picker", pill.rect);
+        let pill = pill.on_hover_text(if own.is_empty() { "Works in its own empty folder and always asks first".into() } else { format!("Starts in {name}") });
+        let mut picked = None;
+        egui::Popup::menu(&pill).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+            menu_list(ui);
+            let lead = |glyph| Some(ico(glyph).size(14.0).color(p().muted).into());
+            egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+                for (id, name) in &projects {
+                    if menu_choice(ui, lead(icon::FOLDER), name, "", *id == own).clicked() {
+                        picked = Some(id.clone());
+                    }
+                }
+            });
+            if !projects.is_empty() {
+                ui.separator();
+            }
+            if menu_choice(ui, lead(icon::CHAT_CIRCLE), NO_PROJECT, "", own.is_empty()).clicked() {
+                picked = Some(String::new());
+            }
+            if picked.is_some() {
+                ui.close();
+            }
+        });
+        if let Some(id) = picked {
+            self.start_in(id);
         }
     }
 
@@ -2257,6 +2313,15 @@ impl App {
         self.draft = texts.join("\n");
     }
 
+    pub(super) fn back_to_draft(&mut self, thread: &str, text: &str, images: Vec<String>) {
+        let text = fold_data(text, &mut self.pastes);
+        self.draft = if self.draft.trim().is_empty() { text } else { format!("{text}\n{}", self.draft) };
+        for path in images.into_iter().map(PathBuf::from) {
+            add_image(thread, path);
+        }
+        self.focus_composer = true;
+    }
+
     fn queued_messages(&mut self, ui: &mut Ui, t: &Thread, height: f32) {
         let leave_scope = ui.id().with(("queued-leaving", &t.id));
         let draw_ghost = |ui: &mut Ui, text: &String| {
@@ -2284,15 +2349,7 @@ impl App {
                     ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center), |ui| {
                         ui.set_min_size(size);
                         ui.spacing_mut().item_spacing.x = 10.0;
-                        let button = |ui: &mut Ui, content: egui::Button<'_>, name: &'static str, blocked: Option<&str>| {
-                            let enabled = blocked.is_none();
-                            let response = ui
-                                .add_enabled(enabled, content.small().frame_when_inactive(false).min_size(egui::Vec2::splat(24.0)))
-                                .on_hover_text(name)
-                                .on_disabled_hover_text(blocked.unwrap_or_default());
-                            response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, name));
-                            response.clicked()
-                        };
+                        let button = queue_button;
                         let glyph = |g: &str| egui::Button::new(ico(g).color(p().faint));
                         if close_button(ui, "Remove from the queue", true, 24.0).clicked() {
                             removed = true;
@@ -2300,12 +2357,7 @@ impl App {
                         if button(ui, glyph(icon::PENCIL_SIMPLE), "Edit in the composer", None)
                             && let Some((text, images)) = self.core.unqueue(&t.id, index, text, images)
                         {
-                            let text = fold_data(&text, &mut self.pastes);
-                            self.draft = if self.draft.trim().is_empty() { text } else { format!("{text}\n{}", self.draft) };
-                            for path in images.into_iter().map(PathBuf::from) {
-                                add_image(&t.id, path);
-                            }
-                            self.focus_composer = true;
+                            self.back_to_draft(&t.id, &text, images);
                         }
                         let send = egui::Button::new((ico(icon::ARROW_UP).color(p().muted), RichText::new("Send now").size(13.0).color(p().muted)));
                         if button(ui, send, "Send now", blocked)

@@ -213,7 +213,7 @@ impl App {
                 Approve::Thread(_) => thread.map(|t| t.project.as_str()),
                 _ => self.project.as_deref().filter(|_| !self.show_settings),
             };
-            let walled = thread.is_some_and(|t| t.walled);
+            let walled = thread.is_some_and(|t| t.walled || t.project.is_empty()) || matches!(approve, Approve::Draft) && self.project.as_deref() == Some("");
             let own = match approve {
                 Approve::Thread(_) => thread.filter(|t| !t.is_worker()).map(|t| t.approvals),
                 Approve::Draft => Some(self.drafted(approve)),

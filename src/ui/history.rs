@@ -265,7 +265,7 @@ fn past_threads(st: &State, query: &str) -> Vec<Past> {
                 id: t.id.clone(),
                 project: t.project.clone(),
                 project_name: place.to_string(),
-                project_data: st.project(&t.project).cloned(),
+                project_data: st.project(&t.project).cloned().or_else(|| (t.project.is_empty() && t.captain.is_none()).then(Project::none)),
                 closed,
                 title: t.title.clone(),
                 detail,
