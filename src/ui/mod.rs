@@ -1988,6 +1988,7 @@ impl eframe::App for App {
             let click_ctx = ctx.clone();
             crate::mac::watch_clicks(move || click_ctx.request_repaint_after(Duration::from_millis(50)));
             crate::mac::watch_page_keys();
+            crate::mac::accept_direct_text();
             let paste_ctx = ctx.clone();
             let data_dir = crate::store::Store::default_dir();
             crate::mac::watch_paste(move |pasted| {

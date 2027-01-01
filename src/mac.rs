@@ -220,6 +220,77 @@ mod imp {
         });
     }
 
+    type KeyDown = extern "C" fn(&objc2::runtime::AnyObject, objc2::runtime::Sel, *mut objc2::runtime::AnyObject);
+    type InsertText = extern "C" fn(&objc2::runtime::AnyObject, objc2::runtime::Sel, *const objc2::runtime::AnyObject, objc2_foundation::NSRange);
+    type SelectedRange = extern "C" fn(&objc2::runtime::AnyObject, objc2::runtime::Sel) -> objc2_foundation::NSRange;
+
+    static WINIT_TEXT: std::sync::OnceLock<[objc2::runtime::Imp; 3]> = std::sync::OnceLock::new();
+    static IN_KEY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    pub fn accept_direct_text() {
+        use objc2::runtime::{AnyClass, Imp};
+        let Some(class) = MainThreadMarker::new().and_then(|_| AnyClass::get("WinitView")) else { return };
+        let methods = [objc2::sel!(keyDown:), objc2::sel!(insertText:replacementRange:), objc2::sel!(selectedRange)].map(|name| class.instance_method(name));
+        let [Some(key), Some(insert), Some(selected)] = methods else { return };
+        if WINIT_TEXT.set([key.implementation(), insert.implementation(), selected.implementation()]).is_err() {
+            return;
+        }
+        unsafe {
+            key.set_implementation(std::mem::transmute::<KeyDown, Imp>(key_down));
+            insert.set_implementation(std::mem::transmute::<InsertText, Imp>(insert_text));
+            selected.set_implementation(std::mem::transmute::<SelectedRange, Imp>(selected_range));
+        }
+    }
+
+    extern "C" fn key_down(view: &objc2::runtime::AnyObject, name: objc2::runtime::Sel, event: *mut objc2::runtime::AnyObject) {
+        use std::sync::atomic::Ordering::SeqCst;
+        let Some([winit, ..]) = WINIT_TEXT.get() else { return };
+        let outer = IN_KEY.swap(true, SeqCst);
+        unsafe { std::mem::transmute::<objc2::runtime::Imp, KeyDown>(*winit)(view, name, event) };
+        IN_KEY.store(outer, SeqCst);
+    }
+
+    extern "C" fn insert_text(view: &objc2::runtime::AnyObject, name: objc2::runtime::Sel, text: *const objc2::runtime::AnyObject, replaces: objc2_foundation::NSRange) {
+        use objc2_foundation::{NSNotFound, NSRange};
+        let Some([_, winit, _]) = WINIT_TEXT.get() else { return };
+        let insert = |text: *const objc2::runtime::AnyObject| unsafe { std::mem::transmute::<objc2::runtime::Imp, InsertText>(*winit)(view, name, text, replaces) };
+        if IN_KEY.load(std::sync::atomic::Ordering::SeqCst) {
+            return insert(text);
+        }
+        let mark = |text: &NSString| {
+            let (end, nowhere) = (NSRange::new(text.len_utf16(), 0), NSRange::new(NSNotFound as usize, 0));
+            let _: () = unsafe { objc2::msg_send![view, setMarkedText: text, selectedRange: end, replacementRange: nowhere] };
+        };
+        let Some(words) = (unsafe { text.as_ref() }).map(plain) else { return };
+        let composing: bool = unsafe { objc2::msg_send![view, hasMarkedText] };
+        let text = match super::direct_text(&words, if composing { 0 } else { replaces.length }) {
+            Some(text) => NSString::from_str(&text),
+            None if composing && words.is_empty() => NSString::new(),
+            None => return,
+        };
+        if !composing {
+            mark(&text);
+        }
+        insert(std::ptr::from_ref(&*text).cast());
+        mark(&NSString::new());
+    }
+
+    fn plain(text: &objc2::runtime::AnyObject) -> String {
+        let styled: bool = unsafe { objc2::msg_send![text, isKindOfClass: objc2::class!(NSAttributedString)] };
+        if styled {
+            let text: objc2::rc::Retained<NSString> = unsafe { objc2::msg_send_id![text, string] };
+            return text.to_string();
+        }
+        unsafe { &*std::ptr::from_ref(text).cast::<NSString>() }.to_string()
+    }
+
+    extern "C" fn selected_range(view: &objc2::runtime::AnyObject, name: objc2::runtime::Sel) -> objc2_foundation::NSRange {
+        match WINIT_TEXT.get().filter(|_| IN_KEY.load(std::sync::atomic::Ordering::SeqCst)) {
+            Some([.., winit]) => unsafe { std::mem::transmute::<objc2::runtime::Imp, SelectedRange>(*winit)(view, name) },
+            None => objc2_foundation::NSRange::new(0, 0),
+        }
+    }
+
     /// A previewed page that has the keyboard swallows every shortcut, so a ⌘ chord that is not an
     /// editing one hands the keyboard back to Leo before it is delivered.
     pub fn watch_page_keys() {
@@ -698,6 +769,7 @@ mod imp {
     pub fn choose_file(_: &[&str], _: impl Fn(std::path::PathBuf) + 'static) {}
     pub fn watch_clicks(_: impl Fn() + 'static) {}
     pub fn watch_page_keys() {}
+    pub fn accept_direct_text() {}
     pub fn place_traffic_lights(_: f64, _: f64) {}
     pub fn show_for_tests() {}
     pub fn window_number() -> Option<isize> {
@@ -721,6 +793,15 @@ fn stays_in_the_page(scheme: &str) -> bool {
     ["http", "https", "about", "data", "blob", "file"].iter().any(|allowed| scheme.eq_ignore_ascii_case(allowed))
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn direct_text(text: &str, replaces: usize) -> Option<String> {
+    match text.chars().next()? {
+        _ if replaces > 0 => None,
+        '\n' => Some(format!(" {text}")),
+        first => (!first.is_control()).then(|| text.to_string()),
+    }
+}
+
 pub type Shot = std::rc::Rc<std::cell::RefCell<Option<Option<Vec<u8>>>>>;
 
 pub const TEST_ALERT: &str = "test-alert";
@@ -742,6 +823,17 @@ mod tests {
         }
         for scheme in ["mailto", "tel", "vscode", "x-apple.systempreferences", "javascript", ""] {
             assert!(!super::stays_in_the_page(scheme), "{scheme}");
+        }
+    }
+
+    #[test]
+    fn text_from_macos_is_taken_unless_it_is_a_control_key_or_rewrites_what_is_there() {
+        assert_eq!(super::direct_text("Also keep it open", 0).as_deref(), Some("Also keep it open"));
+        assert_eq!(super::direct_text("👍🏽", 0).as_deref(), Some("👍🏽"));
+        assert_eq!(super::direct_text("one\ntwo", 0).as_deref(), Some("one\ntwo"));
+        assert_eq!(super::direct_text("\n", 0).as_deref(), Some(" \n"), "egui drops a line break that arrives alone");
+        for (text, replaces) in [("", 0), ("\u{1b}", 0), ("\u{7f}", 0), ("\r", 0), ("é", 1)] {
+            assert_eq!(super::direct_text(text, replaces), None, "{text:?}");
         }
     }
 }
