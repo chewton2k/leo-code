@@ -1820,6 +1820,7 @@ impl eframe::App for App {
         }
         self.sidebar_toggle(ui);
         self.selection_bar_ui(&ctx);
+        self.terminal_bar_ui(&ctx);
         self.shortcuts_overlay(&ctx);
         self.draw_toasts(&ctx);
         self.media_viewer_ui(&ctx);

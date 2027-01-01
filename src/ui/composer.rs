@@ -95,6 +95,23 @@ pub(super) fn insert_chip(draft: &mut String, pastes: &mut HashMap<String, Strin
     chip
 }
 
+pub(super) fn place_chip(draft: &mut String, pastes: &mut HashMap<String, String>, at: usize, label: &str, full: String) -> usize {
+    let chip = (1..)
+        .map(|k| if k == 1 { format!("{} {label}", icon::QUOTES) } else { format!("{} {label} #{k}", icon::QUOTES) })
+        .find(|chip| !pastes.contains_key(chip))
+        .unwrap_or_default();
+    let at = chip_ranges(draft, pastes).into_iter().find(|&(_, _, start, end, _)| start < at && at < end).map_or(at, |chip| chip.3);
+    let split = byte_at_char(draft, at);
+    let (before, after) = draft.split_at(split);
+    let lead = if before.is_empty() || before.ends_with("\n\n") { "" } else if before.ends_with('\n') { "\n" } else { "\n\n" };
+    let tail = if after.starts_with('\n') { "" } else { "\n\n" };
+    let placed = format!("{lead}{chip}{tail}");
+    let cursor = before.chars().count() + placed.chars().count();
+    draft.insert_str(split, &placed);
+    pastes.insert(chip, full);
+    cursor
+}
+
 pub(super) fn cited(draft: &str, pastes: &HashMap<String, String>, chip: &str) -> Option<usize> {
     draft.match_indices(chip).map(|(at, _)| at).find(|&at| chip_at(draft, at, pastes).is_some_and(|(len, _)| len == chip.len()))
 }
@@ -323,8 +340,12 @@ pub(super) fn draft_id() -> egui::Id {
 }
 
 pub(super) fn cursor_to_end(ctx: &egui::Context, edit_id: egui::Id, text: &str) {
+    cursor_to(ctx, edit_id, text.chars().count());
+}
+
+pub(super) fn cursor_to(ctx: &egui::Context, edit_id: egui::Id, at: usize) {
     if let Some(mut state) = egui::TextEdit::load_state(ctx, edit_id) {
-        state.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(text.chars().count()))));
+        state.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(at))));
         state.store(ctx, edit_id);
     }
 }
@@ -373,6 +394,10 @@ pub(super) fn menu_open(ctx: &egui::Context) -> bool {
 
 pub(super) fn mark_menu_open(ctx: &egui::Context) {
     MENU_FRAME.store(ctx.cumulative_frame_nr() + 1, Relaxed);
+}
+
+pub(super) fn cursor_in(ctx: &egui::Context, edit_id: egui::Id, draft: &str) -> usize {
+    egui::TextEdit::load_state(ctx, edit_id).and_then(|s| s.cursor.char_range()).map_or(draft.chars().count(), |r| r.primary.index.into())
 }
 
 fn is_image(path: &Path) -> bool {
@@ -805,7 +830,7 @@ impl App {
     }
 
     pub(super) fn cursor(&self, ctx: &egui::Context, edit_id: egui::Id) -> usize {
-        egui::TextEdit::load_state(ctx, edit_id).and_then(|s| s.cursor.char_range()).map_or(self.draft.chars().count(), |r| r.primary.index.into())
+        cursor_in(ctx, edit_id, &self.draft)
     }
 
     fn draft_hash(&self, end: usize, root: &str, provider: Provider, list_ptr: usize) -> u64 {
@@ -2447,6 +2472,18 @@ mod tests {
         let broken = draft.replacen(&first, &shorter, 1);
         let expanded_broken = expand_pastes(broken.trim(), &pastes);
         assert_eq!(expanded_broken.matches("> line 20").count(), 1);
+    }
+
+    #[test]
+    fn a_terminal_chip_lands_at_the_cursor_and_never_inside_another() {
+        let (mut draft, mut pastes) = ("before after".to_string(), HashMap::new());
+        let at = place_chip(&mut draft, &mut pastes, 7, "Terminal · 2 lines", "> a\n> b".into());
+        let chip = format!("{} Terminal · 2 lines", icon::QUOTES);
+        assert_eq!(draft, format!("before \n\n{chip}\n\nafter"));
+        assert_eq!(draft.chars().skip(at).collect::<String>(), "after");
+        let inside = draft.chars().take_while(|c| *c != 'T').count() + 3;
+        place_chip(&mut draft, &mut pastes, inside, "Terminal · 2 lines", "> c".into());
+        assert_eq!(expand_pastes(&draft, &pastes), "before \n\n> a\n> b\n\n> c\n\nafter");
     }
 
     #[test]

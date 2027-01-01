@@ -34,6 +34,20 @@ impl App {
         ctx.request_repaint();
     }
 
+    pub(super) fn side_box_last(&self, ctx: &egui::Context) -> bool {
+        self.show_changes && self.editor.tab == changes::RightTab::SideChat
+            && self.thread.as_deref().is_some_and(|source| ctx.data(|d| d.get_temp::<String>(composer::draft_id())) == Some(side_draft_key(source)))
+    }
+
+    pub(super) fn add_to_side_chat(&mut self, ctx: &egui::Context, label: &str, full: String) {
+        let Some(source) = self.thread.clone() else { return };
+        let edit_id = side_edit_id(&source);
+        let at = composer::cursor_in(ctx, edit_id, &self.side_draft);
+        let at = composer::place_chip(&mut self.side_draft, &mut self.side_pastes, at, label, full);
+        composer::cursor_to(ctx, edit_id, at);
+        self.side_focus_composer = true;
+    }
+
     pub(super) fn sync_side_draft(&mut self) {
         if self.side_draft_owner == self.thread {
             return;

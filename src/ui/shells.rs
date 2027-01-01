@@ -177,6 +177,10 @@ impl Shells {
         ended
     }
 
+    pub(super) fn picking(&mut self) -> impl Iterator<Item = &mut Terminal> {
+        self.live.values_mut().filter(|terminal| terminal.picked.is_some())
+    }
+
     pub(super) fn clear(&mut self) {
         *self = Self::default();
     }
