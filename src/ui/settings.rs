@@ -1,11 +1,12 @@
 use super::*;
+use crate::draft::WRITE_RULES_CAP;
 use crate::state::{BRANCH_PREFIX, Overrides, branch_prefix};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 const SETTINGS_TABS: [(&str, &str, &str, &str); 9] = [
-    (icon::SLIDERS_HORIZONTAL, "General", "tab-general", "model effort new threads reply style plan auto continue sending send enter queue steer separate copy worktree folder pull request merge squash rebase template"),
+    (icon::SLIDERS_HORIZONTAL, "General", "tab-general", "model effort new threads reply style plan auto continue sending send enter queue steer separate copy worktree folder pull request merge squash rebase template commit message writing rules"),
     (icon::PLUG, "Providers", "tab-providers", "claude codex antigravity sign in out cli path model effort priority limit auto-switch overload backup model wait"),
     (icon::TREE_STRUCTURE, "Agents", "tab-agents", "workers notify notifications sound finished approval fails awake idle usage cache context approvals permissions profiles storage build files memory computer routing advanced lead recent runs"),
     (icon::KEYBOARD, "Shortcuts", "tab-shortcuts", "keyboard keybindings keys"),
@@ -28,6 +29,7 @@ const RENAMED: &str = "renamed-profile";
 const SELECTED_PROJECT: &str = "settings-project";
 const SETUP_DRAFT: &str = "settings-project-setup";
 const CHECK_DRAFT: &str = "settings-project-check";
+const RULES_DRAFT: &str = "settings-write-rules";
 const RESET_CONFIRM: &str = "settings-project-reset";
 const SAVED_AT: &str = "settings-project-saved";
 const PROVIDER_ROW_HEIGHT: f32 = 56.0;
@@ -347,6 +349,40 @@ fn setting_choice(ui: &mut Ui, first: bool, lead: impl FnOnce(&mut Ui), control:
         ui.data_mut(|d| d.insert_temp(id, (size, lead_height)));
         ui.ctx().request_discard("setting_choice size");
     }
+}
+
+fn rules_field(ui: &mut Ui, owner: &str, saved: &str, (title, note, hint): (&str, &str, &str)) -> Option<String> {
+    let pending = egui::Id::new(RULES_DRAFT);
+    let draft = ui.data(|d| d.get_temp::<(String, String)>(pending)).filter(|(of, _)| of == owner);
+    let mut text = draft.map_or_else(|| saved.to_string(), |(_, text)| text);
+    let mut done = false;
+    stacked(ui, |ui| {
+        let label = ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let label = ui.label(RichText::new(title).color(p().text)).id;
+            info(ui, note);
+            if reset_arrow(ui, title, !text.is_empty()) {
+                text.clear();
+                done = true;
+            }
+            let used = text.chars().count();
+            if used > WRITE_RULES_CAP * 9 / 10 {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| quiet(ui, &format!("{used} of 1,000"), p().faint));
+            }
+            label
+        }).inner;
+        ui.add_space(5.0);
+        let edit = egui::TextEdit::multiline(&mut text).id(pending.with(owner)).hint_text(hint.to_string()).char_limit(WRITE_RULES_CAP).desired_rows(3);
+        let response = egui::ScrollArea::vertical().id_salt((RULES_DRAFT, owner)).max_height(140.0).show(ui, |ui| ui.add(text_field(edit).desired_width(f32::INFINITY))).inner.labelled_by(label);
+        if response.changed() {
+            ui.data_mut(|d| d.insert_temp(pending, (owner.to_string(), text.clone())));
+        }
+        done |= response.lost_focus();
+    });
+    done.then(|| {
+        ui.data_mut(|d| d.remove::<(String, String)>(pending));
+        text.trim().to_string()
+    })
 }
 
 fn accent_swatches(ui: &mut Ui, current: &str) -> Option<&'static str> {
@@ -1673,6 +1709,9 @@ impl App {
         if other(SETUP_DRAFT) || other(CHECK_DRAFT) {
             self.settle_setup(ui.ctx());
         }
+        if other(RULES_DRAFT) {
+            self.settle_rules(ui.ctx(), None);
+        }
         let Some(selected) = selected else {
             section(ui, "", |ui| {
                 ui.vertical_centered(|ui| {
@@ -1957,6 +1996,12 @@ impl App {
                     self.settle_setup(ui.ctx());
                 }
             });
+            let general = settings.write_rules.trim().lines().next().unwrap_or_default();
+            let hint = if general.is_empty() { "Same as all projects".to_string() } else { format!("Same as all projects: {general}") };
+            let words = ("How to write commits and pull requests", "Replaces the text in General for this project", hint.as_str());
+            if let Some(text) = rules_field(ui, &project.id, project.overrides.write_rules.as_deref().unwrap_or_default(), words) {
+                next.write_rules = Some(text).filter(|text| !text.is_empty());
+            }
             let pending = egui::Id::new(CHECK_DRAFT);
             let mut checks = project.checks.clone();
             checks.command = ui.data(|d| d.get_temp::<(String, String)>(pending)).map_or(checks.command, |(_, draft)| draft);
@@ -2026,14 +2071,17 @@ impl App {
                     let plural = if count == 1 { "override" } else { "overrides" };
                     ui.label(RichText::new(format!("Reset {count} {plural} for {}?", project.name)).font(medium(14.0)).color(p().text));
                     ui.add_space(4.0);
-                    quiet(ui, "Model, approval mode, worktree mode and branch prefix go back to the global defaults. The setup command stays.", p().muted);
+                    quiet(ui, "Model, approval mode, worktree mode, branch prefix and writing rules go back to the global defaults. Commands stay.", p().muted);
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
                         let go = ui.button(RichText::new("Reset").color(p().danger));
                         self.hot.insert("projects-reset-confirm", go.rect);
                         if go.clicked() {
                             next = Overrides::default();
-                            ui.data_mut(|d| d.remove::<(String, Option<String>)>(egui::Id::new(("project-branch", &project.id))));
+                            ui.data_mut(|d| {
+                                d.remove::<(String, Option<String>)>(egui::Id::new(("project-branch", &project.id)));
+                                d.remove::<(String, String)>(egui::Id::new(RULES_DRAFT));
+                            });
                         }
                         if go.clicked() || ui.button("Cancel").clicked() {
                             ui.data_mut(|d| d.remove::<String>(confirm));
@@ -2066,6 +2114,25 @@ impl App {
                 self.core.set_project_checks(&project, checks);
                 ctx.data_mut(|d| d.insert_temp(egui::Id::new(SAVED_AT), Instant::now()));
             }
+        }
+    }
+
+    fn settle_rules(&self, ctx: &egui::Context, showing: Option<usize>) {
+        let pending = egui::Id::new(RULES_DRAFT);
+        let Some((owner, text)) = ctx.data(|d| d.get_temp::<(String, String)>(pending)) else { return };
+        if showing == Some(if owner.is_empty() { 0 } else { PROJECTS_TAB }) {
+            return;
+        }
+        ctx.data_mut(|d| d.remove::<(String, String)>(pending));
+        let text = text.trim().to_string();
+        if owner.is_empty() {
+            let current = self.core.lock().settings.clone();
+            self.core.save_settings(crate::state::Settings { write_rules: text, ..current });
+            return;
+        }
+        let overrides = self.core.lock().project(&owner).map(|p| p.overrides.clone());
+        if let Some(overrides) = overrides {
+            self.core.set_project_overrides(&owner, Overrides { write_rules: Some(text).filter(|text| !text.is_empty()), ..overrides });
         }
     }
 
@@ -2218,6 +2285,7 @@ impl App {
         let shown = presence(ctx, layer, open);
         if !open {
             self.settle_setup(ctx);
+            self.settle_rules(ctx, None);
             self.settle_profile_name(ctx);
             ctx.data_mut(|d| d.remove::<String>(egui::Id::new(RESET_CONFIRM)));
             if shown == 0.0 {
@@ -2260,6 +2328,7 @@ impl App {
         if self.settings_tab != ENVIRONMENTS_TAB {
             self.leave_environments();
         }
+        self.settle_rules(ctx, Some(self.settings_tab));
         if self.settings_tab != AGENTS_TAB {
             self.settle_profile_name(ctx);
         }
@@ -2845,9 +2914,13 @@ impl App {
                     choice_setting(ui, false, "Reply style", "Applies to all agents", &mut next.terse_replies, &DEFAULTS.terse_replies, &[(true, "Short"), (false, "Standard")]);
                     switch_setting(ui, false, "Continue open plans", "Nudges an agent that stops early, up to 10 automatic turns per message", &mut next.auto_continue, DEFAULTS.auto_continue);
                 });
-                section(ui, "Pull requests", |ui| {
+                section(ui, "Commits and pull requests", |ui| {
                     choice_setting(ui, true, "Merge with", "Used wherever Leo merges a pull request", &mut next.merge_method, &DEFAULTS.merge_method, &crate::state::MergeMethod::ALL);
                     switch_setting(ui, false, "Follow the project's template", "Written descriptions keep the headings and checklists of the project's pull request template", &mut next.pr_template, DEFAULTS.pr_template);
+                    let words = ("How to write them", "Used when Leo writes a commit message or pull request", "Short titles. Mention the ticket number.");
+                    if let Some(text) = rules_field(ui, "", &saved.write_rules, words) {
+                        next.write_rules = text;
+                    }
                 });
                 if next != saved {
                     let current = self.core.lock().settings.clone();
@@ -2859,6 +2932,7 @@ impl App {
                         auto_continue: next.auto_continue,
                         merge_method: next.merge_method,
                         pr_template: next.pr_template,
+                        write_rules: next.write_rules,
                         ..current
                     });
                 }
@@ -3109,6 +3183,31 @@ mod tests {
         assert_eq!(settings.agy.path, "");
         let info = app.providers.as_ref().unwrap().lock().unwrap().clone().unwrap();
         assert!(info[0].path == settings.claude.path && !info[0].off_path);
+    }
+
+    #[test]
+    fn writing_rules_typed_in_either_box_are_kept_when_the_page_goes() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.join("data"));
+        let lock = store.lock().unwrap();
+        let app = App::new(Core::new(store, || {}), lock, Default::default());
+        let project = app.core.open_project(&dir.0.to_string_lossy());
+        let ctx = egui::Context::default();
+        let typed = |owner: &str, text: &str| ctx.data_mut(|d| d.insert_temp(egui::Id::new(RULES_DRAFT), (owner.to_string(), text.to_string())));
+        let rules = |of: &str| app.core.lock().write_rules(of).to_string();
+        typed("", " Short titles. ");
+        app.settle_rules(&ctx, Some(0));
+        assert_eq!(rules(&project), "");
+        app.settle_rules(&ctx, Some(PROJECTS_TAB));
+        assert_eq!(rules(&project), "Short titles.");
+        typed(&project, "Lower case.");
+        app.settle_rules(&ctx, Some(PROJECTS_TAB));
+        assert_eq!(rules(&project), "Short titles.");
+        app.settle_rules(&ctx, None);
+        assert_eq!((rules(&project), rules("")), ("Lower case.".into(), "Short titles.".into()));
+        typed(&project, "  ");
+        app.settle_rules(&ctx, None);
+        assert!(app.core.lock().project(&project).unwrap().overrides.is_empty());
     }
 
     #[test]

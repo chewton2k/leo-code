@@ -219,7 +219,7 @@ fn still_on(cwd: &str, branch: &str, not_done: &str) -> Result<(), String> {
     if now == branch { Ok(()) } else { Err(format!("This folder moved from {branch} to {now}, so nothing was {not_done}. Look at it and try again.")) }
 }
 
-fn carry_out(core: &Core, by: Option<Provider>, cwd: &str, branch: Option<&str>, load: Option<Load>, way: Way, progress: &Progress) -> Result<String, String> {
+fn carry_out(core: &Core, by: Option<Provider>, project: &str, cwd: &str, branch: Option<&str>, load: Option<Load>, way: Way, progress: &Progress) -> Result<String, String> {
     let hooked = || {
         let hooks = core.ship_hooks(cwd)?;
         if !hooks && crate::git::has_hooks(cwd) {
@@ -239,7 +239,7 @@ fn carry_out(core: &Core, by: Option<Provider>, cwd: &str, branch: Option<&str>,
         if message.trim().is_empty() {
             progress.say("Writing the message…");
             let by = by.ok_or("Write a commit message first")?;
-            message = crate::draft::commit(core, by, &load.diff).map_err(|_| format!("{} could not write a commit message. Write one and try again.", by.short_label()))?;
+            message = crate::draft::commit(core, by, project, cwd, &load.diff).map_err(|_| format!("{} could not write a commit message. Write one and try again.", by.short_label()))?;
         }
         progress.say("Committing…");
         still_on(cwd, branch, "committed")?;
@@ -264,7 +264,7 @@ fn carry_out(core: &Core, by: Option<Provider>, cwd: &str, branch: Option<&str>,
     }
     progress.say("Writing the description…");
     let (title, body) = by
-        .and_then(|by| crate::draft::pull(core, by, cwd).ok())
+        .and_then(|by| crate::draft::pull(core, by, project, cwd).ok())
         .or_else(|| crate::git::last_subject(cwd).map(|title| (title, String::new())))
         .ok_or("This branch has no commits yet")?;
     progress.say("Opening the pull request…");
@@ -292,9 +292,10 @@ impl App {
         let run = Run { owner, progress: Arc::new(Progress { step: Mutex::new(first), ..Default::default() }), way, rest: staged && !view.files.is_empty() };
         let (core, by, progress, branch) = (self.core.clone(), self.drafter(), run.progress.clone(), self.branch_place().map(|place| place.branch));
         (self.git_note, self.changes_at, self.shipped, self.draft_error) = (None, None, None, None);
+        let project = self.git_project_id().unwrap_or_default();
         let (path, message) = (cwd.clone(), load.as_ref().map(|load| load.message.clone()));
         self.shipping = Some(run);
-        self.git_job = Some((path, owner, message, spawn_job(ctx, move || carry_out(&core, by, &cwd, branch.as_deref(), load, way, &progress))));
+        self.git_job = Some((path, owner, message, spawn_job(ctx, move || carry_out(&core, by, &project, &cwd, branch.as_deref(), load, way, &progress))));
     }
 
     pub(super) fn ship_read(&mut self, ctx: &egui::Context) {
@@ -707,7 +708,7 @@ mod tests {
         let committed = || progress.committed.load(Ordering::Acquire);
         let go = |load, way| {
             progress.committed.store(false, Ordering::Release);
-            carry_out(&core, None, cwd, None, load, way, &progress)
+            carry_out(&core, None, "", cwd, None, load, way, &progress)
         };
         let load = |message: &str| {
             std::fs::write(repo.join("a.txt"), message).unwrap();
@@ -737,7 +738,7 @@ mod tests {
         std::fs::write(repo.join("a.txt"), "edited since").unwrap();
         assert!(go(old, Way::Commit).unwrap_err().contains("changed after you last saw them"));
         assert_eq!(run(&["rev-parse", "HEAD"]), before);
-        let moved = carry_out(&core, None, cwd, Some("fix"), load("five"), Way::Push, &progress).unwrap_err();
+        let moved = carry_out(&core, None, "", cwd, Some("fix"), load("five"), Way::Push, &progress).unwrap_err();
         assert!(moved.contains("from fix to main") && run(&["rev-parse", "HEAD"]) == before, "{moved}");
 
         run(&["remote", "set-url", "origin", origin.to_str().unwrap()]);
@@ -811,7 +812,7 @@ mod tests {
         let path = "app/a.txt".to_string();
         let seen = view.files.iter().find(|f| f.path == path).unwrap().seen.clone();
         let load = Load { message: "one".into(), root: view.root.clone(), paths: vec![path.clone()], seen: vec![(path, None, seen)], index: None, diff: String::new() };
-        carry_out(&core, None, cwd, None, Some(load), Way::Commit, &Progress::default()).unwrap();
+        carry_out(&core, None, "", cwd, None, Some(load), Way::Commit, &Progress::default()).unwrap();
         assert_eq!(run(&["show", "--format=", "--name-only", "HEAD"]), "app/a.txt");
         assert_eq!(run(&["show", "HEAD:app/a.txt"]), "a.txt", "the file beside it with the same ending stays out");
     }

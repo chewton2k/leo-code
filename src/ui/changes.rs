@@ -2753,11 +2753,11 @@ impl App {
     pub(super) fn start_draft(&mut self, ctx: &egui::Context, owner: egui::Id, diff: Option<String>) {
         let (Some(provider), Some(cwd), None) = (self.drafter(), self.git_project.clone(), &self.draft_job) else { return };
         self.draft_error = None;
-        let (core, for_pull) = (self.core.clone(), diff.is_none());
+        let (core, for_pull, project) = (self.core.clone(), diff.is_none(), self.git_project_id().unwrap_or_default());
         self.draft_job = Some((owner, for_pull, spawn_job(ctx, move || {
             let text = match &diff {
-                Some(diff) => crate::draft::commit(&core, provider, diff).map(|title| (title, String::new())),
-                None => crate::draft::pull(&core, provider, &cwd),
+                Some(diff) => crate::draft::commit(&core, provider, &project, &cwd, diff).map(|title| (title, String::new())),
+                None => crate::draft::pull(&core, provider, &project, &cwd),
             };
             let what = provider.short_label();
             text.map_err(|why| {

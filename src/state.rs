@@ -412,6 +412,8 @@ pub struct Overrides {
     pub worktree: Option<bool>,
     #[serde(deserialize_with = "kept_branch_prefix")]
     pub branch_prefix: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub write_rules: Option<String>,
 }
 
 fn kept_branch_prefix<'de, D: serde::Deserializer<'de>>(source: D) -> Result<Option<String>, D::Error> {
@@ -420,7 +422,7 @@ fn kept_branch_prefix<'de, D: serde::Deserializer<'de>>(source: D) -> Result<Opt
 
 impl Overrides {
     pub fn count(&self) -> usize {
-        [self.model.is_some(), self.autonomous.is_some(), self.worktree.is_some(), self.branch_prefix.is_some()]
+        [self.model.is_some(), self.autonomous.is_some(), self.worktree.is_some(), self.branch_prefix.is_some(), self.write_rules.is_some()]
             .into_iter()
             .filter(|set| *set)
             .count()
@@ -436,6 +438,7 @@ impl Overrides {
             autonomous: self.autonomous.or(main.autonomous),
             worktree: self.worktree.or(main.worktree),
             branch_prefix: self.branch_prefix.clone().or_else(|| main.branch_prefix.clone()),
+            write_rules: self.write_rules.clone().or_else(|| main.write_rules.clone()),
         }
     }
 }
@@ -1447,6 +1450,7 @@ pub struct Settings {
     pub separate_copy: bool,
     pub merge_method: MergeMethod,
     pub pr_template: bool,
+    pub write_rules: String,
     pub agents_board: bool,
 }
 
@@ -1587,6 +1591,7 @@ impl Default for Settings {
             separate_copy: false,
             merge_method: MergeMethod::default(),
             pr_template: true,
+            write_rules: String::new(),
             agents_board: false,
             profiles: vec![],
         }
@@ -1769,6 +1774,10 @@ impl State {
 
     pub fn branch_prefix(&self, project: &str) -> &str {
         self.over(project, |o| o.branch_prefix.as_deref()).unwrap_or(BRANCH_PREFIX)
+    }
+
+    pub fn write_rules(&self, project: &str) -> &str {
+        self.over(project, |o| o.write_rules.as_deref()).unwrap_or(&self.settings.write_rules).trim()
     }
 
     pub fn branch_of(&self, worktree: &str) -> String {
