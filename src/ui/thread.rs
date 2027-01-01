@@ -35,6 +35,7 @@ pub(super) struct Find {
     pub(super) at: usize,
     pub(super) focused: bool,
     current: Option<(String, usize)>,
+    wanted: Option<String>,
 }
 
 const FIND_EDIT: &str = "thread-find-edit";
@@ -237,7 +238,15 @@ impl Find {
                 let hits = find_matches(shown.iter().map(|i| i.text.as_str()), &self.query);
                 let (enter, up, down) = ui.input(|i| (i.key_pressed(Key::Enter), i.key_pressed(Key::ArrowUp), i.key_pressed(Key::ArrowDown)));
                 let mut step = None;
+                let settling = ui.data(|d| d.get_temp(egui::Id::new(SETTLING)).unwrap_or(false));
                 if edit.changed() {
+                    self.wanted = None;
+                } else if self.wanted.is_some() && !shown.is_empty() {
+                    ui.ctx().request_repaint();
+                }
+                if let Some(id) = self.wanted.take_if(|_| !shown.is_empty() && !settling) {
+                    step = hits.iter().rposition(|&(hit, _)| shown[hit].id == id);
+                } else if edit.changed() {
                     step = Some(0);
                 } else if edit.lost_focus() && enter {
                     edit.request_focus();
@@ -470,6 +479,9 @@ impl App {
                 d.insert_temp(egui::Id::new(OPEN_AT_LAST), at_last && fresh && !found);
             });
             self.core.set_focus(self.thread.as_deref());
+        }
+        if let Some((_, query, item)) = self.find_next.take_if(|next| self.thread.as_ref() == Some(&next.0)) {
+            self.find = Some(Find { query, wanted: Some(item), ..Default::default() });
         }
         self.transcript_loads.retain(|_, slot| slot.lock().unwrap().is_none());
         if let Some(id) = self.thread.clone() {
@@ -1823,6 +1835,9 @@ impl App {
         let opening = ui.data(|d| d.get_temp::<bool>(egui::Id::new(SETTLING))).unwrap_or(false);
         let animation = if opening { egui::style::ScrollAnimation::none() } else { ui.style().scroll_animation };
         let newest = replies.first().copied();
+        let live = (t.status == Status::Running).then(|| t.items.iter().rev().find(|i| i.slow_secs().is_some()).map(|i| i.id.as_str())).flatten();
+        let own_words = !t.walled && !t.fixing() && !crate::core::from_fork(&self.core.lock(), &t.id);
+        let mut prompted: Option<&Item> = None;
         for run in shown.chunk_by(|left, right| !starts_new(&right.id) && (matches!((&left.kind, &right.kind), (Kind::Tool, Kind::Tool) | (Kind::Check { .. }, Kind::Review { .. })) || (flat(left) && flat(right)))) {
             let item = run[0];
             checks::GoalSetup::observe(&mut goal, item);
@@ -1844,6 +1859,9 @@ impl App {
                     Some(false) if prompt.is_none() && after => prompt = Some(&item.id),
                     _ => {}
                 }
+            }
+            if item.kind == Kind::User {
+                prompted = Some(item);
             }
             let target = jump.as_ref().is_some_and(|(id, _)| run.iter().any(|i| &i.id == id));
             // Half a screen of measured rows on each side keeps scrolling steady; a full screen laid out 3 screens a frame.
@@ -1911,7 +1929,7 @@ impl App {
                                     }
                                     if rich {
                                         ui.style_mut().text_styles.insert(egui::TextStyle::Body, writing(14.0));
-                                        markdown(ui, &mut self.md, &item.id, &hard_breaks(&item.text), ink, hovered);
+                                        markdown_typed(ui, &mut self.md, &item.id, &hard_breaks(&item.text), ink, hovered);
                                     } else if !item.text.is_empty() {
                                         ui.add(egui::Label::new(galley));
                                     }
@@ -1972,6 +1990,8 @@ impl App {
                     let hovered = ui.data(|d| d.get_temp::<egui::Rect>(rect_id)).is_some_and(|r| ui.rect_contains_pointer(r));
                     let last_reply = replies.contains(&item.id.as_str());
                     let (mut quote, mut fork) = (false, false);
+                    let mut shell = (own_words && !prompted.is_some_and(|prompt| crate::github::has_data(&prompt.text)))
+                        .then(|| ShellAsk { folder: self.terminal_path(), command: None });
                     let message = ui.scope(|ui| {
                         ui.set_max_width(width);
                         // The agents speak in the serif, as Felix does in leo notes.
@@ -1985,7 +2005,8 @@ impl App {
                         for (n, part) in parts.into_iter().enumerate() {
                             match part {
                                 super::media::Part::Text(text) => {
-                                    ui.scope(|ui| markdown(ui, &mut self.md, &format!("{}:{n}", item.id), text, ink, hovered));
+                                    let asks = Asks { shell: shell.as_mut(), ..Default::default() };
+                                    ui.scope(|ui| markdown_asking(ui, &mut self.md, &format!("{}:{n}", item.id), text, ink, hovered, asks));
                                 }
                                 super::media::Part::File { name, target } => {
                                     self.file_card(ui, &item.id, name, &super::media::resolve(target, &cwd), t.busy(), &gallery);
@@ -2016,6 +2037,13 @@ impl App {
                         }
                     });
                     ui.data_mut(|d| d.insert_temp(rect_id, message.response.rect));
+                    if let Some(command) = shell.and_then(|shell| shell.command) {
+                        if self.core.runs_foreign_code(&t.id) {
+                            self.toast("Commands from a fork are not put in your terminal");
+                        } else {
+                            self.type_in_terminal(command);
+                        }
+                    }
                     if !self.in_side_chat && !hidden {
                         msg_rects.push(message.response.rect);
                     }
@@ -2051,7 +2079,8 @@ impl App {
                     ui.spacing_mut().item_spacing.y = 4.0;
                     if run.len() < 3 {
                         for (k, item) in run.iter().enumerate() {
-                            self.tool_row(ui, t.provider, item, first + k < known, None);
+                            self.tool_row(ui, t.provider, item, first + k < known, None, live);
+                            self.picture_strip(ui, run, Some(&item.id));
                         }
                     } else {
                         let key = format!("tools:{}", item.id);
@@ -2095,10 +2124,17 @@ impl App {
                                 ui.set_width(ui.available_width());
                                 ui.spacing_mut().item_spacing.y = 5.0;
                                 for (k, item) in run.iter().enumerate() {
-                                    self.tool_row(ui, t.provider, item, first + k < known, Some(verb_width));
+                                    self.tool_row(ui, t.provider, item, first + k < known, Some(verb_width), live);
+                                    self.picture_strip(ui, run, Some(&item.id));
                                 }
                             });
                         });
+                        if !open && openness <= 0.0 {
+                            self.picture_strip(ui, run, None);
+                            for item in run.iter().filter(|i| live.is_some() && i.slow_secs().is_some()) {
+                                self.tool_row(ui, t.provider, item, true, None, live);
+                            }
+                        }
                     }
                 }
                 Kind::Thinking => {
@@ -2593,7 +2629,7 @@ impl App {
         }
     }
 
-    fn tool_row(&mut self, ui: &mut Ui, provider: Provider, item: &Item, old: bool, table_verb: Option<f32>) {
+    fn tool_row(&mut self, ui: &mut Ui, provider: Provider, item: &Item, old: bool, table_verb: Option<f32>, newest: Option<&str>) {
         let key = format!("tool:{}", item.id);
         let failed = item.failed(provider);
         let default_open = self.details || self.tools_open;
@@ -2614,8 +2650,9 @@ impl App {
         let arg_color = if is_edit && table_verb.is_some() && !failed { p().link } else if ink == p().muted { p().faint } else { ink };
         let arg_text = RichText::new(arg_str).font(mono(if table_verb.is_some() { 12.5 } else { 13.5 })).color(arg_color);
         let glyph = tool_icon(&item.text);
+        let time = newest.and(item.slow_secs()).map(elapsed);
         let resp = if let Some(verb_w) = table_verb {
-            let result = tool_result(provider, item);
+            let result = time.map(|time| (time, Some(p().running), false)).or_else(|| tool_result(provider, item));
             let show_result = result.is_some() && ui.available_width() > verb_w + 140.0;
             let row = ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
@@ -2646,7 +2683,11 @@ impl App {
             let caret = if open { icon::CARET_DOWN } else { icon::CARET_RIGHT };
             let lead = |part: RichText| part.atom_align(if open { egui::Align2::LEFT_TOP } else { egui::Align2::LEFT_CENTER });
             let button = egui::Button::new((lead(ico(caret).color(p().faint)), lead(ico(glyph).color(color)), lead(verb_text), arg_text.atom_shrink(true))).frame(false);
-            ui.add(if open { button.wrap() } else { button.truncate() })
+            let button = if open { button.wrap() } else { button.truncate() };
+            ui.add(match time {
+                Some(time) => running_time(ui, button, time, open),
+                None => button,
+            })
         };
         if glyph == icon::TERMINAL && ui.clip_rect().contains(resp.rect.center()) {
             self.hot.entry(if open { "command-open" } else { "command-closed" }).or_insert(resp.rect);
@@ -2679,7 +2720,16 @@ impl App {
                 }
             });
         }
-        if open && item.diff.is_empty() && output.is_empty() {
+        if !open && newest == Some(item.id.as_str()) && item.slow_secs().is_some() {
+            live_output(ui, item);
+        }
+        let silent = matches!(provider, Provider::Claude | Provider::Agy) && !item.done && item.is_command() && item.running.is_some_and(|running| !running.output);
+        if open && silent {
+            Frame::new().fill(p().code_bg).corner_radius(10).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.add(egui::Label::new(RichText::new(format!("{} sends output when the command finishes", provider.spoken())).color(p().muted)).wrap());
+            });
+        } else if open && item.diff.is_empty() && output.is_empty() {
             if ui.button("Copy tool call").clicked() {
                 ui.ctx().copy_text(item.text.clone());
             }
@@ -2944,7 +2994,7 @@ impl App {
                 blot(ui, 12.0, p().running);
             }
             let secs = start.elapsed().as_secs();
-            let mut parts = vec![step.clone(), if secs < 60 { format!("{secs}s") } else { format!("{}m {:02}s", secs / 60, secs % 60) }];
+            let mut parts = vec![step.clone(), elapsed(secs)];
             // What else the turn is waiting on, so a long quiet step never reads as a hang.
             let workers = {
                 let st = self.core.lock();
@@ -3698,7 +3748,7 @@ fn overlaps(st: &State, lead: &str) -> Vec<Overlap> {
 }
 
 /// Faint copy icon at the top right of a message, shown on hover and for 1.2 s as a check after a click.
-fn copy_button(ui: &mut Ui, text: &str, area: egui::Rect, label: &str, id: egui::Id) {
+pub(super) fn copy_button(ui: &mut Ui, text: &str, area: egui::Rect, label: &str, id: egui::Id) {
     let now = ui.input(|i| i.time);
     let copied = ui.data(|d| d.get_temp::<f64>(id)).filter(|at| now - at < 1.2);
     let size = 28.0;
@@ -3722,9 +3772,63 @@ fn copy_button(ui: &mut Ui, text: &str, area: egui::Rect, label: &str, id: egui:
     }
 }
 
+#[derive(Default)]
+pub(super) struct Asks<'a> {
+    tick: Option<&'a mut Option<usize>>,
+    shell: Option<&'a mut ShellAsk>,
+    typed: bool,
+}
+
+struct ShellAsk {
+    folder: Option<String>,
+    command: Option<String>,
+}
+
+impl ShellAsk {
+    fn folder_exists(&self, ui: &Ui) -> bool {
+        let Some(folder) = &self.folder else { return false };
+        let id = egui::Id::new(("shell-folder", folder));
+        let now = ui.input(|i| i.time);
+        if let Some((at, found)) = ui.data(|d| d.get_temp::<(f64, bool)>(id)) && now - at < 2.0 {
+            return found;
+        }
+        let found = std::path::Path::new(folder).is_dir();
+        ui.data_mut(|d| d.insert_temp(id, (now, found)));
+        found
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn corner_button(ui: &Ui, area: egui::Rect, right: &mut f32, glyph: &str, label: &str, words: bool, enabled: bool, id: egui::Id) -> egui::Response {
+    let ink = if enabled { p().muted } else { p().faint };
+    let words = words.then(|| ui.painter().layout_no_wrap(label.to_owned(), egui::FontId::proportional(13.0), ink))
+        .filter(|words| *right - area.left() > words.size().x + 42.0);
+    let width = words.as_ref().map_or(28.0, |words| words.size().x + 42.0);
+    let rect = egui::Rect::from_min_size(egui::pos2(*right - width, area.top()), egui::vec2(width, 28.0));
+    *right = rect.left() - 2.0;
+    let resp = ui.interact(rect, id, if enabled { Sense::click() } else { Sense::hover() });
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
+    if resp.has_focus() || ui.rect_contains_pointer(area) {
+        ui.painter().rect_filled(rect, 6, p().code_bg);
+        if enabled && (resp.hovered() || resp.has_focus()) {
+            ui.painter().rect_filled(rect, 6, p().soft());
+        }
+        match words {
+            Some(words) => {
+                ui.painter().text(rect.left_center() + egui::vec2(18.0, 0.0), egui::Align2::CENTER_CENTER, glyph, icon_font(15.0), ink);
+                ui.painter().galley(egui::pos2(rect.left() + 32.0, rect.center().y - words.size().y / 2.0), words, ink);
+            }
+            None => {
+                ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, glyph, icon_font(16.0), ink);
+            }
+        }
+    }
+    if enabled { resp.on_hover_cursor(egui::CursorIcon::PointingHand) } else { resp }
+}
+
 enum MarkdownBlock<'a> {
     Text(&'a str),
-    Code(&'a str, &'a str),
+    Code(&'a str, &'a str, bool),
     Table(Vec<Vec<&'a str>>),
 }
 
@@ -3759,8 +3863,24 @@ fn table_paragraph(line: &str) -> bool {
         })
 }
 
-fn markdown_blocks(text: &str) -> Vec<MarkdownBlock<'_>> {
-    if !text.contains('|') && !text.contains("```") && !text.contains("~~~") {
+fn formula_at(text: &str) -> Option<(&str, usize, bool)> {
+    let (open, close) = [("$$", "$$"), ("\\[", "\\]")].into_iter().find(|(open, _)| text.starts_with(*open))?;
+    let body = &text[open.len()..];
+    let end = body.match_indices('\n').map(|(at, _)| at).find(|at| body[at + 1..].lines().next().is_none_or(|line| line.trim().is_empty())).unwrap_or(body.len());
+    let body = &body[..end];
+    let Some(at) = body.find(close) else {
+        let alone = body.lines().next().is_none_or(|line| line.trim().is_empty());
+        let growing = alone && text[open.len() + end..].trim().is_empty() && !body.trim().is_empty();
+        return growing.then(|| (body.trim(), text.len(), false));
+    };
+    let after = &body[at + close.len()..];
+    let line = after.find('\n').map_or(after.len(), |at| at + 1);
+    let source = body[..at].trim();
+    (!source.is_empty() && after[..line].trim().is_empty()).then(|| (source, open.len() + at + close.len() + line, true))
+}
+
+fn markdown_blocks(text: &str, formulas: bool) -> Vec<MarkdownBlock<'_>> {
+    if ["|", "```", "~~~", "$$", "\\["].iter().all(|mark| !text.contains(mark)) {
         return vec![MarkdownBlock::Text(text)];
     }
     let mut offset = 0;
@@ -3791,9 +3911,18 @@ fn markdown_blocks(text: &str) -> Vec<MarkdownBlock<'_>> {
                 }
                 let code = &text[body..end];
                 let lang = trimmed.trim_start_matches(['`', '~']).split([' ', ',', '{', '\r', '\n']).find(|word| !word.is_empty()).unwrap_or_default();
-                blocks.push(MarkdownBlock::Code(lang, code.strip_suffix("\r\n").or_else(|| code.strip_suffix('\n')).unwrap_or(code)));
+                blocks.push(MarkdownBlock::Code(lang, code.strip_suffix("\r\n").or_else(|| code.strip_suffix('\n')).unwrap_or(code), fence.is_none()));
                 rest = lines.peek().map_or(text.len(), |&(start, _)| start);
             }
+            continue;
+        }
+        if formulas && indent == 0 && let Some((source, after, closed)) = formula_at(&text[start..]) {
+            if !text[rest..start].trim().is_empty() {
+                blocks.push(MarkdownBlock::Text(&text[rest..start]));
+            }
+            blocks.push(MarkdownBlock::Code("math", source, closed));
+            rest = start + after;
+            while lines.next_if(|&(at, _)| at < rest).is_some() {}
             continue;
         }
         if indent != 0 || trimmed.starts_with('\t') || !table_paragraph(line) {
@@ -3836,15 +3965,15 @@ fn markdown_blocks(text: &str) -> Vec<MarkdownBlock<'_>> {
     blocks
 }
 
-fn markdown_content(ui: &mut Ui, cache: &mut egui_commonmark::CommonMarkCache, text: &str, width: f32, mut tick: Option<&mut Option<usize>>) {
+fn markdown_content(ui: &mut Ui, cache: &mut egui_commonmark::CommonMarkCache, text: &str, width: f32, mut asks: Asks<'_>) {
     let mut boxes = 0;
-    for (index, block) in markdown_blocks(text).into_iter().enumerate() {
+    for (index, block) in markdown_blocks(text, !asks.typed).into_iter().enumerate() {
         match block {
             MarkdownBlock::Text(text) => {
                 egui::ScrollArea::horizontal().id_salt(("markdown", index)).min_scrolled_width(0.0).show(ui, |ui| {
                     ui.set_max_width(width);
-                    let viewer = egui_commonmark::CommonMarkViewer::new();
-                    let Some(clicked) = tick.as_deref_mut() else {
+                    let viewer = egui_commonmark::CommonMarkViewer::new().link_icon(link_icon);
+                    let Some(clicked) = asks.tick.as_deref_mut() else {
                         viewer.show(ui, cache, &github_links(text));
                         return;
                     };
@@ -3863,8 +3992,14 @@ fn markdown_content(ui: &mut Ui, cache: &mut egui_commonmark::CommonMarkCache, t
                     boxes += before.len();
                 });
             }
-            MarkdownBlock::Code(lang, code) => {
+            MarkdownBlock::Code(mark, code, closed) => {
                 let id = ui.make_persistent_id(("copy-code", index));
+                let subject = drawing::subject(mark).filter(|_| closed && !asks.typed && !code.trim().is_empty());
+                let (again, note) = match subject.map(|subject| drawing::show(ui, subject, code, id)) {
+                    Some(drawing::Shown::Drawn) => continue,
+                    Some(drawing::Shown::Code { again, note }) => (again, note),
+                    None => (false, ""),
+                };
                 Frame::new().fill(p().code_bg).stroke(Stroke::new(1.0, p().line)).corner_radius(9)
                     .inner_margin(Margin { left: 12, right: 6, top: 6, bottom: 6 }).show(ui, |ui| {
                         let available = ui.available_width();
@@ -3874,7 +4009,7 @@ fn markdown_content(ui: &mut Ui, cache: &mut egui_commonmark::CommonMarkCache, t
                         ui.set_min_height(28.0);
                         ui.add_space(5.0);
                         let font = code_mono(egui::TextStyle::Monospace.resolve(ui.style()).size);
-                        let lang = super::syntax::detect(lang);
+                        let lang = super::syntax::detect(mark);
                         let text = if lang == super::syntax::Lang::Plain || code.len() > HIGHLIGHT_CAP {
                             egui::WidgetText::from(RichText::new(code).font(font).color(p().text))
                         } else {
@@ -3882,9 +4017,28 @@ fn markdown_content(ui: &mut Ui, cache: &mut egui_commonmark::CommonMarkCache, t
                         };
                         ui.add(egui::Label::new(text).selectable(true).wrap());
                         let area = egui::Rect::from_min_size(start, egui::vec2(available, ui.min_rect().height()));
-                        copy_button(ui, code, area, "Copy code", id);
+                        let command = asks.shell.as_deref_mut().filter(|_| closed).and_then(|shell| Some((shell, crate::terminal::command_in(mark, code)?)));
+                        let odd = matches!(&command, Some((_, Err(_))));
+                        copy_button(ui, code, area, if odd { "Copy code. Has hidden characters" } else { "Copy code" }, id);
+                        if again {
+                            let mut right = area.right() - 30.0;
+                            drawing::show_again(ui, area, &mut right, id);
+                        }
+                        if let Some((shell, Ok(command))) = command {
+                            let missing = ui.rect_contains_pointer(area) && !shell.folder_exists(ui);
+                            let tip = if missing { "Folder is missing" } else { "Open in terminal" };
+                            let mut right = area.right() - 30.0;
+                            let button = corner_button(ui, area, &mut right, icon::TERMINAL, "Open in terminal", true, !missing, id.with("terminal"));
+                            if button.on_hover_text(tip).clicked() {
+                                shell.command = Some(command);
+                            }
+                        }
                         ui.set_width(available);
                     });
+                if !note.is_empty() {
+                    ui.add_space(-6.0);
+                    ui.label(RichText::new(note).size(13.0).color(p().faint));
+                }
             }
             MarkdownBlock::Table(rows) => {
                 ui.push_id(("table", index), |ui| markdown_table(ui, cache, &rows, width));
@@ -3920,7 +4074,7 @@ fn markdown_table(ui: &mut Ui, cache: &mut egui_commonmark::CommonMarkCache, row
             cell_ui.set_clip_rect(egui::Rect::from_min_max(egui::pos2(left, clip.top()), egui::pos2(right, clip.bottom())).intersect(clip));
             cell_ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
             if !cell.is_empty() {
-                egui_commonmark::CommonMarkViewer::new().show(&mut cell_ui, cache, &format!("&#8203;{}", github_links(cell)));
+                egui_commonmark::CommonMarkViewer::new().link_icon(link_icon).show(&mut cell_ui, cache, &format!("&#8203;{}", github_links(cell)));
             }
             height = height.max(cell_ui.min_rect().height());
         }
@@ -4267,6 +4421,52 @@ fn working_step(summary: &str) -> String {
     if argument.is_empty() { verb.into() } else { format!("{verb} {argument}") }
 }
 
+pub(super) fn elapsed(secs: u64) -> String {
+    if secs < 60 { format!("{secs}s") } else { format!("{}m {:02}s", secs / 60, secs % 60) }
+}
+
+pub(super) fn running_time<'a>(ui: &Ui, button: egui::Button<'a>, time: String, open: bool) -> egui::Button<'a> {
+    let align = if open { egui::Align2::RIGHT_TOP } else { egui::Align2::RIGHT_CENTER };
+    button.right_text(RichText::new(time).size(13.0).color(p().running).atom_align(align)).min_size(egui::vec2(ui.available_width(), 0.0))
+}
+
+const LIVE_LINES: usize = 3;
+const LIVE_LINE: f32 = 19.0;
+const LIVE_EVERY: f64 = 0.25;
+pub(super) const UNDER_ROW: f32 = 40.0;
+
+pub(super) fn live_output(ui: &mut Ui, item: &Item) {
+    if !item.running.is_some_and(|running| running.output) {
+        return;
+    }
+    let fresh = crate::compact::last_lines(&item.detail, LIVE_LINES);
+    if fresh.is_empty() {
+        return;
+    }
+    let id = ui.make_persistent_id(("live-output", &item.id));
+    let now = ui.input(|i| i.time);
+    let lines = match ui.data(|d| d.get_temp::<(f64, Vec<String>)>(id)) {
+        Some((at, shown)) if shown != fresh && now - at < LIVE_EVERY => {
+            ui.ctx().request_repaint_after(Duration::from_secs_f64(LIVE_EVERY - (now - at)));
+            shown
+        }
+        Some((_, shown)) if shown == fresh => shown,
+        _ => {
+            ui.data_mut(|d| d.insert_temp(id, (now, fresh.clone())));
+            fresh
+        }
+    };
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), LIVE_LINE * LIVE_LINES as f32 + 4.0), Sense::hover());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, lines.join("\n")));
+    for (row, line) in lines.iter().enumerate() {
+        let mut job = egui::text::LayoutJob::simple_singleline(line.clone(), code_mono(12.5), p().faint);
+        job.wrap = egui::text::TextWrapping::truncate_at_width((rect.width() - UNDER_ROW).max(0.0));
+        let galley = ui.painter().layout_job(job);
+        let top = rect.top() + 2.0 + LIVE_LINE * row as f32;
+        ui.painter().galley(egui::pos2(rect.left() + UNDER_ROW, top + (LIVE_LINE - galley.size().y) / 2.0), galley, p().faint);
+    }
+}
+
 /// One line for a folded run of tool rows, e.g. "Read 4 files, edited 2, ran 3 commands, 1 failed".
 pub(super) fn activity_summary(provider: Provider, run: &[&Item]) -> String {
     let (mut read, mut searched, mut edited, mut ran, mut other, mut failed) = (0, 0, 0, 0, 0, 0);
@@ -4390,10 +4590,18 @@ pub(crate) fn even_pace_left(window: &str, reset: Option<i64>, now: i64) -> Opti
 }
 
 pub(super) fn markdown(ui: &mut Ui, cache: &mut egui_commonmark::CommonMarkCache, id: &str, text: &str, ink: Color32, hovered: bool) {
-    markdown_ticking(ui, cache, id, text, ink, hovered, None);
+    markdown_asking(ui, cache, id, text, ink, hovered, Asks::default());
 }
 
 pub(super) fn markdown_ticking(ui: &mut Ui, cache: &mut egui_commonmark::CommonMarkCache, id: &str, text: &str, ink: Color32, hovered: bool, tick: Option<&mut Option<usize>>) {
+    markdown_asking(ui, cache, id, text, ink, hovered, Asks { tick, ..Default::default() });
+}
+
+pub(super) fn markdown_typed(ui: &mut Ui, cache: &mut egui_commonmark::CommonMarkCache, id: &str, text: &str, ink: Color32, hovered: bool) {
+    markdown_asking(ui, cache, id, text, ink, hovered, Asks { typed: true, ..Default::default() });
+}
+
+fn markdown_asking(ui: &mut Ui, cache: &mut egui_commonmark::CommonMarkCache, id: &str, text: &str, ink: Color32, hovered: bool, asks: Asks<'_>) {
     let width = ui.available_width();
     ui.visuals_mut().widgets.inactive.fg_stroke.color = if hovered { p().faint } else { Color32::TRANSPARENT };
     // Markdown rows must be text height, or list bullets sit above their line.
@@ -4410,10 +4618,11 @@ pub(super) fn markdown_ticking(ui: &mut Ui, cache: &mut egui_commonmark::CommonM
     ui.style_mut().text_styles.insert(egui::TextStyle::Heading, medium(heading));
     ui.style_mut().text_styles.insert(egui::TextStyle::Monospace, prose_code(body - 2.0));
     let chips = ui.painter().add(egui::Shape::Noop);
-    ui.push_id(id, |ui| markdown_content(ui, cache, text, (width - 32.0).max(0.0), tick));
+    ui.push_id(id, |ui| markdown_content(ui, cache, text, (width - 32.0).max(0.0), asks));
     pad_code(ui, chips);
 }
 
+const CLAUDE_MARK: &str = "\u{f8a0}";
 const CHIP_MARK: Color32 = Color32::from_black_alpha(1);
 
 fn pad_code(ui: &Ui, slot: egui::layers::ShapeIdx) {
@@ -4427,7 +4636,8 @@ fn code_chips(clipped: &egui::epaint::ClippedShape) -> Vec<egui::Shape> {
     let egui::Shape::Text(text) = &clipped.shape else { return Vec::new() };
     if text.fallback_color == p().link {
         return text.galley.rows.iter().filter_map(|row| {
-            let area = row.glyphs.iter().fold(egui::Rect::NOTHING, |area, glyph| area.union(glyph.logical_rect()));
+            let words = row.glyphs.iter().skip_while(|glyph| glyph.chr == ' ' || ('\u{e000}'..='\u{f8ff}').contains(&glyph.chr));
+            let area = words.fold(egui::Rect::NOTHING, |area, glyph| area.union(glyph.logical_rect()));
             let area = area.translate(text.pos.to_vec2() + row.pos.to_vec2()).intersect(clipped.clip_rect);
             area.is_positive().then(|| egui::Shape::hline(area.x_range(), area.bottom() - 1.5, Stroke::new(1.0, p().faint)))
         }).collect();
@@ -4446,12 +4656,43 @@ fn code_chips(clipped: &egui::epaint::ClippedShape) -> Vec<egui::Shape> {
     chips
 }
 
+fn link_icon(url: &str) -> Option<RichText> {
+    let (glyph, color) = match link_site(url)? {
+        Site::GitHub => (icon::GITHUB_LOGO, p().text),
+        Site::Claude => (CLAUDE_MARK, provider_color(Provider::Claude)),
+        Site::Web => (icon::GLOBE, p().muted),
+    };
+    Some(RichText::new(glyph).family(egui::FontFamily::Name("icons".into())).color(color))
+}
+
+#[derive(Debug, PartialEq)]
+enum Site {
+    GitHub,
+    Claude,
+    Web,
+}
+
+fn link_site(url: &str) -> Option<Site> {
+    let (scheme, rest) = url.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("https") && !scheme.eq_ignore_ascii_case("http") {
+        return None;
+    }
+    let host = rest.split(['/', '?', '#']).next().unwrap_or_default().to_ascii_lowercase();
+    Some(match host.as_str() {
+        "github.com" => Site::GitHub,
+        "claude.ai" | "claude.com" => Site::Claude,
+        _ if !host.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-') => Site::Web,
+        _ if host.ends_with(".github.com") => Site::GitHub,
+        _ if host.ends_with(".claude.com") => Site::Claude,
+        _ => Site::Web,
+    })
+}
+
 fn github_links(text: &str) -> std::borrow::Cow<'_, str> {
     const HOST: &str = "https://github.com/";
     if !text.contains(HOST) {
         return text.into();
     }
-    let logo = icon::GITHUB_LOGO;
     let mut out = String::with_capacity(text.len() + 64);
     for (index, part) in text.split('`').enumerate() {
         if index > 0 {
@@ -4479,19 +4720,14 @@ fn github_links(text: &str) -> std::borrow::Cow<'_, str> {
                 out.push_str(url);
                 continue;
             };
-            if out.ends_with("](") {
-                if let Some(label) = out.rfind('[') {
-                    out.insert_str(label + 1, &format!("{logo} "));
-                }
-                out.push_str(url);
-            } else if out.ends_with('[') {
+            if out.ends_with("](") || out.ends_with('[') {
                 out.push_str(url);
             } else {
                 if out.ends_with('<') && rest.starts_with('>') {
                     out.pop();
                     rest = &rest[1..];
                 }
-                out.push_str(&format!("[{logo} {owner}/{repo}#{number}]({url})"));
+                out.push_str(&format!("[{owner}/{repo}#{number}]({url})"));
             }
         }
         out.push_str(rest);
@@ -4635,13 +4871,63 @@ mod tests {
     }
 
     #[test]
-    fn github_pull_links_get_the_logo_and_code_is_left_alone() {
-        let logo = icon::GITHUB_LOGO;
+    fn only_a_sites_exact_host_gets_its_mark() {
+        for url in ["https://github.com/o/r", "HTTPS://GitHub.com", "http://docs.github.com/en?x=1"] {
+            assert_eq!(link_site(url), Some(Site::GitHub), "{url}");
+        }
+        for url in ["https://claude.ai/public/artifacts/1", "https://claude.com", "https://docs.claude.com/#a"] {
+            assert_eq!(link_site(url), Some(Site::Claude), "{url}");
+        }
+        for url in [
+            "https://github.com.evil.io/o/r",
+            "https://github.com@evil.io",
+            "https://evil.io\\@github.com",
+            "https://evil.io\\.github.com",
+            "https://evil.io%2f.github.com",
+            "https://evilgithub.com",
+            "https://someone.github.io",
+            "https://x.claude.ai",
+            "http://localhost:3000",
+        ] {
+            assert_eq!(link_site(url), Some(Site::Web), "{url}");
+        }
+        for url in ["src/main.rs", "mailto:a@github.com", "#part", "file://github.com/a", ""] {
+            assert_eq!(link_site(url), None, "{url}");
+        }
+    }
+
+    #[test]
+    fn replies_mark_links_but_not_code_or_pictures() {
+        let shown = |text: &str| {
+            let ctx = egui::Context::default();
+            crate::theme::install(&ctx);
+            let mut cache = egui_commonmark::CommonMarkCache::default();
+            let mut found = String::new();
+            for _ in 0..2 {
+                let output = ctx.run_ui(Default::default(), |ui| markdown(ui, &mut cache, "reply", text, p().text, false));
+                found.clear();
+                let mut shapes: Vec<&egui::Shape> = output.shapes.iter().map(|s| &s.shape).collect();
+                while let Some(shape) = shapes.pop() {
+                    match shape {
+                        egui::Shape::Vec(more) => shapes.extend(more),
+                        egui::Shape::Text(text) => found.push_str(text.galley.text()),
+                        _ => {}
+                    }
+                }
+            }
+            [CLAUDE_MARK, icon::GITHUB_LOGO, icon::GLOBE].map(|mark| found.matches(mark).count())
+        };
+        assert_eq!(shown("[a](https://claude.ai/x) [b](https://github.com/o/r) [c][1]\n\n[1]: https://example.com"), [1, 1, 1]);
+        assert_eq!(shown("`[a](https://claude.ai/x)` [b](src/a.rs)\n\n```\n[c](https://github.com/o)\n```"), [0, 0, 0]);
+    }
+
+    #[test]
+    fn github_pull_links_get_short_names_and_code_is_left_alone() {
         let url = "https://github.com/o/r/pull/19";
-        assert_eq!(github_links(&format!("See {url}.")), format!("See [{logo} o/r#19]({url})."));
-        assert_eq!(github_links(&format!("<{url}>")), format!("[{logo} o/r#19]({url})"));
-        assert_eq!(github_links(&format!("[the fix]({url})")), format!("[{logo} the fix]({url})"));
-        assert_eq!(github_links(&format!("[{url}]({url})")), format!("[{logo} {url}]({url})"));
+        assert_eq!(github_links(&format!("See {url}.")), format!("See [o/r#19]({url})."));
+        assert_eq!(github_links(&format!("<{url}>")), format!("[o/r#19]({url})"));
+        assert_eq!(github_links(&format!("[the fix]({url})")), format!("[the fix]({url})"));
+        assert_eq!(github_links(&format!("[{url}]({url})")), format!("[{url}]({url})"));
         for same in [
             "`https://github.com/o/r/pull/19`",
             "https://github.com/o/r/tree/main",
@@ -4676,13 +4962,36 @@ mod tests {
     }
 
     #[test]
+    fn formulas_stand_alone_and_prices_stay_text() {
+        let split = |text: &str| -> Vec<(bool, String)> {
+            markdown_blocks(text, true).iter().map(|block| match block {
+                MarkdownBlock::Code("math", source, closed) => (*closed, source.to_string()),
+                MarkdownBlock::Code(_, source, _) => (false, format!("code:{source}")),
+                MarkdownBlock::Text(text) => (false, format!("text:{}", text.trim())),
+                MarkdownBlock::Table(_) => (false, "table".into()),
+            }).collect()
+        };
+        let own = |text: &str| (false, format!("text:{text}"));
+        let formula = |text: &str| (true, text.to_string());
+        assert_eq!(split("Rank:\n$$\nS = \\frac{v}{m}\n$$\nwhere"), [own("Rank:"), formula("S = \\frac{v}{m}"), own("where")]);
+        assert_eq!(split("$$x$$\n\\[y\\]"), [formula("x"), formula("y")]);
+        assert_eq!(split("\\[\na \\\\\nb\n\\]"), [formula("a \\\\\nb")]);
+        assert_eq!(split("$$\nx ="), [(false, "x =".to_string())]);
+        assert_eq!(split("```\n$$\nx\n$$\n```"), [(false, "code:$$\nx\n$$".to_string())]);
+        for text in ["It costs $5 and $10", "Set $HOME", "$$x$$ is the score", "$$\n\nx\n$$", "$$$ a lot", "\\[1\\] Smith", "$$"] {
+            assert_eq!(split(text), [own(text)], "{text}");
+        }
+        assert!(matches!(markdown_blocks("$$x$$", false).as_slice(), [MarkdownBlock::Text("$$x$$")]));
+    }
+
+    #[test]
     fn splits_pipe_tables_without_splitting_fenced_code() {
         let code = "Intro\n\n````md\n```\n| fake |\n| --- |\n````\n\n";
         let first = "| **Name** | `Value` |\n| :--- | ---: |\n| a\\|b | [link](https://example.com) |\n";
         let second = "| Only |\n| --- |\nText row\n";
         let text = format!("{code}{first}\nBetween\n\n{second}\nAfter");
-        let blocks = markdown_blocks(&text);
-        let [MarkdownBlock::Text(before), MarkdownBlock::Code(_, body), MarkdownBlock::Table(first), MarkdownBlock::Text(between),
+        let blocks = markdown_blocks(&text, true);
+        let [MarkdownBlock::Text(before), MarkdownBlock::Code(_, body, true), MarkdownBlock::Table(first), MarkdownBlock::Text(between),
             MarkdownBlock::Table(second), MarkdownBlock::Text(after)] = blocks.as_slice() else {
             panic!("expected alternating text and tables");
         };
@@ -4694,7 +5003,7 @@ mod tests {
         assert_eq!(second[0], ["Only"]);
         assert_eq!(second[1], ["Text row"]);
         assert_eq!(after.trim(), "After");
-        assert!(matches!(markdown_blocks("| A | B |\n| --- |").as_slice(), [MarkdownBlock::Text(_)]));
+        assert!(matches!(markdown_blocks("| A | B |\n| --- |", true).as_slice(), [MarkdownBlock::Text(_)]));
     }
 
     #[test]
@@ -4840,7 +5149,7 @@ mod tests {
         app.details = true;
         let output = ctx.run_ui(egui::RawInput::default(), |ui| {
             ui.set_width(320.0);
-            app.tool_row(ui, thread.provider, &thread.items[0], true, None);
+            app.tool_row(ui, thread.provider, &thread.items[0], true, None, None);
         });
         assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
             egui::Shape::Text(t) if t.galley.text() == &command[2..] && !t.galley.elided
@@ -4958,6 +5267,43 @@ mod tests {
     }
 
     #[test]
+    fn a_slow_command_shows_its_time_and_last_lines_until_it_ends() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+        let project = app.core.open_project(&dir.0.to_string_lossy());
+        let id = app.core.new_thread(&project, Provider::Codex, "default", None);
+        let mut thread = app.core.lock().thread(&id).unwrap().clone();
+        thread.status = Status::Running;
+        let step = |secs: u64, output: bool| {
+            let mut item = Item::new(Kind::Tool, "$ npm run rank");
+            item.done = false;
+            let since = Instant::now().checked_sub(Duration::from_secs(secs)).unwrap();
+            item.running = Some(crate::state::Running { since, output });
+            item.detail = "one\ntwo\nthree\nfour\n".into();
+            item
+        };
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let mut shown = |thread: &Thread| {
+            let output = ctx.run_ui(Default::default(), |ui| app.transcript(ui, thread));
+            let texts = |needle: &str| output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == needle));
+            ["1m 12s", "one", "two", "three", "four"].map(texts)
+        };
+        thread.items = vec![step(72, true)];
+        assert_eq!(shown(&thread), [true, false, true, true, true]);
+        thread.items = vec![step(72, false)];
+        assert_eq!(shown(&thread), [true, false, false, false, false]);
+        thread.items = vec![step(0, true)];
+        assert_eq!(shown(&thread), [false; 5]);
+        thread.items = vec![Item::new(Kind::Tool, "Read a.rs"), Item::new(Kind::Tool, "Read b.rs"), step(72, true)];
+        assert_eq!(shown(&thread), [true, false, true, true, true], "shown under a folded group");
+        thread.items[2].done = true;
+        assert_eq!(shown(&thread), [false; 5]);
+    }
+
+    #[test]
     fn expanded_diff_reveals_lines_after_the_preview() {
         let dir = crate::core::tests::TestDir::new();
         let store = crate::store::Store::open(dir.0.clone());
@@ -4969,7 +5315,7 @@ mod tests {
         let ctx = egui::Context::default();
         crate::theme::install(&ctx);
         for expected in [false, true, false] {
-            let output = ctx.run_ui(Default::default(), |ui| app.tool_row(ui, Provider::Claude, &tool, true, None));
+            let output = ctx.run_ui(Default::default(), |ui| app.tool_row(ui, Provider::Claude, &tool, true, None, None));
             assert_eq!(output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "+last")), expected);
             app.toggle_expanded(&format!("tool-diff:{}", tool.id), true);
         }
@@ -5281,6 +5627,44 @@ mod tests {
         }
         step(&mut app, Some(true), 1, 2.0);
         assert_eq!(step(&mut app, Some(true), 1, 0.0).0.as_ref(), Some(&asks[1]), "a second press before the scroll settles still advances");
+    }
+
+    #[test]
+    fn a_chat_found_by_its_words_opens_on_that_message() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+        let project = app.core.open_project(&dir.0.to_string_lossy());
+        let id = app.core.new_thread(&project, Provider::Claude, "default", None);
+        app.core.edit(&id, |t| {
+            for n in 0..30 {
+                t.items.push(Item::new(Kind::Assistant, if n == 4 || n == 9 { "a zebra".to_string() } else { "words\n\n".repeat(20) }));
+            }
+        });
+        let wanted = app.core.lock().thread(&id).unwrap().items[9].id.clone();
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let frames = |app: &mut App, from: u32| {
+            for n in from..from + 60 {
+                let input = egui::RawInput { time: Some(f64::from(n) / 60.0), screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(760.0, 600.0))), ..Default::default() };
+                let _ = ctx.run_ui(input, |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| app.main(ui, false));
+                });
+            }
+        };
+        let landed = |app: &App| {
+            let find = app.find.as_ref().unwrap();
+            (find.query.clone(), find.at, find.wanted.clone(), ctx.data(|d| d.get_temp::<(String, f64)>(egui::Id::new(FIND_HIT))).map(|(id, _)| id))
+        };
+        app.open_thread(project, id.clone());
+        app.find_next = Some((id.clone(), "zebra".into(), wanted.clone()));
+        frames(&mut app, 0);
+        assert_eq!(landed(&app), ("zebra".into(), 1, None, Some(wanted)));
+        app.find_next = Some((id, "zebra".into(), "rewound".into()));
+        frames(&mut app, 60);
+        assert_eq!(landed(&app).1, 0);
+        assert!(landed(&app).2.is_none());
     }
 
     #[test]

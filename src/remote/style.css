@@ -974,6 +974,22 @@ header .agent > .project-icon {
   background: url(/claude.svg) center / contain no-repeat;
 }
 
+.site {
+  display: inline-block;
+  width: 1em;
+  height: 1em;
+  margin-right: 5px;
+  vertical-align: -0.12em;
+}
+
+.site.is-github {
+  fill: currentColor;
+}
+
+.site.is-web {
+  color: var(--muted);
+}
+
 .logo.codex {
   background: currentColor;
   -webkit-mask: url(/openai.svg) center / contain no-repeat;
@@ -2161,6 +2177,82 @@ pre code {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.tool-stack {
+  min-width: 0;
+}
+
+.tool-time {
+  flex: none;
+  color: var(--running);
+  font-variant-numeric: tabular-nums;
+}
+
+.tool-line.has-time {
+  display: flex;
+  gap: 8px;
+}
+
+.tool-now,
+.tool-live {
+  display: none;
+}
+
+.tool-stack.is-slow > .tool-now {
+  display: flex;
+  gap: 8px;
+}
+
+.tool-stack.is-slow > .tool-live {
+  display: block;
+  height: 57px;
+  margin: 2px 0 6px;
+  padding: 0 0 0 23px;
+  overflow: hidden;
+  background: none;
+  border: 0;
+  color: var(--faint);
+  font: 12px/19px var(--mono);
+  white-space: pre;
+  text-overflow: ellipsis;
+}
+
+.tool-thumbs {
+  display: flex;
+  gap: 8px;
+  padding: 4px 0 6px 23px;
+  overflow-x: auto;
+}
+
+.tool-thumb {
+  flex: none;
+  min-width: 28px;
+  max-width: 112px;
+  height: 56px;
+  padding: 0;
+  border: 0;
+  border-radius: 7px;
+  overflow: hidden;
+  background: var(--tint);
+}
+
+.tool-thumb:empty {
+  width: 56px;
+}
+
+.tool-thumb > img {
+  display: block;
+  height: 56px;
+  min-width: 28px;
+  max-width: 112px;
+  object-fit: cover;
+}
+
+.tool-stack > [data-open="true"] ~ .tool-thumbs.is-group,
+.tool-stack > [data-open="true"] ~ .tool-now,
+.tool-stack > [data-open="true"] ~ .tool-live {
+  display: none;
 }
 
 .tool-item > summary {

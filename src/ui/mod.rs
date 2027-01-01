@@ -25,6 +25,7 @@ mod composer;
 mod details;
 mod diff;
 mod drafts;
+mod drawing;
 mod environments;
 mod git_history;
 mod history;
@@ -40,7 +41,7 @@ mod spend;
 mod task;
 mod media;
 mod nav;
-pub(crate) use media::{PAGE_CAP as MEDIA_PAGE_CAP, file_refs as media_file_refs, resolve as media_resolve};
+pub(crate) use media::{PAGE_CAP as MEDIA_PAGE_CAP, file_refs as media_file_refs, is_picture, resolve as media_resolve};
 mod palette;
 mod picker;
 mod preview;
@@ -266,6 +267,7 @@ pub struct App {
     providers: Option<ProviderChecks>,
     signed_in: [bool; Provider::ALL.len()],
     terminal_cmd: Option<String>,
+    terminal_text: Option<shells::Typed>,
     recheck_on_terminal_exit: bool,
     turned_on: [bool; Provider::ALL.len()],
     extras: overview::Extras,
@@ -299,6 +301,7 @@ pub struct App {
     child_lines: HashMap<String, thread::ChildLine>,
     /// ⇧⌘F: the open find-in-thread bar.
     find: Option<thread::Find>,
+    find_next: Option<(String, String, String)>,
     prompt_step: Option<bool>,
     /// Active or recently finished workers of the focused lead that edited the same files.
     overlaps: Vec<thread::Overlap>,
@@ -565,6 +568,7 @@ impl App {
             providers: Default::default(),
             signed_in: [false; Provider::ALL.len()],
             terminal_cmd: None,
+            terminal_text: None,
             recheck_on_terminal_exit: false,
             turned_on: [false; Provider::ALL.len()],
             extras: Default::default(),
@@ -594,6 +598,7 @@ impl App {
             transcript_loads: HashMap::new(),
             child_lines: HashMap::new(),
             find: None,
+            find_next: None,
             prompt_step: None,
             overlaps: Vec::new(),
             shot_image: None,
@@ -659,6 +664,7 @@ impl App {
     }
 
     fn open_thread(&mut self, project: String, thread: String) {
+        self.find_next = None;
         self.clear_remote();
         self.editor.expanded = false;
         self.shells.wants_focus = false;
@@ -1878,6 +1884,7 @@ impl eframe::App for App {
         self.leave_dialog(&ctx);
         linger(&ctx, egui::Id::new(LEAVE_DIALOG));
         self.media_viewer_ui(&ctx);
+        drawing::big(&ctx);
         self.preview.settle(&ctx);
         self.navigate(&ctx, stage);
         self.tick_drafts(&ctx);

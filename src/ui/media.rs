@@ -8,18 +8,26 @@ pub(crate) const PAGE_CAP: u64 = 5 * 1024 * 1024;
 const CARDS_PER_REPLY: usize = 8;
 const PREVIEW_BYTES: usize = 64 * 1024 * 1024;
 const CARD_HEIGHT: f32 = 180.0;
+const THUMB: f32 = 56.0;
+const THUMB_GAP: f32 = 8.0;
+const THUMB_PIXELS: u32 = 224;
+const THUMBS: usize = 6;
 const THUMBNAIL_WAIT: Duration = Duration::from_secs(15);
 
 pub(super) struct Viewer {
     files: Vec<(String, PathBuf)>,
     index: usize,
     preview: ImagePreview,
+    times: Vec<u64>,
+    changed: bool,
 }
 
 impl Viewer {
-    fn new(ctx: &egui::Context, files: Vec<(String, PathBuf)>, index: usize) -> Self {
+    fn new(ctx: &egui::Context, files: Vec<(String, PathBuf)>, times: Vec<u64>, index: usize) -> Self {
         let path = files[index].1.clone();
-        Self { files, index, preview: ImagePreview::Loading(spawn_job(ctx, move || picture(&path))) }
+        let now = || path.metadata().and_then(|meta| meta.modified()).map_or(0, crate::core::pictures::millis);
+        let changed = times.get(index).is_some_and(|time| now() > *time);
+        Self { files, index, times, changed, preview: ImagePreview::Loading(spawn_job(ctx, move || picture(&path))) }
     }
 }
 
@@ -27,6 +35,7 @@ pub(super) struct Card {
     early: bool,
     preview: Option<ImagePreview>,
     height: f32,
+    width: f32,
     seen: u64,
 }
 
@@ -53,6 +62,15 @@ fn evict<K>(cards: &mut HashMap<K, Card>, frame: u64, cap: usize) {
         total -= card.bytes();
         card.preview = None;
     }
+}
+
+fn strip_count(widths: &[f32], room: f32) -> usize {
+    let most = if widths.len() > THUMBS + 1 { THUMBS } else { widths.len() };
+    let fits = |count: usize| {
+        let more = if count < widths.len() { THUMB + THUMB_GAP } else { 0.0 };
+        widths[..count].iter().map(|width| width + THUMB_GAP).sum::<f32>() - THUMB_GAP + more <= room
+    };
+    (1..=most).rev().find(|count| fits(*count)).unwrap_or(0)
 }
 
 #[derive(Debug, PartialEq)]
@@ -124,6 +142,10 @@ pub(super) fn is_page(path: &Path) -> Option<bool> {
         "html" | "htm" => Some(true),
         _ => None,
     }
+}
+
+pub(crate) fn is_picture(path: &Path) -> bool {
+    is_page(path) == Some(false)
 }
 
 pub(crate) fn resolve(target: &str, cwd: &str) -> PathBuf {
@@ -218,7 +240,7 @@ impl App {
                 ui.set_width((size.x - 48.0).clamp(100.0, 1100.0));
                 let (name, path) = &viewer.files[viewer.index];
                 let file = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
-                let count = format!("{} of {}", viewer.index + 1, viewer.files.len());
+                let count = format!("{} of {}{}", viewer.index + 1, viewer.files.len(), if viewer.changed { " · Changed since" } else { "" });
                 let detail = if name == file.as_ref() { count } else { format!("{file} · {count}") };
                 ui.horizontal(|ui| {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -269,8 +291,113 @@ impl App {
         close |= modal.backdrop_response.clicked();
         if !close {
             let next = (viewer.index as isize + step).clamp(0, viewer.files.len() as isize - 1) as usize;
-            if next != viewer.index { viewer = Viewer::new(ctx, viewer.files, next); }
+            if next != viewer.index { viewer = Viewer::new(ctx, viewer.files, viewer.times, next); }
             self.media_viewer = Some(viewer);
+        }
+    }
+
+    fn open_viewer(&mut self, ui: &Ui, files: Vec<(String, PathBuf)>, times: Vec<u64>, index: usize) {
+        ui.memory_mut(|memory| {
+            if let Some(focused) = memory.focused() {
+                memory.surrender_focus(focused);
+            }
+        });
+        self.media_viewer = Some(Viewer::new(ui.ctx(), files, times, index));
+    }
+
+    pub(super) fn picture_strip(&mut self, ui: &mut Ui, run: &[&Item], row: Option<&str>) {
+        let mut all: Vec<(&str, &Picture)> = vec![];
+        for (item, picture) in run.iter().flat_map(|item| item.pictures.iter().map(|picture| (item.id.as_str(), picture))) {
+            if !all.iter().any(|(_, old)| old.path == picture.path) {
+                all.push((item, picture));
+            }
+        }
+        let key = |(item, picture): (&str, &Picture)| (format!("thumb:{item}"), PathBuf::from(&picture.path));
+        all.retain(|entry| !matches!(self.shown_files.get(&key(*entry)), Some(Card { preview: Some(ImagePreview::Ready(None)), .. })));
+        let mine: Vec<usize> = (0..all.len()).filter(|at| row.is_none_or(|row| row == all[*at].0)).collect();
+        if mine.is_empty() {
+            return;
+        }
+        let room = (ui.available_width() - thread::UNDER_ROW).max(THUMB);
+        let widths: Vec<f32> = mine.iter().map(|at| self.shown_files.get(&key(all[*at])).map_or(THUMB, |card| card.width)).collect();
+        let count = strip_count(&widths, room);
+        let (area, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), THUMB + 8.0), Sense::hover());
+        let visible = ui.is_rect_visible(area);
+        let frame = ui.ctx().cumulative_frame_nr();
+        let (mut left, mut chosen, mut arrived) = (area.left() + thread::UNDER_ROW, None, false);
+        let square = |left: f32, width: f32| egui::Rect::from_min_size(egui::pos2(left, area.top() + 4.0), egui::vec2(width, THUMB));
+        for (at, width) in mine.iter().zip(&widths).take(count) {
+            let (item, picture) = all[*at];
+            let path = Path::new(&picture.path);
+            let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
+            let card = self.shown_files.entry(key(all[*at])).or_insert_with(|| Card { early: false, preview: None, height: THUMB, width: THUMB, seen: frame });
+            if visible {
+                card.seen = frame;
+                if card.preview.is_none() {
+                    let path = path.to_owned();
+                    card.preview = Some(ImagePreview::Loading(spawn_job(ui.ctx(), move || {
+                        openable(&path).filter(|(real, page)| !page && *real == path).and_then(|(real, _)| decode_preview(&real, THUMB_PIXELS))
+                    })));
+                }
+            }
+            if let Some(ImagePreview::Loading(job)) = &card.preview {
+                let loaded = job.lock().unwrap_or_else(|e| e.into_inner()).take();
+                if let Some(image) = loaded {
+                    if let Some(image) = &image {
+                        card.width = (THUMB * image.size[0] as f32 / image.size[1].max(1) as f32).clamp(THUMB / 2.0, THUMB * 2.0);
+                    }
+                    card.preview = Some(ImagePreview::Ready(image.map(|image| ui.ctx().load_texture(name.as_ref(), image, egui::TextureOptions::LINEAR))));
+                    arrived = true;
+                }
+            }
+            let rect = square(left, *width);
+            left += width + THUMB_GAP;
+            let response = ui.interact(rect, ui.id().with(("thumb", item, &picture.path)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+            response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("Open {name}")));
+            match &card.preview {
+                Some(ImagePreview::Ready(Some(texture))) => {
+                    let full = texture.size_vec2();
+                    let part = rect.size() / (rect.size() / full).max_elem() / full;
+                    egui::Image::from_texture(egui::load::SizedTexture::from_handle(texture))
+                        .uv(egui::Rect::from_center_size(egui::pos2(0.5, 0.5), part))
+                        .corner_radius(7)
+                        .paint_at(ui, rect);
+                }
+                _ => {
+                    ui.painter().rect_filled(rect, 7, p().tint);
+                }
+            }
+            if response.has_focus() {
+                ui.painter().rect_stroke(rect, 7, Stroke::new(2.0, p().text), egui::StrokeKind::Inside);
+            }
+            if response.on_hover_text(name.as_ref()).clicked() {
+                chosen = Some(*at);
+            }
+        }
+        if count < mine.len() {
+            let more = format!("+{}", mine.len() - count);
+            let response = ui.interact(square(left, THUMB), ui.id().with(("thumbs-more", all[mine[0]].0)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+            response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("Show {} more pictures", mine.len() - count)));
+            ui.painter().rect_filled(response.rect, 7, p().tint);
+            ui.painter().rect_filled(response.rect, 7, row_fill(ui, &response, false));
+            if response.has_focus() {
+                ui.painter().rect_stroke(response.rect, 7, Stroke::new(2.0, p().text), egui::StrokeKind::Inside);
+            }
+            ui.painter().text(response.rect.center(), egui::Align2::CENTER_CENTER, more, egui::FontId::proportional(14.0), p().muted);
+            if response.clicked() {
+                chosen = Some(mine[count]);
+            }
+        }
+        if let Some(index) = chosen {
+            let files = all.iter().map(|(_, picture)| {
+                let path = PathBuf::from(&picture.path);
+                (path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned(), path)
+            });
+            let times = all.iter().map(|(_, picture)| picture.time).collect();
+            self.open_viewer(ui, files.collect(), times, index);
+        }
+        if arrived {
+            evict(&mut self.shown_files, frame, PREVIEW_BYTES);
         }
     }
 
@@ -284,7 +411,7 @@ impl App {
             let path = path.to_owned();
             ImagePreview::Loading(spawn_job(ctx, move || picture(&path)))
         };
-        let shown = self.shown_files.entry(key).or_insert_with(|| Card { early: busy, preview: Some(load(ui.ctx())), height: CARD_HEIGHT, seen: frame });
+        let shown = self.shown_files.entry(key).or_insert_with(|| Card { early: busy, preview: Some(load(ui.ctx())), height: CARD_HEIGHT, width: 0.0, seen: frame });
         let area = egui::Rect::from_min_size(ui.next_widget_position(), egui::vec2(ui.available_width().min(560.0), shown.height));
         if ui.is_rect_visible(area) {
             shown.seen = frame;
@@ -351,12 +478,7 @@ impl App {
             }
         });
         if enlarge && let Some(index) = gallery.iter().position(|(_, file)| file == path) {
-            ui.memory_mut(|memory| {
-                if let Some(focused) = memory.focused() {
-                    memory.surrender_focus(focused);
-                }
-            });
-            self.media_viewer = Some(Viewer::new(ui.ctx(), gallery.to_vec(), index));
+            self.open_viewer(ui, gallery.to_vec(), vec![], index);
         }
         if previewed {
             self.preview_file(path.to_owned());
@@ -375,7 +497,7 @@ mod tests {
         let card = |seen| {
             let image = egui::ColorImage::filled([8, 8], egui::Color32::BLACK);
             let texture = ctx.load_texture("t", image, egui::TextureOptions::LINEAR);
-            Card { early: false, preview: Some(ImagePreview::Ready(Some(texture))), height: 8.0, seen }
+            Card { early: false, preview: Some(ImagePreview::Ready(Some(texture))), height: 8.0, width: 8.0, seen }
         };
         let mut cards = HashMap::from([("old", card(1)), ("newer", card(5)), ("shown", card(20))]);
         let one = cards["old"].bytes();
@@ -384,6 +506,15 @@ mod tests {
         evict(&mut cards, 20, 0);
         assert!(cards["newer"].preview.is_none() && cards["shown"].preview.is_some(), "what is on screen stays");
         assert_eq!(cards["old"].height, 8.0);
+    }
+
+    #[test]
+    fn a_strip_shows_what_fits_and_counts_the_rest() {
+        assert_eq!(strip_count(&[90.0; 3], 700.0), 3);
+        assert_eq!(strip_count(&[56.0; 7], 700.0), 7);
+        assert_eq!(strip_count(&[56.0; 15], 2000.0), 6);
+        assert_eq!(strip_count(&[90.0; 3], 250.0), 1, "two and a count need 260");
+        assert_eq!(strip_count(&[90.0], 60.0), 0);
     }
 
     #[test]

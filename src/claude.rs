@@ -780,6 +780,7 @@ fn handle(core: &Arc<Core>, id: &str, proc: &Proc, v: &Value) {
                 i.detail = truncate(&serde_json::to_string_pretty(&input).unwrap_or_default(), 8192);
                 i.diff = edit_diff(&name, &input);
                 i.done = false;
+                i.running = crate::state::Running::now();
                 core.edit_turn(id, turn, |t| match t.item_mut(&tid) {
                     Some(old) => *old = i,
                     None => t.items.push(i),
@@ -811,6 +812,7 @@ fn handle(core: &Arc<Core>, id: &str, proc: &Proc, v: &Value) {
                         i.done = true;
                     }
                 });
+                core.note_pictures(id, turn, &tid, &output, None);
             }
             Ev::Permission { request, name, input } => {
                 let (cwd, who) = {

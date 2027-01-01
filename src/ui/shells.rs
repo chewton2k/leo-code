@@ -1,5 +1,5 @@
 use super::*;
-use crate::terminal::Terminal;
+use crate::terminal::{Terminal, Typing};
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Split {
@@ -272,6 +272,15 @@ fn closing_terminal(trash: &egui::Response, shells: &Shells, path: &str, active:
     closed
 }
 
+pub(super) struct Typed {
+    path: String,
+    text: String,
+    at: Instant,
+    fresh: bool,
+}
+
+const TYPE_WAIT: Duration = Duration::from_secs(15);
+
 fn home() -> String {
     std::env::var("HOME").ok().filter(|home| !home.is_empty()).unwrap_or_else(|| "/".into())
 }
@@ -302,8 +311,16 @@ impl App {
         }
     }
 
+    pub(super) fn type_in_terminal(&mut self, text: String) {
+        if let Some(path) = self.terminal_path() {
+            self.open_terminal_drawer();
+            self.terminal_text = Some(Typed { path, text, at: Instant::now(), fresh: false });
+        }
+    }
+
     pub(super) fn hide_terminal_drawer(&mut self) {
         self.show_terminal = false;
+        self.terminal_text = None;
         self.drawer_shells.wants_focus = false;
         self.drawer_shells.grab = false;
         self.focus_composer = true;
@@ -516,6 +533,19 @@ impl App {
                 }
             }
         }
+        let mut copied = None;
+        if drawer && open && !close && let Some(typed) = &mut self.terminal_text {
+            let late = typed.at.elapsed() > TYPE_WAIT;
+            let state = shells.live.get(&active).map_or(Typing::Starting, |terminal| if typed.path == path { terminal.type_in(&typed.text) } else { Typing::Failed });
+            match state {
+                Typing::Done => self.terminal_text = None,
+                Typing::Starting if !late => ctx.request_repaint_after(Duration::from_millis(100)),
+                Typing::Busy if !typed.fresh => (typed.fresh, add) = (true, true),
+                Typing::RunsLines => copied = Some("Copied. This shell would run each line as it is pasted."),
+                Typing::Busy => copied = Some("Copied. The new terminal is busy."),
+                Typing::Starting | Typing::Failed => copied = Some("Copied. The terminal did not open."),
+            }
+        }
         let rect = ui.available_rect_before_wrap();
         if !drawer {
             ui.painter().rect_filled(rect, 0, p().terminal_bg);
@@ -559,6 +589,12 @@ impl App {
         }
         if close {
             self.hide_terminal_drawer();
+        }
+        if let Some(words) = copied
+            && let Some(typed) = self.terminal_text.take()
+        {
+            ctx.copy_text(typed.text);
+            self.toast(words);
         }
         if command_failed {
             self.toast_as(Tone::Bad, "The shell could not start. Try the command again after reopening Terminal.");
@@ -700,6 +736,34 @@ mod tests {
         click(&mut app, "term-close-confirm");
         assert!(shared.list().is_empty());
         assert!(!egui::Popup::is_any_open(&ctx));
+    }
+
+    #[test]
+    fn a_command_from_a_reply_goes_to_a_new_tab_when_the_shell_is_taken() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        app.project = Some(app.core.open_project("/"));
+        app.drawer_shells.adopt(crate::terminal::scripted(&ctx, "printf '\\033[?2004h'; exec cat"));
+        app.type_in_terminal("ls".into());
+        let frame = |app: &mut App| {
+            let _ = ctx.run_ui(Default::default(), |ui| app.terminal_drawer(ui));
+        };
+        let until = Instant::now() + Duration::from_secs(5);
+        while app.terminal_text.is_some() && Instant::now() < until {
+            frame(&mut app);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!((app.terminal_text.is_none(), app.drawer_shells.folders["/"].groups.len()), (true, 1));
+        app.type_in_terminal("pwd".into());
+        frame(&mut app);
+        assert!(app.terminal_text.as_ref().is_some_and(|typed| typed.fresh), "the first one still holds ls");
+        assert_eq!(app.drawer_shells.folders["/"].groups.len(), 2);
+        app.hide_terminal_drawer();
+        assert!(app.terminal_text.is_none(), "a closed drawer types nothing later");
     }
 
     #[test]

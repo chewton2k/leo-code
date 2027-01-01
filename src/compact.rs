@@ -312,9 +312,37 @@ pub(crate) fn strip_ansi(text: &str) -> String {
     out
 }
 
+const TAIL_BYTES: usize = 2048;
+
+pub(crate) fn last_lines(output: &str, count: usize) -> Vec<String> {
+    let start = output.ceil_char_boundary(output.len().saturating_sub(TAIL_BYTES));
+    let tail = &output[start..];
+    let tail = if start > 0 { tail.split_once('\n').map_or(tail, |(_, whole)| whole) } else { tail };
+    let plain = strip_ansi(tail);
+    let mut lines: Vec<String> = plain
+        .lines()
+        .rev()
+        .map(|line| line.trim_end_matches('\r').rsplit('\r').next().unwrap_or_default())
+        .map(|line| line.replace('\t', "  ").chars().filter(|c| !c.is_control()).take(400).collect::<String>())
+        .filter(|line| !line.trim().is_empty())
+        .take(count)
+        .collect();
+    lines.reverse();
+    lines
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_last_lines_skip_colors_blanks_and_overwritten_progress() {
+        assert_eq!(last_lines("one\n\x1b[32mtwo\x1b[0m\n\n10%\r50%\r90%\r\nthree\n\n", 3), ["two", "90%", "three"]);
+        assert_eq!(last_lines("", 3), Vec::<String>::new());
+        let long = format!("{}\nend\n", "é".repeat(5000));
+        assert_eq!(last_lines(&long, 3), ["end"]);
+        assert_eq!(last_lines(&"x".repeat(9000), 3), ["x".repeat(400)]);
+    }
 
     fn numbered(n: usize) -> String {
         (0..n).map(|i| format!("line {i}\n")).collect()

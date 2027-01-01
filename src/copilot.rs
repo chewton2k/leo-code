@@ -1169,6 +1169,7 @@ fn event(store: &crate::store::Store, t: &mut Thread, servers: &[String], kind: 
                 i.diff = crate::claude::edit_diff(&name, &args);
                 i.id = required("toolCallId")?.into();
                 i.done = false;
+                i.running = crate::state::Running::now();
                 t.items.push(i);
             }
         }
@@ -1179,6 +1180,9 @@ fn event(store: &crate::store::Store, t: &mut Thread, servers: &[String], kind: 
                 i.detail.push_str(text);
                 let cut = i.detail.ceil_char_boundary(i.detail.len().saturating_sub(8192));
                 i.detail.drain(..cut);
+                if let Some(running) = &mut i.running {
+                    running.output = true;
+                }
             }
         }
         "tool.execution_complete" => {
@@ -1399,6 +1403,9 @@ impl Host {
             let mut result = Ok(());
             if !self.core.edit_turn(&self.id, self.turn, |t| result = event(&self.core.store, t, self.servers(), &e.event_type, d)) {
                 return Err("Copilot turn expired".into());
+            }
+            if e.event_type == "tool.execution_complete" && let Some(call) = field(d, "toolCallId") {
+                self.core.note_pictures(&self.id, self.turn, call, d["result"]["content"].as_str().unwrap_or_default(), None);
             }
             if let Err(why) = &result
                 && e.event_type == "session.error"
@@ -2356,6 +2363,7 @@ pub(crate) mod tests {
             assert_eq!((&thought.kind, thought.text.as_str(), thought.done), (&Kind::Thinking, "Looking", true));
             let shell = t.item_mut("b").unwrap();
             assert!(shell.detail.ends_with("last line") && shell.detail.len() <= 8192 && !shell.done);
+            assert!(shell.running.is_some_and(|running| running.output));
             assert_eq!(t.item_mut("e").unwrap().diff, "- one\n+ two");
             let mut on = |kind: &str, d: Value| event(&h.core.store, t, &[], kind, &d).unwrap();
             on("tool.execution_complete", json!({"toolCallId":"b","success":true,"result":{"content":"ok"}}));

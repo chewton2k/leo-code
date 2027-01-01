@@ -211,7 +211,32 @@ pub struct Item {
     /// Which model Auto sent this message to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dispatch: Option<Dispatch>,
+    #[serde(skip)]
+    pub(crate) running: Option<Running>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pictures: Vec<Picture>,
 }
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Picture {
+    pub path: String,
+    #[serde(default)]
+    pub time: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Running {
+    pub since: std::time::Instant,
+    pub output: bool,
+}
+
+impl Running {
+    pub(crate) fn now() -> Option<Self> {
+        Some(Running { since: std::time::Instant::now(), output: false })
+    }
+}
+
+pub(crate) const SLOW_COMMAND: u64 = 2;
 
 /// The model id that means "Leo picks": new threads and the picker take it in place of a real one.
 pub const AUTO: &str = "auto";
@@ -315,7 +340,18 @@ impl Item {
             snapshot: None,
             diff: String::new(),
             dispatch: None,
+            running: None,
+            pictures: vec![],
         }
+    }
+
+    pub(crate) fn is_command(&self) -> bool {
+        self.kind == Kind::Tool && matches!(self.text.split(' ').next(), Some("$" | "Bash"))
+    }
+
+    pub(crate) fn slow_secs(&self) -> Option<u64> {
+        let running = self.running.filter(|_| !self.done && self.is_command())?;
+        Some(running.since.elapsed().as_secs()).filter(|secs| *secs >= SLOW_COMMAND)
     }
 }
 
@@ -2640,7 +2676,7 @@ mod tests {
         t.items = (0..n).map(|i| Item {
             id: i.to_string(), kind: if i % 2 == 0 { Kind::User } else { Kind::Assistant },
             text: format!("Reply {i}.\n\n- one `x_{i}`\n- two\n\n```rust\nfn f{i}() {{}}\n```"), detail: "d".repeat(200), done: true,
-            attachments: vec![], approval_generation: None, promoted_turn: None, snapshot: None, dispatch: None, diff: String::new(),
+            attachments: vec![], approval_generation: None, promoted_turn: None, snapshot: None, dispatch: None, diff: String::new(), pictures: vec![], running: None,
         }).collect();
         t
     }

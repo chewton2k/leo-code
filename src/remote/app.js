@@ -2812,6 +2812,17 @@ function safeHref(raw) {
   }
 }
 
+const GITHUB_MARK = "M12 .297c-6.63 0-12 5.373-12 12 0 5.303 3.438 9.8 8.205 11.385.6.113.82-.258.82-.577 0-.285-.01-1.04-.015-2.04-3.338.724-4.042-1.61-4.042-1.61C4.422 18.07 3.633 17.7 3.633 17.7c-1.087-.744.084-.729.084-.729 1.205.084 1.838 1.236 1.838 1.236 1.07 1.835 2.809 1.305 3.495.998.108-.776.417-1.305.76-1.605-2.665-.3-5.466-1.332-5.466-5.93 0-1.31.465-2.38 1.235-3.22-.135-.303-.54-1.523.105-3.176 0 0 1.005-.322 3.3 1.23.96-.267 1.98-.399 3-.405 1.02.006 2.04.138 3 .405 2.28-1.552 3.285-1.23 3.285-1.23.645 1.653.24 2.873.12 3.176.765.84 1.23 1.91 1.23 3.22 0 4.61-2.805 5.625-5.475 5.92.42.36.81 1.096.81 2.22 0 1.606-.015 2.896-.015 3.286 0 .315.21.69.825.57C20.565 22.092 24 17.592 24 12.297c0-6.627-5.373-12-12-12";
+
+function siteMark(href) {
+  const host = new URL(href).hostname;
+  if (host === "claude.ai" || host === "claude.com" || host.endsWith(".claude.com")) return el("span", "logo claude site");
+  if (host !== "github.com" && !host.endsWith(".github.com")) return icon("globe", "glyph site is-web");
+  const svg = shape("svg", { class: "site is-github", viewBox: "0 0 24 24", "aria-hidden": "true" });
+  svg.append(shape("path", { d: GITHUB_MARK }));
+  return svg;
+}
+
 const INLINE_RE = /(`[^`\n]+`|\[[^\]\n]+\]\(https?:\/\/[^\s)]+\)|\*\*[^*\n]+\*\*|(?<!\*)\*[^*\n*]+\*(?!\*)|(?<![\w_])_[^_\n_]+_(?![\w_]))/g;
 
 function inline(node, text, plain) {
@@ -2830,6 +2841,7 @@ function inline(node, text, plain) {
         a.href = href;
         a.target = "_blank";
         a.rel = "noopener noreferrer";
+        a.append(siteMark(href));
         inline(a, label);
         node.append(a);
       } else {
@@ -3139,6 +3151,19 @@ function parseFileLine(line) {
   return { name, isHtml: ext === "html" };
 }
 
+function formulaAt(lines, first) {
+  const close = { "$$": "$$", "\\[": "\\]" }[lines[first].slice(0, 2)];
+  if (!close) return null;
+  for (let last = first; last < lines.length && (last === first || lines[last].trim()); last += 1) {
+    const line = last === first ? lines[last].slice(2) : lines[last];
+    const at = line.indexOf(close);
+    if (at < 0) continue;
+    const source = [lines[first].slice(2), ...lines.slice(first + 1, last + 1)].join("\n").trim().slice(0, -2).trim();
+    return source && !line.slice(at + 2).trim() ? { source, last } : null;
+  }
+  return null;
+}
+
 function markdown(text, mediaOpts) {
   const root = el("div", "assistant");
   const lines = text.split("\n");
@@ -3169,6 +3194,15 @@ function markdown(text, mediaOpts) {
     }
     if (fence) {
       fence.append(line + "\n");
+      continue;
+    }
+    const formula = formulaAt(lines, i);
+    if (formula) {
+      flush();
+      const block = el("pre");
+      block.append(el("code", "", formula.source));
+      root.append(block);
+      i = formula.last;
       continue;
     }
     if (mediaOpts && fileIdx < fileEntries.length && parseFileLine(line)) {
@@ -4102,6 +4136,7 @@ let historyQuery = "";
 let historyShelf = "all";
 let historyPage = null;
 let historyTyping = 0;
+let chatHits = { query: "", chats: null };
 
 function historyParts() {
   if (historyPage) return historyPage;
@@ -4111,7 +4146,7 @@ function historyParts() {
   glass.append(shape("circle", { cx: 11, cy: 11, r: 7 }), shape("path", { d: "M20 20l-3.5-3.5" }));
   const input = el("input", "search-box");
   input.type = "search";
-  input.placeholder = "Search title, request or reply";
+  input.placeholder = "Search titles and chats";
   input.autocomplete = "off";
   input.setAttribute("autocapitalize", "none");
   input.setAttribute("aria-label", "Search history");
@@ -4175,7 +4210,51 @@ function historyRow(t) {
   return row;
 }
 
+function searchChats() {
+  const query = historyQuery.trim();
+  if (query === chatHits.query) return;
+  chatHits = { query, chats: [...query].length < 3 ? [] : null };
+  if (chatHits.chats) return;
+  const found = (chats) => {
+    if (chatHits.query !== query) return;
+    chatHits.chats = chats;
+    const data = viewCache.get("history");
+    if (view.name === "history" && data) showHistory(data);
+  };
+  apiAction("/api/search", { query }, 30000).then((data) => found(data.chats || []), () => found([]));
+}
+
+function chatNodes() {
+  if (!chatHits.query) return [];
+  const chats = (chatHits.chats || []).filter(({ thread }) => historyShelf === "all" || thread[historyShelf]);
+  if (chatHits.chats && !chats.length) return [];
+  const section = el("section", "block");
+  section.append(sectionLabel("In chats", chats.length ? { count: chats.length } : {}));
+  if (!chatHits.chats) {
+    section.append(el("p", "hint", "Searching chats…"));
+    return [section];
+  }
+  const card = el("div", "group");
+  card.append(...chats.map(({ thread, line, count }) => {
+    const row = agentRow(thread, 0, thread.captain?.name || thread.title, [thread.place], thread.status, { group: thread.group });
+    row.querySelector(".dot")?.remove();
+    const said = el("span", "meta meta-clip");
+    said.append(line[0], el("b", "", line[1]), line[2]);
+    row.querySelector(".label .meta")?.remove();
+    row.querySelector(".label").append(said);
+    const side = el("span", "row-trailing is-stacked");
+    const notes = [thread.archived && "Archived", count > 1 && `${count} matches`].filter(Boolean).join(" · ");
+    side.append(el("span", "row-status", ago(thread.lastActive)), el("span", "row-outcome", notes));
+    row.lastChild.replaceWith(side);
+    return row;
+  }));
+  section.append(card);
+  return [section];
+}
+
 function historyNodes({ threads, more }) {
+  const chats = chatNodes();
+  if (!threads.length && chats.length) return chats;
   if (!threads.length) {
     const query = historyQuery.trim();
     const [title, body] = query
@@ -4207,11 +4286,12 @@ function historyNodes({ threads, more }) {
     return section;
   });
   if (more) blocks.push(el("p", "hint", `Showing the newest ${threads.length}. Search to find older ones.`));
-  return blocks;
+  return [...blocks, ...chats];
 }
 
 function showHistory(data) {
   viewCache.set("history", data);
+  searchChats();
   rememberThreads(data.threads);
   const { root, input, shelves, list } = historyParts();
   if (content.firstElementChild !== root) {
@@ -4224,7 +4304,7 @@ function showHistory(data) {
     node.textContent = `${name} ${data.counts[node.dataset.value]}`;
   }
   const minute = Math.floor(Date.now() / 60000);
-  const key = JSON.stringify([data, historyQuery.trim(), historyShelf, minute]);
+  const key = JSON.stringify([data, historyQuery.trim(), historyShelf, minute, chatHits]);
   if (key === shown) return;
   shown = key;
   list.replaceChildren(...historyNodes(data));
@@ -6267,7 +6347,117 @@ function bindDisclosure(fold, head, key, body, startOpen, onCloseExtra) {
   });
 }
 
+const SLOW_COMMAND_MS = 2000;
+let liveSince = new Map();
+
+function noteLive(list) {
+  const next = new Map();
+  for (const item of list) {
+    if (item.since) next.set(item.id, item.since);
+    if (typeof item.seconds !== "number") continue;
+    const at = Date.now() - item.seconds * 1000;
+    const old = liveSince.get(item.id);
+    item.since = old !== undefined && Math.abs(at - old) < 3000 ? old : at;
+    next.set(item.id, item.since);
+    delete item.seconds;
+  }
+  liveSince = next;
+}
+
+function tickLive(root) {
+  for (const time of root.querySelectorAll("[data-since]")) {
+    const ms = Date.now() - Number(time.dataset.since);
+    if (ms < SLOW_COMMAND_MS) continue;
+    const s = Math.floor(ms / 1000);
+    time.textContent = s < 60 ? `${s}s` : `${Math.floor(s / 60)}m ${String(s % 60).padStart(2, "0")}s`;
+    time.closest(".tool-stack").classList.add("is-slow");
+  }
+}
+
+setInterval(() => tickLive(content), 1000);
+
+function liveTime(item) {
+  const time = el("span", "tool-time");
+  time.dataset.since = item.since;
+  return time;
+}
+
+function liveLines(item) {
+  const lines = (item.live ? item.detail : "").split("\n").map((line) => line.replace(/\r+$/, "").split("\r").pop()).filter((line) => line.trim());
+  return lines.length ? [el("pre", "tool-live", lines.slice(-3).join("\n"))] : [];
+}
+
+function liveStack(...children) {
+  const stack = el("div", "tool-stack");
+  stack.append(...children);
+  tickLive(stack);
+  return stack;
+}
+
+const thumbWatcher = new IntersectionObserver((seen) => {
+  for (const { target, isIntersecting } of seen) {
+    if (!isIntersecting) continue;
+    thumbWatcher.unobserve(target);
+    target.load();
+  }
+}, { rootMargin: "200px" });
+
+function thumbNode(threadId, itemId, entry) {
+  const thumb = el("button", "tool-thumb");
+  thumb.type = "button";
+  thumb.disabled = true;
+  thumb.setAttribute("aria-label", `Open ${entry.name}`);
+  thumb.load = () => {
+    const slot = loadMedia(threadId, itemId, entry);
+    const gone = () => {
+      const strip = thumb.parentElement;
+      thumb.remove();
+      if (strip && !strip.children.length) strip.remove();
+    };
+    slot.promise.then(() => {
+      if (slot.error) return gone();
+      const img = el("img");
+      img.alt = "";
+      img.onload = () => { thumb.disabled = false; };
+      img.onerror = gone;
+      img.src = slot.url;
+      thumb.append(img);
+      thumb.addEventListener("click", () => openMediaViewer(slot, entry.name));
+    });
+  };
+  thumbWatcher.observe(thumb);
+  return thumb;
+}
+
+function thumbStrip(run) {
+  if (isRemoteMac(activeMac())) return [];
+  const seen = new Set();
+  const strip = el("div", "tool-thumbs");
+  for (const item of run) {
+    for (const entry of item.media || []) {
+      if (seen.has(entry.same)) continue;
+      seen.add(entry.same);
+      strip.append(thumbNode(current, item.id, entry));
+    }
+  }
+  return strip.children.length ? [strip] : [];
+}
+
 function toolNode(item, insideGroup) {
+  const node = toolFold(item, insideGroup);
+  if (!item.since || item.done) {
+    const strip = thumbStrip([item]);
+    return strip.length ? liveStack(node, ...strip) : node;
+  }
+  if (node.tagName === "DETAILS") node.querySelector("summary .tool-chevron").before(liveTime(item));
+  else {
+    node.classList.add("has-time");
+    node.replaceChildren(el("span", "tool-label", node.textContent), liveTime(item));
+  }
+  return liveStack(node, ...liveLines(item));
+}
+
+function toolFold(item, insideGroup) {
   const firstLine = (item.text || "").split("\n")[0];
   if (item.detail || item.diff) {
     const fold = el("details", item.failed ? "tool-item failed" : "tool-item");
@@ -6305,7 +6495,13 @@ function toolGroup(run) {
   const startOpen = unfolded.has(groupKey) || (look().tools === "open" && !foldedTools.has(groupKey));
   bindDisclosure(fold, head, groupKey, body, startOpen);
   fold.append(head, body);
-  return fold;
+  const now = run.findLast((item) => item.since && !item.done);
+  const strip = thumbStrip(run);
+  strip[0]?.classList.add("is-group");
+  if (!now) return strip.length ? liveStack(fold, ...strip) : fold;
+  const row = el("div", "tool-line tool-now");
+  row.append(el("span", "tool-label", (now.text || "").split("\n")[0]), liveTime(now));
+  return liveStack(fold, ...strip, row, ...liveLines(now));
 }
 
 const CHECK_STATES = {
@@ -9566,6 +9762,7 @@ function showThread(data) {
   updateComposerControls(false);
   if (pickerOpen) renderPicker();
   if (data.items) {
+    noteLive(data.items);
     items = data.items;
     ran = data.ran || [];
     rev = data.rev;

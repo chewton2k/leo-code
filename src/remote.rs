@@ -71,6 +71,7 @@ const HELPER: &str = "leo-tailnet";
 const PREFACE_CAP: usize = 128;
 const FOLDER_CAP: usize = 500;
 const HISTORY_CAP: usize = 100;
+const SEARCH_TIME: Duration = Duration::from_secs(5);
 const NAME_CAP: usize = 100;
 const RESTART_AFTER: Duration = Duration::from_secs(30);
 const SKY_SIZE: [usize; 2] = [224, 384];
@@ -1135,6 +1136,7 @@ fn route(core: &Arc<Core>, request: &Request, peer: &Peer) -> Reply {
                     ["favorites"] => set_favorite(core, &body, ip).map(|out| (200, out)).map_err(|c| answer(c, json!({}))),
                     ["folders"] => folders(&remote.home, &body).map(|found| (200, found)).map_err(|c| answer(c, json!({}))),
                     ["history"] => past(&core.lock(), &body).map(|found| (200, found)).map_err(|c| answer(c, json!({}))),
+                    ["search"] => search_chats(core, &body).map(|found| (200, found)).map_err(|c| answer(c, json!({}))),
                     ["push", "status"] => remote.push.status(&body, &fingerprint(&request.token)).map(|out| (200, out)).map_err(|c| answer(c, json!({}))),
                     ["preview", "stop"] => {
                         remote.preview.leave(&fingerprint(&request.token));
@@ -2176,6 +2178,28 @@ fn past(state: &State, body: &Value) -> Result<Value, u16> {
     }))
 }
 
+fn search_chats(core: &Core, body: &Value) -> Result<Value, u16> {
+    let query = body["query"].as_str().filter(|query| query.len() <= 400).ok_or(400u16)?;
+    if query.trim().chars().count() < crate::search::LEAST {
+        return Ok(json!({"chats": []}));
+    }
+    let began = Instant::now();
+    let scope = crate::search::Scope {
+        allowed: |st, t| readable(st, &t.id).is_some() && st.place(t).is_some_and(|(_, closed)| !closed),
+        mask: Some(|text| redact_secret_lines(text.lines().collect()).0.join("\n")),
+        stop: &|| began.elapsed() > SEARCH_TIME,
+    };
+    let hits = crate::search::chats(core, query, &scope);
+    let st = core.lock();
+    let chats: Vec<Value> = hits.into_iter().filter_map(|hit| {
+        let t = readable(&st, &hit.thread)?;
+        let mut thread = summary(&st, t);
+        thread["place"] = json!(st.place(t)?.0);
+        Some(json!({"thread": thread, "line": hit.line, "count": hit.count}))
+    }).collect();
+    Ok(json!({"chats": chats}))
+}
+
 fn waiting(i: &Item) -> bool {
     matches!(i.kind, Kind::Approval { answer: None, .. })
 }
@@ -2236,10 +2260,11 @@ fn item(provider: Provider, i: &Item) -> Value {
         }
         _ => None,
     };
+    let live = !i.done && i.is_command() && i.running.is_some_and(|running| running.output);
     let signed_out = i.kind == Kind::Notice && crate::core::signed_out(&i.text);
     let (text, detail) = if signed_out {
         (format!("{} is signed out. Sign in on your Mac.", provider.spoken()), String::new())
-    } else if open { (i.text.clone(), i.detail.clone()) } else { (truncate(&crate::github::shown(&i.text), TEXT_CAP), truncate(&i.detail, DETAIL_CAP)) };
+    } else if open { (i.text.clone(), i.detail.clone()) } else { (truncate(&crate::github::shown(&i.text), TEXT_CAP), if i.kind == Kind::Tool { tool_output(&i.detail, live) } else { truncate(&i.detail, DETAIL_CAP) }) };
     let detail = if questions.is_some() || opinion.is_some() || review.is_some() { String::new() } else { detail };
     json!({
         "id": i.id,
@@ -2249,6 +2274,8 @@ fn item(provider: Provider, i: &Item) -> Value {
         "diff": truncate(&i.diff, DETAIL_CAP),
         "dispatch": i.dispatch,
         "done": i.done,
+        "seconds": i.running.filter(|_| !i.done && i.is_command()).map(|running| running.since.elapsed().as_secs()),
+        "live": live,
         "attachments": i.attachments.len(),
         "failed": i.kind == Kind::Tool && i.failed(provider),
         "thread": child,
@@ -2265,6 +2292,22 @@ fn item(provider: Provider, i: &Item) -> Value {
         "waiting": open,
         "answer": answer,
     })
+}
+
+fn tool_output(raw: &str, live: bool) -> String {
+    let plain = crate::compact::strip_ansi(raw);
+    let lines: Vec<&str> = plain.lines().collect();
+    let key_tail = lines
+        .iter()
+        .position(|line| line.contains("-----END ") && line.contains("PRIVATE KEY-----"))
+        .filter(|end| !lines[..*end].iter().any(|line| line.contains("-----BEGIN ") && line.contains("PRIVATE KEY-----")))
+        .map_or(0, |end| end + 1);
+    let (shown, _) = redact_secret_lines(lines[key_tail..].to_vec());
+    let shown = format!("{}{}", if key_tail > 0 { "[redacted: looks like a secret]\n" } else { "" }, shown.join("\n"));
+    if live {
+        return shown[shown.ceil_char_boundary(shown.len().saturating_sub(DETAIL_CAP))..].to_string();
+    }
+    truncate(&shown, DETAIL_CAP)
 }
 
 fn recent(items: &[Item]) -> Vec<Item> {
@@ -2326,7 +2369,21 @@ fn media_refs(state: &State, t: &Thread, i: &Item) -> Vec<MediaRef> {
             out.push(MediaRef { path, name: label, is_html, attachment: false });
         }
     }
+    if i.kind == Kind::Tool {
+        for picture in &i.pictures {
+            let path = PathBuf::from(&picture.path);
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("image").to_string();
+            out.push(MediaRef { path, name, is_html: false, attachment: false });
+        }
+    }
     out
+}
+
+fn path_mark(path: &Path) -> String {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hasher = DefaultHasher::new();
+    path.hash(&mut hasher);
+    format!("{:x}", hasher.finish())
 }
 
 fn media_json(refs: &[MediaRef]) -> Vec<Value> {
@@ -2338,6 +2395,7 @@ fn media_json(refs: &[MediaRef]) -> Vec<Value> {
                 "kind": if entry.is_html { "html" } else { "image" },
                 "name": entry.name,
                 "attachment": entry.attachment,
+                "same": path_mark(&entry.path),
             })
         })
         .collect()
@@ -2357,7 +2415,7 @@ fn mime_matching_bytes(expected: &str, bytes: &[u8]) -> Option<&'static str> {
 fn serve_media(core: &Arc<Core>, id: &str, item_id: &str, idx: &str) -> Result<(&'static str, Vec<u8>), u16> {
     let idx: usize = idx.parse().map_err(|_| 400u16)?;
     core.ensure_loaded(id);
-    let (entry, walled, walls, attachments_dir) = {
+    let (entry, pinned, walled, walls, attachments_dir) = {
         let state = core.lock();
         let t = readable(&state, id).ok_or(404u16)?;
         let item = t.items.iter().find(|it| it.id == item_id).ok_or(404u16)?;
@@ -2368,7 +2426,7 @@ fn serve_media(core: &Arc<Core>, id: &str, item_id: &str, idx: &str) -> Result<(
         let entry = refs.swap_remove(idx);
         let walls = if t.walled { state.walls(t, core.store.dir()) } else { vec![] };
         let attachments_dir = if t.walled { core.store.dir().join("attachments").canonicalize().ok() } else { None };
-        (entry, t.walled, walls, attachments_dir)
+        (entry, item.kind == Kind::Tool, t.walled, walls, attachments_dir)
     };
     let declared = media_kind_of(&entry.path).ok_or(403u16)?;
     if entry.attachment && declared == "html" {
@@ -2376,7 +2434,7 @@ fn serve_media(core: &Arc<Core>, id: &str, item_id: &str, idx: &str) -> Result<(
     }
     let real = entry.path.canonicalize().map_err(|_| 404u16)?;
     let meta = std::fs::metadata(&real).map_err(|_| 404u16)?;
-    if !meta.is_file() {
+    if !meta.is_file() || pinned && real != entry.path {
         return Err(403);
     }
     let actual = media_kind_of(&real).ok_or(403u16)?;
@@ -2610,7 +2668,7 @@ pub(crate) fn is_secret_name(name: &str) -> bool {
     EXTENSIONS.iter().any(|ext| lower.ends_with(ext)) || crate::memory::looks_secret(name)
 }
 
-fn is_secret_rel_path(rel: &Path) -> bool {
+pub(crate) fn is_secret_rel_path(rel: &Path) -> bool {
     rel.components().any(|part| match part {
         Component::Normal(name) => name.to_str().is_none_or(is_secret_name),
         _ => false,
@@ -5569,6 +5627,7 @@ mod tests {
                 ("GET", format!("/api/projects/{project}/icon"), Value::Null, Look, 404),
                 ("GET", "/api/sky/galaxy".into(), Value::Null, Look, 200),
                 ("POST", "/api/history".into(), json!({}), Look, 200),
+                ("POST", "/api/search".into(), json!({"query": "line"}), Look, 200),
                 ("POST", "/api/push/status".into(), json!({"endpoint": endpoint}), Look, 200),
                 ("POST", "/api/push/subscribe".into(), json!({"endpoint": endpoint, "keys": {"p256dh": "a", "auth": "b"}}), Look, 200),
                 ("PATCH", "/api/push/prefs".into(), json!({"endpoint": endpoint, "prefs": {"failed": false}}), Look, 200),
@@ -5762,6 +5821,31 @@ mod tests {
         assert_eq!((code, read["thread"]["archived"].as_bool()), (200, Some(true)));
         assert_eq!(r.post("messages", json!({"text": "hi"})), 404);
         assert_eq!(r.get("/api/threads").1["threads"], json!([]));
+    }
+
+    #[test]
+    fn words_in_chats_are_found_without_showing_secrets_or_side_chats() {
+        let r = Running::new();
+        r.core.edit(&r.id, |t| {
+            t.items = vec![Item::new(Kind::User, "the dropped line"), Item::new(Kind::Assistant, "Found it.\nghp_hunter2dropped99")];
+        });
+        let found = |query: &str| {
+            let (code, found) = r.send("/api/search", json!({"query": query}));
+            assert_eq!(code, 200);
+            found["chats"].as_array().unwrap().clone()
+        };
+        let chats = found("DROPPED");
+        assert_eq!(chats.len(), 1);
+        assert_eq!((&chats[0]["thread"]["id"], &chats[0]["count"]), (&json!(r.id), &json!(1)));
+        assert_eq!(chats[0]["line"], json!(["the ", "dropped", " line"]));
+        assert!(found("hunter2").is_empty());
+        assert!(found("dr").is_empty());
+        r.core.set_archived(&r.id, true);
+        assert_eq!(found("dropped")[0]["thread"]["archived"], json!(true));
+        r.core.edit(&r.id, |t| t.side_of = Some("other".into()));
+        assert!(found("dropped").is_empty());
+        assert_eq!(r.send("/api/search", json!({"query": 1})).0, 400);
+        assert_eq!(r.request("POST", "/api/search", "wrong", "{}").0, 401);
     }
 
     #[test]
@@ -6395,6 +6479,26 @@ mod tests {
     }
 
     #[test]
+    fn a_running_command_reaches_the_phone_with_its_time_and_no_secrets() {
+        let since = std::time::Instant::now().checked_sub(Duration::from_secs(5)).unwrap();
+        let mut run = Item::new(Kind::Tool, "$ npm start");
+        run.done = false;
+        run.running = Some(crate::state::Running { since, output: true });
+        let secret = "GITHUB_TOKEN=ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+        run.detail = format!("{}\n{secret}\nlistening", "x\n".repeat(DETAIL_CAP));
+        let sent = item(Provider::Codex, &run);
+        assert_eq!((sent["live"].as_bool(), sent["seconds"].as_u64()), (Some(true), Some(5)));
+        let detail = sent["detail"].as_str().unwrap();
+        assert!(detail.ends_with("[redacted: looks like a secret]\nlistening") && !detail.contains("ghp_") && detail.len() <= DETAIL_CAP, "{detail}");
+        run.detail = "c2VjcmV0IGtleSBieXRlcw\n-----END RSA PRIVATE KEY-----\nok".into();
+        assert_eq!(item(Provider::Codex, &run)["detail"], "[redacted: looks like a secret]\nok");
+        run.done = true;
+        let sent = item(Provider::Codex, &run);
+        assert_eq!((sent["live"].as_bool(), sent["seconds"].as_u64()), (Some(false), None));
+        assert!(!sent["detail"].as_str().unwrap().contains("c2Vj"));
+    }
+
+    #[test]
     fn usage_requires_token_and_reports_only_real_limits() {
         let r = Running::new();
         assert_eq!(r.request("GET", "/api/usage", "", "").0, 401);
@@ -6528,15 +6632,23 @@ mod tests {
         );
         let assistant_id = assistant_item.id.clone();
         assistant_item.done = true;
+        let mut tool_item = Item::new(Kind::Tool, "Read shot.png");
+        let kept = |path: &Path| crate::state::Picture { path: path.to_string_lossy().into_owned(), time: 1 };
+        tool_item.pictures = vec![kept(&shot.canonicalize().unwrap()), kept(&link_to_html), kept(&dir.join("gone.png"))];
+        let tool_id = tool_item.id.clone();
 
         r.core.edit(&r.id, |t| {
             t.items.push(user_item);
             t.items.push(assistant_item);
+            t.items.push(tool_item);
         });
 
         let (code, tx) = r.get(&format!("/api/threads/{}", r.id));
         assert_eq!(code, 200);
         let items = tx["items"].as_array().unwrap();
+        let row = items.iter().find(|i| i["id"] == tool_id).unwrap();
+        assert_eq!((row["media"].as_array().unwrap().len(), &row["media"][0]["name"]), (3, &json!("shot.png")));
+        assert!(!row["media"].to_string().contains(&*dir.to_string_lossy()), "the phone never sees a path");
         let u = items.iter().find(|i| i["id"] == user_id).unwrap();
         assert_eq!(u["media"].as_array().unwrap().len(), 1);
         assert_eq!(u["media"][0]["attachment"], true);
@@ -6554,6 +6666,9 @@ mod tests {
             let code = head.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
             (code, head, out[split + 4..].to_vec())
         };
+        assert_eq!(fetch("GET", &format!("/api/threads/{}/media/{tool_id}/0", r.id), &look).0, 200);
+        assert_eq!(fetch("GET", &format!("/api/threads/{}/media/{tool_id}/1", r.id), &look).0, 403, "a path that became a link");
+        assert_eq!(fetch("GET", &format!("/api/threads/{}/media/{tool_id}/2", r.id), &look).0, 404);
 
         let (code, head, body) = fetch("GET", &format!("/api/threads/{}/media/{user_id}/0", r.id), &look);
         assert_eq!(code, 200);

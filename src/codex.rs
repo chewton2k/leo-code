@@ -1313,6 +1313,8 @@ pub fn events(v: &Value) -> Vec<Ev> {
                 evs
             }
             "webSearch" => vec![Ev::Started { id, kind: Kind::Tool, text: format!("Search {}", item["query"].as_str().unwrap_or("")) }],
+            "imageView" => vec![Ev::Started { id, kind: Kind::Tool, text: format!("View {}", item["path"].as_str().unwrap_or("")) }],
+            "imageGeneration" => vec![Ev::Started { id, kind: Kind::Tool, text: "Create picture".into() }],
             "collabAgentToolCall" | "subAgentActivity" => helpers(item),
             _ => vec![],
         },
@@ -1334,6 +1336,12 @@ pub fn events(v: &Value) -> Vec<Ev> {
                 let code = item["exitCode"].as_i64().map(|c| format!("exit {c}")).unwrap_or_default();
                 let mark = if item["status"] == "declined" { "[tool failed]\n" } else { "" };
                 vec![Ev::Completed { id, text: None, detail: Some(format!("{mark}{}", format!("{out}\n{code}").trim())) }]
+            }
+            "imageView" => vec![Ev::Completed { id, text: None, detail: None }],
+            "imageGeneration" => {
+                let text = item["savedPath"].as_str().map(|path| format!("Create {path}"));
+                let failed = text.is_none() || item["status"] == "failed";
+                vec![Ev::Completed { id, text, detail: failed.then(|| "[tool failed]\nNo picture was saved".into()) }]
             }
             "reasoning" => {
                 let summary = item["summary"].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join("\n\n");
@@ -1499,12 +1507,16 @@ fn apply(core: &Arc<Core>, srv: &Server, id: &str, number: u64, ev: Ev) {
                 let mut i = Item::new(kind, text);
                 i.id = item_id;
                 i.done = false;
+                i.running = crate::state::Running::now();
                 t.items.push(i);
             }
         }),
         Ev::Output { id: item_id, text } => core.edit_turn(id, number, |t| {
             if let Some(i) = t.item_mut(&item_id).filter(|i| !i.done) {
                 i.detail.push_str(&text);
+                if let Some(running) = &mut i.running {
+                    running.output = true;
+                }
                 if let Some(mut cut) = i.detail.len().checked_sub(8192).filter(|c| *c > 0) {
                     while !i.detail.is_char_boundary(cut) {
                         cut += 1;
@@ -1536,17 +1548,22 @@ fn apply(core: &Arc<Core>, srv: &Server, id: &str, number: u64, ev: Ev) {
                 t.items.push(i);
             }
         }),
-        Ev::Completed { id: item_id, text, detail } => core.edit_turn(id, number, |t| {
-            if let Some(i) = t.item_mut(&item_id) {
-                if let Some(x) = text {
-                    i.text = x;
+        Ev::Completed { id: item_id, text, detail } => {
+            let output = detail.clone().unwrap_or_default();
+            let edited = core.edit_turn(id, number, |t| {
+                if let Some(i) = t.item_mut(&item_id) {
+                    if let Some(x) = text {
+                        i.text = x;
+                    }
+                    if let Some(d) = detail {
+                        i.detail = truncate(&d, 8192);
+                    }
+                    i.done = true;
                 }
-                if let Some(d) = detail {
-                    i.detail = truncate(&d, 8192);
-                }
-                i.done = true;
-            }
-        }),
+            });
+            core.note_pictures(id, number, &item_id, &output, None);
+            edited
+        }
         Ev::Compacted => core.edit_turn(id, number, Thread::reset_context),
         Ev::Edited(paths) => {
             if !paths.is_empty() {
@@ -2880,6 +2897,17 @@ mod tests {
     }
 
     #[test]
+    fn a_picture_codex_looked_at_or_made_gets_a_row_that_names_it() {
+        let item = |method: &str, item: Value| events(&json!({"method": method, "params": {"item": item}}));
+        let seen = json!({"type": "imageView", "id": "v", "path": "/w/a.png"});
+        assert_eq!(item("item/started", seen.clone()), vec![Ev::Started { id: "v".into(), kind: Kind::Tool, text: "View /w/a.png".into() }]);
+        assert_eq!(item("item/completed", seen), vec![Ev::Completed { id: "v".into(), text: None, detail: None }]);
+        let made = json!({"type": "imageGeneration", "id": "g", "status": "completed", "result": "aGVsbG8=", "savedPath": "/w/b.png"});
+        assert_eq!(item("item/started", made.clone()), vec![Ev::Started { id: "g".into(), kind: Kind::Tool, text: "Create picture".into() }]);
+        assert_eq!(item("item/completed", made), vec![Ev::Completed { id: "g".into(), text: Some("Create /w/b.png".into()), detail: None }], "no picture bytes are kept");
+    }
+
+    #[test]
     fn streamed_output_and_reasoning_are_replaced_when_the_item_completes() {
         let delta = |method: &str, item: &str, text: &str| json!({"method": method, "params": {"itemId": item, "delta": text}});
         assert_eq!(
@@ -2911,6 +2939,7 @@ mod tests {
             let st = core.lock();
             let items = &st.thread(&id).unwrap().items;
             assert!(items[0].detail.len() <= 8192 && items[0].detail.ends_with("éétail"));
+            assert!(items[0].running.is_some_and(|running| running.output));
             assert_eq!((items[1].kind.clone(), items[1].text.as_str(), items[1].done), (Kind::Thinking, "Plan", false));
         }
         run(json!({"method": "item/completed", "params": {"item": {"type": "commandExecution", "id": "c1", "aggregatedOutput": "final", "exitCode": 0}}}));

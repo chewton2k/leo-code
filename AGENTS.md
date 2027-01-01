@@ -23,6 +23,7 @@ Native desktop app (Rust, eframe/egui 0.35, wgpu) that runs and orchestrates Cla
 | `src/state.rs` | `State`, `Thread`, `Item`, `Kind` — the UI/core contract |
 | `src/core.rs` | `Core`: state mutex + condvar, send/stop/cancel/answer, process spawn and sweep |
 | `src/core/turn.rs` | how a turn ends: stop and failure outcomes, queued messages, retries, switching provider, waking a waiting lead |
+| `src/core/pictures.rs` | which pictures a tool row shows: the ones its agent read or made, checked against walls and secret places |
 | `src/core/pr_helper.rs` | Read-only pull request answers, findings and posting a confirmed preview |
 | `src/core/review.rs` | the read-only second review by the other provider: how it is run, and its findings |
 | `src/core/review_guide.txt` | what every reviewer checks and how it rates a finding; thread and pull request reviews share it |
@@ -56,6 +57,7 @@ Native desktop app (Rust, eframe/egui 0.35, wgpu) that runs and orchestrates Cla
 | `src/e2e.rs` | ignored real-provider integration tests and routing evals |
 | `src/store.rs` | `state.json` + `threads/<id>.jsonl`, atomic writes |
 | `src/chats.rs` | reads Claude Code, Codex, Antigravity and Copilot terminal chats from disk, read-only, for import |
+| `src/search.rs` | finds words inside chats for ⌘K and the phone: reads open threads from memory and the rest from their files, never writes |
 | `src/skills.rs` | `/` menu entries: Claude, Codex, Copilot and Antigravity skills, commands and enabled plugins, cached off the UI thread |
 | `src/git.rs` | changes panel data, staging and discarding hunks, commit, PR via `gh` |
 | `src/github.rs` | what leo reads from GitHub through `gh`: check logs, review comments, issues; marks and caps text strangers wrote |
@@ -80,6 +82,7 @@ Native desktop app (Rust, eframe/egui 0.35, wgpu) that runs and orchestrates Cla
 | `src/ui/spelling.rs` | red underlines under typos in the message boxes and the menu that fixes them |
 | `src/ui/picker.rs` | model, effort and approvals picker, favorite models |
 | `src/ui/media.rs` | pictures and HTML mockups shown inside replies |
+| `src/ui/drawing.rs` | Mermaid diagrams and formulas in replies, drawn off the UI thread in theme colors, and the big view |
 | `src/ui/preview.rs` | the Preview tab: a local server or HTML file in a native web view (`src/mac.rs`); pointing at its elements (`src/ui/point.js`) |
 | `src/ui/compare.rs` | "Try two": the pair's comparison page and keeping one attempt |
 | `src/ui/import.rs` | ⌘O picker: new project, local folder, clone and its progress, and making one project from chosen repos |
