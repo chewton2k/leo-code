@@ -22,6 +22,50 @@ struct Pty {
     backend: TerminalBackend,
     cell: (u16, u16),
     phone: Option<(Instant, u16, u16)>,
+    typed: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Typing {
+    Done,
+    Starting,
+    Busy,
+    RunsLines,
+    Failed,
+}
+
+const SHELL_START: Duration = Duration::from_secs(3);
+const COMMAND_CAP: usize = 8 * 1024;
+
+pub fn command_in(lang: &str, code: &str) -> Option<Result<String, &'static str>> {
+    let lang = lang.to_ascii_lowercase();
+    if !matches!(lang.as_str(), "sh" | "bash" | "zsh" | "shell" | "console") || code.len() > COMMAND_CAP {
+        return None;
+    }
+    let code = code.replace("\r\n", "\n");
+    let prompted: Vec<&str> = code.lines().filter_map(|line| line.trim_start().strip_prefix("$ ")).collect();
+    let text = if lang == "console" && !prompted.is_empty() { prompted.join("\n") } else { code };
+    let text = text.trim_end_matches('\n');
+    if text.trim().is_empty() {
+        return None;
+    }
+    Some(if text.chars().any(hidden) { Err("Has hidden characters") } else { Ok(text.to_string()) })
+}
+
+fn hidden(c: char) -> bool {
+    c.is_control() && !matches!(c, '\t' | '\n')
+        || matches!(c, '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{e0000}'..='\u{e007f}')
+}
+
+fn leaves_text(event: &Event) -> Option<bool> {
+    match event {
+        Event::Text(text) | Event::Ime(egui::ImeEvent::Commit(text)) => (!text.is_empty()).then_some(true),
+        Event::Paste(_) => Some(true),
+        Event::Key { key: Key::Enter, pressed: true, .. } => Some(false),
+        Event::Key { key: Key::C, pressed: true, modifiers, .. } if modifiers.ctrl && !modifiers.mac_cmd => Some(false),
+        Event::Key { key: Key::ArrowUp | Key::ArrowDown, pressed: true, .. } => Some(true),
+        _ => None,
+    }
 }
 
 type Live = Arc<Mutex<Pty>>;
@@ -138,7 +182,11 @@ impl Shared {
 
     pub fn input(&self, id: u64, bytes: Vec<u8>, from: &str) -> Option<bool> {
         let (_, live) = self.find(id)?;
-        lock(&live).backend.process_command(BackendCommand::Write(bytes));
+        {
+            let mut pty = lock(&live);
+            pty.typed = !matches!(bytes.last(), Some(b'\r' | b'\n' | 3));
+            pty.backend.process_command(BackendCommand::Write(bytes));
+        }
         Some(lock(&self.listed).iter_mut().find(|entry| entry.id == id).is_some_and(|entry| entry.typed_from.insert(from.to_string())))
     }
 
@@ -252,7 +300,7 @@ impl Terminal {
     }
 
     fn share(backend: TerminalBackend) -> Live {
-        Arc::new(Mutex::new(Pty { backend, cell: (1, 1), phone: None }))
+        Arc::new(Mutex::new(Pty { backend, cell: (1, 1), phone: None, typed: false }))
     }
 
     /// Type a command into the shell, as if the user had.
@@ -260,6 +308,27 @@ impl Terminal {
         if let Some(pty) = &self.backend {
             lock(pty).backend.process_command(BackendCommand::Write(format!("{command}\n").into_bytes()));
         }
+    }
+
+    pub fn type_in(&self, text: &str) -> Typing {
+        let Some(live) = &self.backend else { return Typing::Failed };
+        let mut pty = lock(live);
+        let brackets = pty.backend.sync().terminal_mode.contains(TerminalMode::BRACKETED_PASTE);
+        if !brackets && self.started_at.elapsed() < SHELL_START {
+            return Typing::Starting;
+        }
+        let shell = pty.backend.pty_id() as i32;
+        if pty.typed || foreground(shell).or_else(|| suspended(shell)).is_some() {
+            return Typing::Busy;
+        }
+        let bytes = match brackets {
+            true => format!("\x1b[200~{text}\x1b[201~"),
+            false if text.contains('\n') => return Typing::RunsLines,
+            false => text.replace('\t', " "),
+        };
+        pty.typed = true;
+        pty.backend.process_command(BackendCommand::Write(bytes.into_bytes()));
+        Typing::Done
     }
 
     pub fn busy_with(&self) -> Option<String> {
@@ -298,6 +367,9 @@ impl Terminal {
         let mut pty = lock(&live);
         let take_focus = self.focused && allow_keyboard && !egui::Popup::is_any_open(ui.ctx())
             && ui.memory(|m| m.top_modal_layer().is_none());
+        if take_focus && let Some(typed) = ui.input(|i| i.events.iter().rev().find_map(leaves_text)) {
+            pty.typed = typed;
+        }
         let palette = ColorPalette {
             background: egui::ecolor::HexColor::Hex6(theme::p().terminal_bg).to_string(),
             foreground: egui::ecolor::HexColor::Hex6(theme::p().text).to_string(),
@@ -469,6 +541,48 @@ mod tests {
         };
         assert_eq!(seen("set -m; sleep 21 & sleep 0.3; kill -STOP $!; read x", Some("sleep 21")).as_deref(), Some("sleep 21"));
         assert_eq!(seen("read x", None), None);
+    }
+
+    #[test]
+    fn only_plain_shell_commands_are_offered_and_their_last_line_end_is_dropped() {
+        let ready = |lang: &str, code: &str| command_in(lang, code).and_then(Result::ok);
+        assert_eq!(ready("bash", "npm test\r\n\n").as_deref(), Some("npm test"));
+        assert_eq!(ready("zsh", "a\n\tb").as_deref(), Some("a\n\tb"));
+        assert_eq!(ready("console", "$ ls\na.txt\n$ cat a.txt\nhi").as_deref(), Some("ls\ncat a.txt"));
+        assert_eq!(ready("console", "ls").as_deref(), Some("ls"));
+        for (lang, code) in [("", "ls"), ("rust", "ls"), ("sh", "\n"), ("sh", &*"x".repeat(COMMAND_CAP + 1))] {
+            assert_eq!(command_in(lang, code), None, "{lang}");
+        }
+        for code in ["ls\x1b[201~\nrm x", "ls\rrm x", "ls\u{3}", "a\u{202e}b", "a\u{200b}b", "a\u{9b}b"] {
+            assert_eq!(command_in("sh", code), Some(Err("Has hidden characters")), "{code:?}");
+        }
+    }
+
+    #[test]
+    fn a_command_is_put_at_the_prompt_without_running_and_only_in_a_free_shell() {
+        let ctx = egui::Context::default();
+        let dir = crate::core::tests::TestDir::new();
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let (mark, heard) = (dir.0.join("mark"), dir.0.join("heard"));
+        let shell = scripted(&ctx, &format!("stty -echo -icanon; printf '\\033[?2004h'; exec cat > '{}'", heard.display()));
+        let until = Instant::now() + Duration::from_secs(5);
+        let text = format!("touch {}\nls", mark.display());
+        while shell.type_in(&text) == Typing::Starting && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let read = || std::fs::read_to_string(&heard).unwrap_or_default();
+        while !read().ends_with("\x1b[201~") && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(read(), format!("\x1b[200~{text}\x1b[201~"));
+        assert_eq!(shell.type_in("ls"), Typing::Busy, "something is typed already");
+
+        let mut old = scripted(&ctx, "exec cat");
+        assert_eq!(old.type_in("ls"), Typing::Starting);
+        old.started_at = Instant::now().checked_sub(SHELL_START).unwrap();
+        assert_eq!(old.type_in("ls\npwd"), Typing::RunsLines);
+        assert_eq!(old.type_in("ls"), Typing::Done);
+        assert!(!mark.exists());
     }
 
     #[test]

@@ -1786,6 +1786,8 @@ impl App {
         let replies = last_replies(&t.items, t.busy());
         let newest = replies.first().copied();
         let live = (t.status == Status::Running).then(|| t.items.iter().rev().find(|i| i.slow_secs().is_some()).map(|i| i.id.as_str())).flatten();
+        let own_words = !t.walled && !t.fixing() && !crate::core::from_fork(&self.core.lock(), &t.id);
+        let mut prompted: Option<&Item> = None;
         for run in shown.chunk_by(|left, right| matches!((&left.kind, &right.kind), (Kind::Tool, Kind::Tool) | (Kind::Check { .. }, Kind::Review { .. })) || (flat(left) && flat(right))) {
             let item = run[0];
             checks::GoalSetup::observe(&mut goal, item);
@@ -1807,6 +1809,9 @@ impl App {
                     Some(false) if prompt.is_none() && after => prompt = Some(&item.id),
                     _ => {}
                 }
+            }
+            if item.kind == Kind::User {
+                prompted = Some(item);
             }
             let target = jump.as_ref().is_some_and(|(id, _)| run.iter().any(|i| &i.id == id));
             // Half a screen of measured rows on each side keeps scrolling steady; a full screen laid out 3 screens a frame.
@@ -1932,6 +1937,8 @@ impl App {
                     let hovered = ui.data(|d| d.get_temp::<egui::Rect>(rect_id)).is_some_and(|r| ui.rect_contains_pointer(r));
                     let last_reply = replies.contains(&item.id.as_str());
                     let (mut quote, mut fork) = (false, false);
+                    let mut shell = (own_words && !prompted.is_some_and(|prompt| crate::github::has_data(&prompt.text)))
+                        .then(|| ShellAsk { folder: self.terminal_path(), command: None });
                     let message = ui.scope(|ui| {
                         ui.set_max_width(width);
                         // The agents speak in the serif, as Felix does in leo notes.
@@ -1945,7 +1952,8 @@ impl App {
                         for (n, part) in parts.into_iter().enumerate() {
                             match part {
                                 super::media::Part::Text(text) => {
-                                    ui.scope(|ui| markdown(ui, &mut self.md, &format!("{}:{n}", item.id), text, ink, hovered));
+                                    let asks = Asks { tick: None, shell: shell.as_mut() };
+                                    ui.scope(|ui| markdown_asking(ui, &mut self.md, &format!("{}:{n}", item.id), text, ink, hovered, asks));
                                 }
                                 super::media::Part::File { name, target } => {
                                     self.file_card(ui, &item.id, name, &super::media::resolve(target, &cwd), t.busy(), &gallery);
@@ -1976,6 +1984,13 @@ impl App {
                         }
                     });
                     ui.data_mut(|d| d.insert_temp(rect_id, message.response.rect));
+                    if let Some(command) = shell.and_then(|shell| shell.command) {
+                        if self.core.runs_foreign_code(&t.id) {
+                            self.toast("Commands from a fork are not put in your terminal");
+                        } else {
+                            self.type_in_terminal(command);
+                        }
+                    }
                     if !self.in_side_chat && !hidden {
                         msg_rects.push(message.response.rect);
                     }
@@ -3704,9 +3719,62 @@ fn copy_button(ui: &mut Ui, text: &str, area: egui::Rect, label: &str, id: egui:
     }
 }
 
+#[derive(Default)]
+pub(super) struct Asks<'a> {
+    tick: Option<&'a mut Option<usize>>,
+    shell: Option<&'a mut ShellAsk>,
+}
+
+struct ShellAsk {
+    folder: Option<String>,
+    command: Option<String>,
+}
+
+impl ShellAsk {
+    fn folder_exists(&self, ui: &Ui) -> bool {
+        let Some(folder) = &self.folder else { return false };
+        let id = egui::Id::new(("shell-folder", folder));
+        let now = ui.input(|i| i.time);
+        if let Some((at, found)) = ui.data(|d| d.get_temp::<(f64, bool)>(id)) && now - at < 2.0 {
+            return found;
+        }
+        let found = std::path::Path::new(folder).is_dir();
+        ui.data_mut(|d| d.insert_temp(id, (now, found)));
+        found
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn corner_button(ui: &Ui, area: egui::Rect, right: &mut f32, glyph: &str, label: &str, words: bool, enabled: bool, id: egui::Id) -> egui::Response {
+    let ink = if enabled { p().muted } else { p().faint };
+    let words = words.then(|| ui.painter().layout_no_wrap(label.to_owned(), egui::FontId::proportional(13.0), ink))
+        .filter(|words| *right - area.left() > words.size().x + 42.0);
+    let width = words.as_ref().map_or(28.0, |words| words.size().x + 42.0);
+    let rect = egui::Rect::from_min_size(egui::pos2(*right - width, area.top()), egui::vec2(width, 28.0));
+    *right = rect.left() - 2.0;
+    let resp = ui.interact(rect, id, if enabled { Sense::click() } else { Sense::hover() });
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
+    if resp.has_focus() || ui.rect_contains_pointer(area) {
+        ui.painter().rect_filled(rect, 6, p().code_bg);
+        if enabled && (resp.hovered() || resp.has_focus()) {
+            ui.painter().rect_filled(rect, 6, p().soft());
+        }
+        match words {
+            Some(words) => {
+                ui.painter().text(rect.left_center() + egui::vec2(18.0, 0.0), egui::Align2::CENTER_CENTER, glyph, icon_font(15.0), ink);
+                ui.painter().galley(egui::pos2(rect.left() + 32.0, rect.center().y - words.size().y / 2.0), words, ink);
+            }
+            None => {
+                ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, glyph, icon_font(16.0), ink);
+            }
+        }
+    }
+    if enabled { resp.on_hover_cursor(egui::CursorIcon::PointingHand) } else { resp }
+}
+
 enum MarkdownBlock<'a> {
     Text(&'a str),
-    Code(&'a str, &'a str),
+    Code(&'a str, &'a str, bool),
     Table(Vec<Vec<&'a str>>),
 }
 
@@ -3773,7 +3841,7 @@ fn markdown_blocks(text: &str) -> Vec<MarkdownBlock<'_>> {
                 }
                 let code = &text[body..end];
                 let lang = trimmed.trim_start_matches(['`', '~']).split([' ', ',', '{', '\r', '\n']).find(|word| !word.is_empty()).unwrap_or_default();
-                blocks.push(MarkdownBlock::Code(lang, code.strip_suffix("\r\n").or_else(|| code.strip_suffix('\n')).unwrap_or(code)));
+                blocks.push(MarkdownBlock::Code(lang, code.strip_suffix("\r\n").or_else(|| code.strip_suffix('\n')).unwrap_or(code), fence.is_none()));
                 rest = lines.peek().map_or(text.len(), |&(start, _)| start);
             }
             continue;
@@ -3818,7 +3886,7 @@ fn markdown_blocks(text: &str) -> Vec<MarkdownBlock<'_>> {
     blocks
 }
 
-fn markdown_content(ui: &mut Ui, cache: &mut egui_commonmark::CommonMarkCache, text: &str, width: f32, mut tick: Option<&mut Option<usize>>) {
+fn markdown_content(ui: &mut Ui, cache: &mut egui_commonmark::CommonMarkCache, text: &str, width: f32, mut asks: Asks<'_>) {
     let mut boxes = 0;
     for (index, block) in markdown_blocks(text).into_iter().enumerate() {
         match block {
@@ -3826,7 +3894,7 @@ fn markdown_content(ui: &mut Ui, cache: &mut egui_commonmark::CommonMarkCache, t
                 egui::ScrollArea::horizontal().id_salt(("markdown", index)).min_scrolled_width(0.0).show(ui, |ui| {
                     ui.set_max_width(width);
                     let viewer = egui_commonmark::CommonMarkViewer::new().link_icon(link_icon);
-                    let Some(clicked) = tick.as_deref_mut() else {
+                    let Some(clicked) = asks.tick.as_deref_mut() else {
                         viewer.show(ui, cache, &github_links(text));
                         return;
                     };
@@ -3845,7 +3913,7 @@ fn markdown_content(ui: &mut Ui, cache: &mut egui_commonmark::CommonMarkCache, t
                     boxes += before.len();
                 });
             }
-            MarkdownBlock::Code(lang, code) => {
+            MarkdownBlock::Code(mark, code, closed) => {
                 let id = ui.make_persistent_id(("copy-code", index));
                 Frame::new().fill(p().code_bg).stroke(Stroke::new(1.0, p().line)).corner_radius(9)
                     .inner_margin(Margin { left: 12, right: 6, top: 6, bottom: 6 }).show(ui, |ui| {
@@ -3856,7 +3924,7 @@ fn markdown_content(ui: &mut Ui, cache: &mut egui_commonmark::CommonMarkCache, t
                         ui.set_min_height(28.0);
                         ui.add_space(5.0);
                         let font = code_mono(egui::TextStyle::Monospace.resolve(ui.style()).size);
-                        let lang = super::syntax::detect(lang);
+                        let lang = super::syntax::detect(mark);
                         let text = if lang == super::syntax::Lang::Plain || code.len() > HIGHLIGHT_CAP {
                             egui::WidgetText::from(RichText::new(code).font(font).color(p().text))
                         } else {
@@ -3864,7 +3932,18 @@ fn markdown_content(ui: &mut Ui, cache: &mut egui_commonmark::CommonMarkCache, t
                         };
                         ui.add(egui::Label::new(text).selectable(true).wrap());
                         let area = egui::Rect::from_min_size(start, egui::vec2(available, ui.min_rect().height()));
-                        copy_button(ui, code, area, "Copy code", id);
+                        let command = asks.shell.as_deref_mut().filter(|_| closed).and_then(|shell| Some((shell, crate::terminal::command_in(mark, code)?)));
+                        let odd = matches!(&command, Some((_, Err(_))));
+                        copy_button(ui, code, area, if odd { "Copy code. Has hidden characters" } else { "Copy code" }, id);
+                        if let Some((shell, Ok(command))) = command {
+                            let missing = ui.rect_contains_pointer(area) && !shell.folder_exists(ui);
+                            let tip = if missing { "Folder is missing" } else { "Open in terminal" };
+                            let mut right = area.right() - 30.0;
+                            let button = corner_button(ui, area, &mut right, icon::TERMINAL, "Open in terminal", true, !missing, id.with("terminal"));
+                            if button.on_hover_text(tip).clicked() {
+                                shell.command = Some(command);
+                            }
+                        }
                         ui.set_width(available);
                     });
             }
@@ -4418,10 +4497,14 @@ pub(crate) fn even_pace_left(window: &str, reset: Option<i64>, now: i64) -> Opti
 }
 
 pub(super) fn markdown(ui: &mut Ui, cache: &mut egui_commonmark::CommonMarkCache, id: &str, text: &str, ink: Color32, hovered: bool) {
-    markdown_ticking(ui, cache, id, text, ink, hovered, None);
+    markdown_asking(ui, cache, id, text, ink, hovered, Asks::default());
 }
 
 pub(super) fn markdown_ticking(ui: &mut Ui, cache: &mut egui_commonmark::CommonMarkCache, id: &str, text: &str, ink: Color32, hovered: bool, tick: Option<&mut Option<usize>>) {
+    markdown_asking(ui, cache, id, text, ink, hovered, Asks { tick, shell: None });
+}
+
+fn markdown_asking(ui: &mut Ui, cache: &mut egui_commonmark::CommonMarkCache, id: &str, text: &str, ink: Color32, hovered: bool, asks: Asks<'_>) {
     let width = ui.available_width();
     ui.visuals_mut().widgets.inactive.fg_stroke.color = if hovered { p().faint } else { Color32::TRANSPARENT };
     // Markdown rows must be text height, or list bullets sit above their line.
@@ -4438,7 +4521,7 @@ pub(super) fn markdown_ticking(ui: &mut Ui, cache: &mut egui_commonmark::CommonM
     ui.style_mut().text_styles.insert(egui::TextStyle::Heading, medium(heading));
     ui.style_mut().text_styles.insert(egui::TextStyle::Monospace, prose_code(body - 2.0));
     let chips = ui.painter().add(egui::Shape::Noop);
-    ui.push_id(id, |ui| markdown_content(ui, cache, text, (width - 32.0).max(0.0), tick));
+    ui.push_id(id, |ui| markdown_content(ui, cache, text, (width - 32.0).max(0.0), asks));
     pad_code(ui, chips);
 }
 
@@ -4788,7 +4871,7 @@ mod tests {
         let second = "| Only |\n| --- |\nText row\n";
         let text = format!("{code}{first}\nBetween\n\n{second}\nAfter");
         let blocks = markdown_blocks(&text);
-        let [MarkdownBlock::Text(before), MarkdownBlock::Code(_, body), MarkdownBlock::Table(first), MarkdownBlock::Text(between),
+        let [MarkdownBlock::Text(before), MarkdownBlock::Code(_, body, true), MarkdownBlock::Table(first), MarkdownBlock::Text(between),
             MarkdownBlock::Table(second), MarkdownBlock::Text(after)] = blocks.as_slice() else {
             panic!("expected alternating text and tables");
         };
