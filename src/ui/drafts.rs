@@ -176,7 +176,7 @@ impl Desk {
         !removed && !held
     }
 
-    pub(super) fn from_disk(&mut self, ui: &mut Ui, owner: &str, text: &str, pastes: &Pastes) {
+    pub(super) fn opened(&mut self, ui: &mut Ui, owner: &str, text: &str, pastes: &Pastes) {
         let Some((mark, at)) = self.restored.get(owner) else { return };
         if *mark != mark_of(text, pastes) {
             self.restored.remove(owner);

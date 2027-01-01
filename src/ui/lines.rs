@@ -274,7 +274,7 @@ pub(super) fn in_order(pairs: &[(Option<usize>, Option<usize>)], joined: &HashSe
         match (old, new) {
             (Some(old), Some(new)) if old == new || joined.contains(&new) => {
                 out.extend(added.drain(..).map(|idx| (idx, None)));
-                out.push((new, Some(old).filter(|_| old != new)));
+                out.push((new, (old != new).then_some(old)));
             }
             _ => {
                 out.extend(old.map(|idx| (idx, None)));

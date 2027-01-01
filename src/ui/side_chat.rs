@@ -407,7 +407,7 @@ impl App {
 
                 let secret = self.desk.secret_row(ui, &owner, edit_id, &mut self.side_draft, &mut self.side_pastes, self.escape_text_edit);
                 if !secret {
-                    self.desk.from_disk(ui, &owner, &self.side_draft, &self.side_pastes);
+                    self.desk.opened(ui, &owner, &self.side_draft, &self.side_pastes);
                 }
                 let files = composer::take_pasted(&owner);
                 if !files.is_empty() {

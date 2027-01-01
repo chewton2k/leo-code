@@ -361,11 +361,11 @@ pub(super) fn settled_order(mut leads: Vec<&Thread>) -> Vec<&Thread> {
     arrange(leads, SidebarSort::Created, |_| false, |_| false)
 }
 
-fn worktree_branch(st: &State, t: &Thread) -> Option<String> {
+pub(super) fn worktree_branch(st: &State, t: &Thread) -> Option<String> {
     t.cwd.as_deref().filter(|cwd| cwd.contains("/.leo/worktrees/")).map(|cwd| st.branch_of(cwd))
 }
 
-fn working_time(elapsed: Duration) -> (String, Duration) {
+pub(super) fn working_time(elapsed: Duration) -> (String, Duration) {
     let secs = elapsed.as_secs();
     let (unit, suffix) = match secs {
         0..60 => (1, "s"),
@@ -422,7 +422,7 @@ pub(super) fn thread_card(ui: &mut Ui, face: &(String, String), provider: Provid
             let Some(words) = words.filter(|_| ui.available_width() > 44.0) else { continue };
             ui.spacing_mut().item_spacing.x = 4.0;
             ui.label(ico(glyph).size(11.0).color(p().faint));
-            ui.add(egui::Label::new(RichText::new(words).size(11.5).color(p().faint)).truncate().selectable(false)).on_hover_text(words);
+            ui.add(egui::Label::new(RichText::new(words).size(11.5).color(p().faint)).truncate().show_tooltip_when_elided(false).selectable(false));
         }
     });
 }
@@ -1847,7 +1847,7 @@ impl App {
                 if dim { ui.multiply_opacity(0.68); }
                 let title = RichText::new(model.as_deref().unwrap_or(&t.title)).color(if away { p().text } else { color });
                 let title = if card { title.font(if unread { medium(13.0) } else { reading(13.0) }) } else if unread { title.font(medium(egui::TextStyle::Body.resolve(ui.style()).size)) } else { title };
-                title_rect = Some(ui.add(egui::Label::new(title).truncate()).rect);
+                title_rect = Some(ui.add(egui::Label::new(title).truncate().show_tooltip_when_elided(false)).rect);
             });
         };
         let resp = row_of(ui, height, &t.title, selected, if paired { 16.0 } else { 0.0 } + if folder.is_some() { 16.0 } else { 0.0 }, |ui| {
@@ -1902,7 +1902,7 @@ impl App {
                 if let Some(branch) = branch.as_ref().filter(|_| !away && ui.available_width() >= 140.0) {
                     let size = egui::vec2((ui.available_width() * 0.4).min(96.0), 20.0);
                     ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center), |ui| {
-                        ui.add(egui::Label::new(RichText::new(branch).font(mono(11.0)).color(p().faint)).truncate()).on_hover_text(branch);
+                        ui.add(egui::Label::new(RichText::new(branch).font(mono(11.0)).color(p().faint)).truncate().show_tooltip_when_elided(false));
                     });
                 }
                 name(ui, dim);
@@ -1912,8 +1912,8 @@ impl App {
         if !away && !paired && !renaming && !filtering {
             self.hold(&resp, held);
         }
-        if away && !over_action && draft.is_none() && let Some(project) = project {
-            resp.clone().on_hover_text_at_pointer(&project.name);
+        if !over_action && draft.is_none() {
+            self.peek_thread(&resp, t, project);
         }
         if let Some((edit, title)) = edit.zip(draft) {
             if edit.lost_focus() {
@@ -2599,8 +2599,11 @@ mod tests {
         let mut time = 0.0;
         let mut frame = |app: &mut App, events: Vec<egui::Event>| {
             time += 0.4;
-            let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(280.0, 900.0)));
-            let output = ctx.run_ui(egui::RawInput { screen_rect, time: Some(time), events, ..Default::default() }, |ui| app.sidebar(ui));
+            let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 900.0)));
+            let output = ctx.run_ui(egui::RawInput { screen_rect, time: Some(time), events, ..Default::default() }, |ui| {
+                let column = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(280.0, 900.0));
+                ui.scope_builder(egui::UiBuilder::new().max_rect(column), |ui| app.sidebar(ui));
+            });
             output.shapes.iter().filter_map(|s| match &s.shape {
                 egui::Shape::Text(t) => Some((t.galley.text().to_string(), t.pos + t.galley.size() / 2.0)),
                 _ => None,

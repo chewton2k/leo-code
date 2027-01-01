@@ -641,6 +641,7 @@ struct ChangeTurn {
 }
 
 type DupeState = (u64, usize, HashSet<String>);
+type UsageWarned = (HashSet<String>, Vec<(String, f64)>);
 
 pub struct Core {
     pub state: Mutex<State>,
@@ -699,7 +700,7 @@ pub struct Core {
     /// Thread -> (turn, duplicate notes sent that turn, symbols already noted); see `take_dupe_note`. Locked innermost.
     dupe_notes: Mutex<HashMap<String, DupeState>>,
     /// Plan windows already warned about, and the warnings the UI has not shown yet. Not persisted.
-    usage_warned: Mutex<(HashSet<String>, Vec<(String, f64)>)>,
+    usage_warned: Mutex<UsageWarned>,
     /// Thread -> what leo is doing with its pull request right now. Not persisted; locked after `state`.
     pulls: Mutex<HashMap<String, pulls::PullRun>>,
     /// (thread, pull request) merged and settled that the UI has not shown yet.

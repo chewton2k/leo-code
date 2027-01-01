@@ -3931,7 +3931,8 @@ mod tests {
         let dir = repo(&temp);
         let cwd = committed(&dir, &[("a.png", b"\x89PNG\0one\nend"), ("gone.png", b"\x89PNG\0gone")]);
         let read = |f: &FileChange, disk| {
-            versions(&f.blob).unwrap().map(|id| id.map(|id| version_bytes(&cwd, &f.path, id, disk, 1 << 20).unwrap().bytes))
+            let [before, after] = versions(&f.blob).unwrap();
+            [(before, false), (after, disk)].map(|(id, disk)| id.map(|id| version_bytes(&cwd, &f.path, id, disk, 1 << 20).unwrap().bytes))
         };
         std::fs::write(dir.join("a.png"), b"\x89PNG\0staged").unwrap();
         git(&cwd, &["add", "-A"]).unwrap();

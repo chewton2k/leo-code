@@ -5,7 +5,7 @@ use crate::state::{Helper, HelperStatus};
 const ENTRY: f32 = 42.0;
 
 #[derive(Default)]
-pub(super) struct Pulls(HashMap<String, (u64, Vec<String>)>);
+pub(super) struct Pulls(HashMap<String, (u64, Vec<String>)>, Option<(String, u64, Job<Vec<String>>)>);
 
 fn pr_links(text: &str) -> impl Iterator<Item = String> + '_ {
     text.split("https://github.com/").skip(1).filter_map(|rest| {
@@ -313,6 +313,21 @@ impl App {
         let branch = self.branch_pr();
         links.retain(|l| branch.as_ref().is_none_or(|pr| pr.url != *l));
         self.with_pull_browser(|browser, app| browser.show(ui, app, branch.as_ref(), &links, loading));
+    }
+
+    pub(super) fn links_of(&mut self, ctx: &egui::Context, t: &Thread) -> Vec<String> {
+        if let Some((id, rev, found)) = self.pulls.1.as_ref().and_then(|(id, rev, job)| Some((id.clone(), *rev, details::take(job)?))) {
+            self.pulls.0.insert(id, (rev, found));
+            self.pulls.1 = None;
+        }
+        if self.pulls.0.get(&t.id).is_none_or(|(rev, _)| *rev != t.rev) && self.pulls.1.is_none() {
+            let (core, id) = (self.core.clone(), t.id.clone());
+            self.pulls.1 = Some((t.id.clone(), t.rev, spawn_job(ctx, move || {
+                let open = core.lock().thread(&id).filter(|t| t.loaded).map(|t| t.items.clone());
+                thread_links(&open.unwrap_or_else(|| core.store.read_items(&id)))
+            })));
+        }
+        self.pulls.0.get(&t.id).map(|(_, links)| links.clone()).unwrap_or_default()
     }
 
     pub(super) fn family_links(&mut self, ctx: &egui::Context, load: bool) -> (Vec<String>, bool) {

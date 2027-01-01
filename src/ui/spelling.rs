@@ -336,7 +336,7 @@ mod tests {
         let mut heard = Heard::default();
         let asked = [(0..6, "maison".to_owned()), (7..10, "teh".to_owned())];
         heard.hear(&asked, &[0..6, 7..10]);
-        heard.hear(&asked, &[7..10]);
+        heard.hear(&asked, std::slice::from_ref(&(7..10)));
         assert_eq!(heard.wrong, HashSet::from(["teh".to_owned()]));
     }
 
@@ -356,7 +356,7 @@ mod tests {
     fn underlines_split_sections_without_changing_the_text() {
         let text = "a teh b";
         let mut job = egui::text::LayoutJob::simple(text.into(), writing(14.0), Color32::WHITE, 100.0);
-        underline(&mut job, &[2..5]);
+        underline(&mut job, std::slice::from_ref(&(2..5)));
         let parts: Vec<(&str, bool)> = job
             .sections
             .iter()

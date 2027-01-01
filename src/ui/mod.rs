@@ -45,6 +45,7 @@ mod nav;
 pub(crate) use media::{PAGE_CAP as MEDIA_PAGE_CAP, file_refs as media_file_refs, is_picture, resolve as media_resolve};
 mod palette;
 mod picker;
+mod peek;
 mod pictures;
 mod preview;
 mod pr_helper;

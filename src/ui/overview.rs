@@ -6,6 +6,7 @@ const PART_ROW: f32 = 28.0;
 const BRANCHES_SHOWN: usize = 60;
 const PRS_FOLDED: usize = 2;
 const PRS_OPEN: usize = 20;
+const BRIEFS_AT_ONCE: usize = 4;
 const PR_EVERY: Duration = Duration::from_secs(30);
 const SERVERS_EVERY: Duration = Duration::from_secs(10);
 
@@ -313,7 +314,14 @@ impl App {
         }
     }
 
-    fn thread_pr_row(&mut self, ui: &mut Ui, dir: &str, url: &str, repo: Option<&Project>) {
+    #[cfg(test)]
+    pub(super) fn known_brief(&mut self, url: &str, title: &str, state: &str) {
+        let pr = Pr { url: url.into(), title: title.into(), state: state.into(), ..Default::default() };
+        self.extras.briefs.insert(url.into(), Brief { pr: Some(pr), ..Default::default() });
+    }
+
+    pub(super) fn pull_brief(&mut self, ctx: &egui::Context, dir: &str, url: &str) -> (String, &'static str, Color32, Option<(&'static str, Color32, String)>) {
+        let running = self.extras.briefs.values().filter(|brief| brief.job.is_some()).count();
         let brief = self.extras.briefs.entry(url.to_string()).or_default();
         if let Some(result) = brief.job.as_ref().and_then(details::take) {
             brief.job = None;
@@ -321,13 +329,13 @@ impl App {
             brief.pr = result.ok().or(brief.pr.take());
         }
         let settled = brief.pr.as_ref().is_some_and(|pr| pr.state != "OPEN");
-        if brief.job.is_none() && !settled && brief.at.is_none_or(|at| at.elapsed() >= PR_EVERY) {
+        if brief.job.is_none() && running < BRIEFS_AT_ONCE && !settled && brief.at.is_none_or(|at| at.elapsed() >= PR_EVERY) {
             let (cwd, url) = (dir.to_string(), url.to_string());
             brief.at = Some(Instant::now());
-            brief.job = Some(spawn_job(ui.ctx(), move || crate::git::pr_brief(&cwd, &url)));
+            brief.job = Some(spawn_job(ctx, move || crate::git::pr_brief(&cwd, &url)));
         }
         let number = url.rsplit('/').next().unwrap_or_default();
-        let (title, glyph, color, checks) = match &brief.pr {
+        match &brief.pr {
             Some(pr) => {
                 let (glyph, color) = match pr.state.as_str() {
                     "MERGED" => (icon::GIT_MERGE, p().merged),
@@ -340,7 +348,11 @@ impl App {
                 let state = if brief.failed { "not found" } else { "…" };
                 (format!("#{number} {state}"), icon::GIT_PULL_REQUEST, p().faint, None)
             }
-        };
+        }
+    }
+
+    fn thread_pr_row(&mut self, ui: &mut Ui, dir: &str, url: &str, repo: Option<&Project>) {
+        let (title, glyph, color, checks) = self.pull_brief(ui.ctx(), dir, url);
         let row = line(ui, &title, glyph, color, |ui| match repo {
             Some(repo) => right(ui, |ui| {
                 self.repo_tag(ui, repo);

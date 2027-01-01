@@ -1973,7 +1973,8 @@ impl State {
     pub fn own_rules(&self, t: &Thread) -> Option<&'static str> {
         let above = |t: &&Thread| self.thread(t.parent.as_deref().or(t.side_of.as_deref())?);
         let any = |is: fn(&Thread) -> bool| std::iter::successors(Some(t), above).take(self.threads.len() + 1).any(is);
-        let rules: [(fn(&Thread) -> bool, &str); 6] = [
+        type Rule = (fn(&Thread) -> bool, &'static str);
+        let rules: [Rule; 6] = [
             (|t| t.walled, "This thread always asks"),
             (|t| t.captain.is_some(), "Not for a captain"),
             (Thread::fixing, "Not while it fixes a pull request"),
@@ -2529,7 +2530,8 @@ mod tests {
         };
         let mut st = State { projects: vec![project("p"), project("asks")], ..Default::default() };
         st.threads = vec![thread("own", None), thread("worker", Some("own")), thread("below", Some("worker"))];
-        let kinds: [(&str, fn(&mut Thread)); 5] = [
+        type Kind = (&'static str, fn(&mut Thread));
+        let kinds: [Kind; 5] = [
             ("walled", |t| t.walled = true),
             ("captain", |t| t.captain = Some(Default::default())),
             ("fixing", |t| t.harness.pull.fixing = Some(Default::default())),

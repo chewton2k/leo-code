@@ -202,7 +202,7 @@ mod tests {
         assert!(told(Status::Failed) && !told(Status::Idle), "only a failure is worth an alert while it is away");
         assert!(core.settle_finished(None).is_empty() && !core.lock().thread(&id).unwrap().settled, "it is never settled while away");
         core.wake_due(now + 3600, false);
-        assert_eq!(core.take_woken(), [id.clone()]);
+        assert_eq!(core.take_woken(), std::slice::from_ref(&id));
         {
             let st = core.lock();
             let t = st.thread(&id).unwrap();

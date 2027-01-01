@@ -1567,24 +1567,24 @@ impl App {
                 ui.label(RichText::new(format!("{done}/{total}")).size(12.0).color(p().faint)).on_hover_text("Plan steps done");
             }
         };
+        let (word, ink) = match t.status {
+            _ if offline => ("Offline", p().faint),
+            Status::WaitingApproval => ("Needs you", p().warn),
+            Status::Running | Status::Stopping => ("Working", p().running),
+            Status::Failed => ("Failed", p().bad),
+            Status::Cancelled => ("Stopped", p().faint),
+            _ if t.turn == 0 => ("New", p().faint),
+            _ => ("Done", p().faint),
+        };
         let resp = row_of(ui, height, &t.title, selected, 0.0, |ui| {
             if !self.compact_sidebar {
-                let (word, ink) = match t.status {
-                    _ if offline => ("Offline", p().faint),
-                    Status::WaitingApproval => ("Needs you", p().warn),
-                    Status::Running | Status::Stopping => ("Working", p().running),
-                    Status::Failed => ("Failed", p().bad),
-                    Status::Cancelled => ("Stopped", p().faint),
-                    _ if t.turn == 0 => ("New", p().faint),
-                    _ => ("Done", p().faint),
-                };
                 let text = sidebar::CardText { status: Some((word.into(), ink)), mac: Some(&mac.name), branch: None };
                 return sidebar::thread_card(ui, &remote_face(t), t.provider, text, |ui| {
                     let age = if t.busy && !offline { "now".into() } else { compact_age(crate::core::unix_now(), t.last_active) };
                     ui.label(RichText::new(age).size(11.5).color(p().faint));
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                         let title = RichText::new(&t.title).font(reading(13.0)).color(color);
-                        ui.add(egui::Label::new(title).truncate().selectable(false));
+                        ui.add(egui::Label::new(title).truncate().show_tooltip_when_elided(false).selectable(false));
                     });
                 }, steps);
             }
@@ -1597,7 +1597,7 @@ impl App {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 steps(ui);
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                    let title = egui::Label::new(RichText::new(&t.title).color(color)).truncate().selectable(false);
+                    let title = egui::Label::new(RichText::new(&t.title).color(color)).truncate().show_tooltip_when_elided(false).selectable(false);
                     if asks {
                         ui.vertical(|ui| {
                             ui.spacing_mut().item_spacing.y = 0.0;
@@ -1612,6 +1612,7 @@ impl App {
                 });
             });
         });
+        self.peek_remote_thread(&resp, mac, t, (word, ink));
         resp.context_menu(|ui| {
             menu_list(ui);
             if menu_item(ui, icon::COPY, "Copy title", "", p().text).clicked() {

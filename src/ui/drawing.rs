@@ -118,7 +118,7 @@ fn look(ctx: &egui::Context, subject: Subject, source: &str) -> Look {
             entry.size = Some(drawn.size);
             Look::Ready(drawn.clone())
         }
-        State::No(note) => Look::No(*note),
+        State::No(note) => Look::No(note),
     };
     evict(&mut all, frame, KEPT_BYTES);
     look

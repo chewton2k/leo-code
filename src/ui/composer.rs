@@ -62,7 +62,7 @@ pub(super) fn cite_chip(text: &str, taken: &HashMap<String, String>) -> String {
         .unwrap_or_default()
 }
 
-fn unmarked(line: &str) -> String {
+pub(super) fn unmarked(line: &str) -> String {
     let chars: Vec<char> = line.chars().collect();
     let mut code = false;
     let kept = chars.iter().enumerate().filter(|&(i, &c)| {
@@ -1424,7 +1424,7 @@ impl App {
                 let secret = self.desk.secret_row(ui, &owner, edit_id, &mut self.draft, &mut self.pastes, self.escape_text_edit);
                 let linked = !secret && self.link_row(ui, t, edit_id);
                 if !secret && !linked {
-                    self.desk.from_disk(ui, &owner, &self.draft, &self.pastes);
+                    self.desk.opened(ui, &owner, &self.draft, &self.pastes);
                 }
                 if let Some(owner) = self.draft_key().map(str::to_owned) {
                     self.draft_attachments(ui, &owner, edit_id);
@@ -3435,6 +3435,7 @@ mod tests {
             d.frame(vec![]);
             d.frame(vec![]);
             d.press(Key::Enter, egui::Modifiers::COMMAND);
+            d.frame(vec![egui::Event::Key { key: Key::Enter, physical_key: None, pressed: false, repeat: false, modifiers: egui::Modifiers::COMMAND }]);
             let answered = || {
                 let st = core.lock();
                 let item = st.thread(&id).unwrap().items.iter().find(|i| i.id == key).cloned().unwrap();
