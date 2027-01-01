@@ -66,6 +66,7 @@ const CONNECTIONS: usize = 16;
 const REMEMBERED: usize = 64;
 const IO_LIMIT: Duration = Duration::from_secs(5);
 const REQUEST_LIMIT: Duration = Duration::from_secs(10);
+const PACK_FROM: usize = 1024;
 const UPLOAD_LIMIT: Duration = Duration::from_secs(30);
 const DRAIN_LIMIT: Duration = Duration::from_secs(1);
 const WAIT: Duration = Duration::from_millis(500);
@@ -648,6 +649,8 @@ struct Request {
     /// The level of the phone behind a request another Mac passed on.
     relayed: Option<Level>,
     cookie: String,
+    gzip: bool,
+    known: String,
     body: Vec<u8>,
 }
 
@@ -730,6 +733,19 @@ fn is_upload(request: &Request) -> bool {
     request.method == "POST" && request.path == "/api/attachments"
 }
 
+fn packed(body: &[u8]) -> Option<Vec<u8>> {
+    let mut out = flate2::write::GzEncoder::new(Vec::with_capacity(body.len() / 3), flate2::Compression::new(4));
+    out.write_all(body).ok()?;
+    out.finish().ok()
+}
+
+fn etag(body: &[u8]) -> String {
+    use std::hash::{DefaultHasher, Hasher};
+    let mut hash = DefaultHasher::new();
+    hash.write(body);
+    format!("\"{:016x}\"", hash.finish())
+}
+
 fn converse(core: &Arc<Core>, mut stream: TcpStream, peer: &Peer) {
     if stream.set_nonblocking(false).is_err() || stream.set_write_timeout(Some(IO_LIMIT)).is_err() {
         return;
@@ -737,8 +753,11 @@ fn converse(core: &Arc<Core>, mut stream: TcpStream, peer: &Peer) {
     let deadline = Instant::now() + REQUEST_LIMIT;
     let mut media_path = false;
     let mut set_cookie = String::new();
+    let (mut gzip, mut known, mut fixed) = (false, String::new(), false);
     let reply = match read_head(&mut stream, deadline) {
         Ok((mut request, mut body, length)) => {
+            (gzip, known) = (request.gzip, std::mem::take(&mut request.known));
+            fixed = request.method == "GET" && !request.path.starts_with("/api/");
             media_path = request.path.starts_with("/api/threads/");
             if !core.lock().settings.remote {
                 answer(403, json!({}))
@@ -776,14 +795,30 @@ fn converse(core: &Arc<Core>, mut stream: TcpStream, peer: &Peer) {
         }
         Err(code) => answer(code, json!({})),
     };
-    let (code, kind, body) = reply;
+    let (mut code, kind, mut body) = reply;
     let csp = if kind.starts_with("text/html") && media_path {
         HTML_MEDIA_POLICY
     } else {
         POLICY
     };
+    let mut cache = String::from("no-store\r\n");
+    if fixed && code == 200 {
+        let tag = etag(&body);
+        cache = format!("no-cache\r\nETag: {tag}\r\nVary: Accept-Encoding\r\n");
+        if known == tag {
+            (code, body) = (304, vec![]);
+        }
+    }
+    if gzip
+        && body.len() >= PACK_FROM
+        && (kind.starts_with("text/") || kind.starts_with("application/") || kind == "image/svg+xml")
+        && let Some(small) = packed(&body)
+    {
+        body = small;
+        cache.push_str("Content-Encoding: gzip\r\n");
+    }
     let head = format!(
-        "HTTP/1.1 {code} Leo\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nContent-Security-Policy: {csp}\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nCache-Control: no-store\r\n{set_cookie}Connection: close\r\n\r\n",
+        "HTTP/1.1 {code} Leo\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nContent-Security-Policy: {csp}\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nCache-Control: {cache}{set_cookie}Connection: close\r\n\r\n",
         body.len()
     );
     let _ = stream.write_all(head.as_bytes()).and_then(|_| stream.write_all(&body));
@@ -850,6 +885,7 @@ fn parse_head(head: &str) -> Result<(Request, usize), u16> {
     }
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
     let mut cookie = String::new();
+    let (mut gzip, mut known) = (false, String::new());
     let (mut token, mut agent, mut file_name, mut thread_id, mut relayed, mut length) = (String::new(), String::new(), String::new(), String::new(), None, 0);
     for line in lines {
         let (name, value) = line.split_once(':').ok_or(400u16)?;
@@ -866,13 +902,17 @@ fn parse_head(head: &str) -> Result<(Request, usize), u16> {
             cookie = value.to_string();
         } else if name.eq_ignore_ascii_case("x-leo-relayed") {
             relayed = Some(serde_json::from_value(json!(value)).unwrap_or(Level::Look));
+        } else if name.eq_ignore_ascii_case("accept-encoding") {
+            gzip = value.split(',').any(|way| way.trim().eq_ignore_ascii_case("gzip"));
+        } else if name.eq_ignore_ascii_case("if-none-match") {
+            known = value.trim_start_matches("W/").to_string();
         } else if name.eq_ignore_ascii_case("content-length") {
             length = value.parse::<usize>().map_err(|_| 413u16)?;
         } else if name.eq_ignore_ascii_case("transfer-encoding") {
             return Err(400);
         }
     }
-    Ok((Request { method: method.into(), path: path.into(), query: query.into(), token, agent, file_name, thread_id, relayed, cookie, body: vec![] }, length))
+    Ok((Request { method: method.into(), path: path.into(), query: query.into(), token, agent, file_name, thread_id, relayed, cookie, gzip, known, body: vec![] }, length))
 }
 
 fn route(core: &Arc<Core>, request: &Request, peer: &Peer) -> Reply {
@@ -5617,6 +5657,32 @@ mod tests {
         fn claude(&self) -> std::io::PipeReader {
             crate::claude::tests::asking_proc(&self.core, &self.id, &["0", "1", "2"])
         }
+    }
+
+    #[test]
+    fn the_page_comes_compressed_and_only_once_while_it_is_the_same() {
+        let r = Running::new();
+        let ask = |path: &str, more: &str| {
+            let mut stream = r.connect();
+            write!(stream, "GET {path} HTTP/1.1\r\nHost: leo\r\nAuthorization: Bearer {}\r\n{more}\r\n", r.token).unwrap();
+            let mut out = vec![];
+            stream.read_to_end(&mut out).unwrap();
+            let at = out.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+            (String::from_utf8(out[..at].to_vec()).unwrap(), out.split_off(at + 4))
+        };
+        let page = include_str!("remote/app.js");
+        let (head, plain) = ask("/app.js", "");
+        assert!(head.starts_with("HTTP/1.1 200") && !head.contains("gzip") && plain == page.as_bytes());
+        let (head, small) = ask("/app.js", "Accept-Encoding: gzip, br\r\n");
+        let mut opened = String::new();
+        flate2::read::GzDecoder::new(&small[..]).read_to_string(&mut opened).unwrap();
+        assert!(head.contains("Content-Encoding: gzip") && opened == page && small.len() * 3 < page.len(), "{}", small.len());
+        let tag = head.lines().find_map(|l| l.strip_prefix("ETag: ")).unwrap();
+        let (head, none) = ask("/app.js", &format!("Accept-Encoding: gzip\r\nIf-None-Match: {tag}\r\n"));
+        assert!(head.starts_with("HTTP/1.1 304") && none.is_empty());
+        assert!(ask("/style.css", &format!("If-None-Match: {tag}\r\n")).0.starts_with("HTTP/1.1 200"), "a changed file is sent again");
+        let (head, _) = ask("/api/threads", &format!("If-None-Match: {tag}\r\n"));
+        assert!(head.starts_with("HTTP/1.1 200") && head.contains("no-store") && !head.contains("ETag"), "chats are never kept by the browser");
     }
 
     #[test]

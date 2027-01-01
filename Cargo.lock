@@ -1988,6 +1988,7 @@ dependencies = [
  "egui_commonmark",
  "egui_extras",
  "egui_term",
+ "flate2",
  "image",
  "libc",
  "memmap2",
