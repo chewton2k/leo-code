@@ -8,7 +8,7 @@
 //!   wait idle|settled|approval|busy|stopping <seconds> | wait children <n> <seconds> | sleep <seconds> | shot <name>
 //!   type-multiline <text with \n as Enter> | expect-status <idle|running|waiting|stopping|failed|cancelled>
 //!   expect <shell command run in the project dir> | expect-threads <n> | expect-children <n> | note <text> | quit
-//!   press <label> | menu <label> (right click) | point <label> | drag <label> -> <label> (labels as screen readers hear them; `text #2` picks the second match)
+//!   press <label> | menu <label> (right click) | point <label> | drag <label> -> <label>, resting before it lets go (labels as screen readers hear them; `text #2` picks the second match from the top; `@x,y` is a place)
 //!   see <text> <seconds> | gone <text> <seconds> | labels <name>
 //!   select <text in a thread title, case-insensitive; top-level threads first>
 
@@ -219,6 +219,9 @@ impl Driver {
     }
 
     fn spot(&self, want: &str) -> Option<Rect> {
+        if let Some((x, y)) = want.strip_prefix('@').and_then(|at| at.split_once(',')) {
+            return Some(Rect::from_min_size(egui::pos2(x.parse().ok()?, y.parse().ok()?), egui::Vec2::ZERO));
+        }
         let (want, nth) = match want.rsplit_once(" #") {
             Some((text, n)) if n.parse::<usize>().is_ok() => (text, n.parse().unwrap_or(1)),
             _ => (want, 1),
@@ -454,7 +457,8 @@ impl Driver {
                     let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers };
                     self.queue.extend([Event::PointerMoved(from), button(from, true)]);
                     self.queue.extend((1..=20).map(|at| Event::PointerMoved(from.lerp(to, at as f32 / 20.0))));
-                    self.queue.extend([Event::PointerMoved(to), button(to, false)]);
+                    self.queue.extend((0..60).map(|_| Event::PointerMoved(to)));
+                    self.queue.push_back(button(to, false));
                     self.log(&step, "ok");
                 }
                 _ if waited < 10.0 => {}
@@ -503,7 +507,7 @@ impl egui::Plugin for Labels {
     fn output_hook(&mut self, ctx: &egui::Context, output: &mut egui::FullOutput) {
         let Some(update) = &output.platform_output.accesskit_update else { return };
         let screen = ctx.content_rect();
-        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = update
+        let mut shown: Vec<_> = update
             .nodes
             .iter()
             .filter_map(|(_, node)| {
@@ -512,6 +516,8 @@ impl egui::Plugin for Labels {
                 (!label.is_empty() && screen.contains(rect.center())).then(|| (label.to_string(), rect))
             })
             .collect();
+        shown.sort_by(|(_, a), (_, b)| a.min.y.total_cmp(&b.min.y).then(a.min.x.total_cmp(&b.min.x)));
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = shown;
     }
 }
 
