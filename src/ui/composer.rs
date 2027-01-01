@@ -1238,7 +1238,7 @@ impl App {
         }
         let loading = matches!(preview, ImagePreview::Loading(_));
         if image_preview(ui, id, &name, path, texture, loading, self.may_draw()) {
-            self.draw_copy(ui.ctx(), path.to_owned());
+            self.draw_copy(ui.ctx(), None, path.to_owned());
         }
         if !removable {
             return false;

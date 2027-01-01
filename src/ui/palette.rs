@@ -474,7 +474,7 @@ impl App {
         recent.extend(remote_threads);
         let action_entries = actions
             .into_iter()
-            .chain((!remote_open && !self.draft.trim().is_empty()).then_some((Cmd::SendLater, icon::CLOCK, "Send later…", None)))
+            .chain((!remote_open && !self.draft_in_use().trim().is_empty()).then_some((Cmd::SendLater, icon::CLOCK, "Send later…", None)))
             .filter(|(cmd, _, label, _)| mode == Mode::Commands && !(remote_open && local_only(cmd)) && subsequence(label, query))
             .map(|(cmd, glyph, label, shortcut)| Entry {
                 cmd,
@@ -534,7 +534,7 @@ impl App {
 
     fn find_everything(&mut self, ctx: &egui::Context, palette: &mut Palette, edited: bool) {
         let reads = if palette.mode == Mode::Commands { self.refresh_open(ctx) } else { 0 };
-        let root = (!self.remote_open()).then(|| self.work_dir()).flatten();
+        let root = (!self.remote_open()).then(|| self.dir_in_use()).flatten();
         let mut arrived = false;
         if let Some(files) = palette.files.as_mut().filter(|_| !palette.query.trim().is_empty()) {
             let waiting = files.results.is_none();
@@ -553,7 +553,7 @@ impl App {
         let at = rows.partition_point(|e| e.group < Group::Chats);
         rows.splice(at..at, self.found_in_chats(palette));
         let at = rows.partition_point(|e| e.group < Group::Files);
-        rows.splice(at..at, palette.file_rows(self.code_dir() == self.work_dir()));
+        rows.splice(at..at, palette.file_rows(self.code_dir() == self.dir_in_use()));
         let same = if expanded { palette.sel } else { 0 };
         palette.sel = kept.and_then(|kept| rows.iter().position(|e| key(e) == kept)).unwrap_or(same);
         if !edited && palette.results.is_some() {
@@ -611,6 +611,21 @@ impl App {
         }
     }
 
+    fn add_to_draft(&mut self, text: &str) {
+        if self.remote_open() {
+            return;
+        }
+        (self.compare, self.captain_form) = (None, None);
+        self.show_agents = false;
+        self.show_settings = false;
+        self.sync_draft();
+        if !self.draft.is_empty() && !self.draft.ends_with(char::is_whitespace) {
+            self.draft.push(' ');
+        }
+        self.draft.push_str(text);
+        self.focus_composer = true;
+    }
+
     fn run_palette(&mut self, ctx: &egui::Context, cmd: Cmd) {
         match cmd {
             Cmd::Pull(url, act) => {
@@ -637,7 +652,7 @@ impl App {
             Cmd::Answer { thread, item, allow } => self.core.answer(&thread, &item, allow),
             Cmd::Draft(text) => {
                 self.new_thread_on_show();
-                self.run_palette(ctx, Cmd::Insert(text));
+                self.add_to_draft(&text);
             }
             Cmd::Search(mode) => {
                 if self.remote_open() && matches!(mode, Mode::Files | Mode::Symbols) {
@@ -646,18 +661,7 @@ impl App {
                 self.palette = Some(Palette::new(mode));
             }
             Cmd::Insert(text) => {
-                if self.remote_open() {
-                    return;
-                }
-                (self.compare, self.captain_form) = (None, None);
-                self.show_agents = false;
-                self.show_settings = false;
-                self.sync_draft();
-                if !self.draft.is_empty() && !self.draft.ends_with(char::is_whitespace) {
-                    self.draft.push(' ');
-                }
-                self.draft.push_str(&text);
-                self.focus_composer = true;
+                self.with_chat_in_use(|app| app.add_to_draft(&text));
             }
             Cmd::Thread(project, id) => {
                 self.open_thread(project, id);
@@ -681,7 +685,8 @@ impl App {
                 if self.remote_open() {
                     self.remote_ui.prompt_step = (!self.show_settings && !self.page_open()).then_some(back);
                 } else {
-                    self.prompt_step = (!self.show_settings && !self.page_open()).then_some(back);
+                    let step = (!self.show_settings && !self.page_open()).then_some(back);
+                    self.with_chat_in_use(|app| app.prompt_step = step);
                 }
             }
             Cmd::OpenProject => self.open_project(),
@@ -802,7 +807,7 @@ impl App {
                             _ => "No matching commands or threads.",
                         }
                     } else {
-                        palette.search(ctx, self.work_dir(), edit.changed())
+                        palette.search(ctx, self.dir_in_use(), edit.changed())
                     };
                     let items = palette.results.as_deref().unwrap_or_default();
                     let mut sel = palette.sel;
@@ -1047,6 +1052,10 @@ impl App {
 impl App {
     pub(super) fn palette_labels_for_test(&self) -> Vec<String> {
         self.palette_items(Mode::Commands, "").into_iter().map(|entry| entry.label).collect()
+    }
+
+    pub(super) fn palette_insert_for_test(&mut self, text: &str) {
+        self.run_palette(&egui::Context::default(), Cmd::Insert(text.into()));
     }
 }
 

@@ -657,7 +657,7 @@ fn turn_params(t: &Thread, codex_id: &str, input: Value, foreign: bool, picks: &
     if let Some(tier) = picks.get(options::SPEED) {
         turn["serviceTier"] = json!(tier);
     }
-    if let Some(access) = picks.get(options::CYBER).filter(|_| t.options.contains_key(options::CYBER)) {
+    if let Some(access) = picks.get(options::CYBER).filter(|_| !foreign && t.options.contains_key(options::CYBER)) {
         turn["cyberAccessProgram"] = json!(access);
     }
     // A model picked mid-thread applies from this turn on, in the same session.
@@ -2022,6 +2022,36 @@ mod tests {
     }
 
     #[test]
+    fn a_sent_message_starts_a_turn_with_the_picked_speed() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        let (srv, reader) = fake_server();
+        srv.models.get_or_init(HashMap::new);
+        srv.loaded.lock().unwrap().insert("warm".into(), Default::default());
+        *core.codex.lock().unwrap() = Some(srv.clone());
+        let speed = Extra { id: options::SPEED.into(), choices: vec![Choice::new("default", "Standard", ""), Choice::new("priority", "Fast", "")], default: "default".into(), ..Default::default() };
+        core.update(|st| {
+            st.offers.insert("gpt-test".into(), Offer { extras: vec![speed], ..Default::default() });
+        });
+        core.edit(&id, |t| {
+            (t.provider, t.model, t.parent) = (Provider::Codex, "gpt-test".into(), Some("lead".into()));
+            (t.session, t.turn, t.status) = (Some("warm".into()), 1, Status::Running);
+            t.options = Picks::from([(options::SPEED.to_string(), "priority".to_string())]);
+        });
+        let (weak, replies) = (Arc::downgrade(&srv), core.clone());
+        let server = std::thread::spawn(move || {
+            let line = BufReader::new(reader).lines().next().unwrap().unwrap();
+            let request: Value = serde_json::from_str(&line).unwrap();
+            dispatch(&replies, &weak.upgrade().unwrap(), &json!({"id": request["id"], "result": {"turn": {"id": "turn"}}}));
+            request
+        });
+        assert_eq!(send(&core, &id, 1, "go on", &[]), Ok(()));
+        let sent = server.join().unwrap();
+        assert_eq!((&sent["method"], &sent["params"]["serviceTier"]), (&json!("turn/start"), &json!("priority")));
+        core.codex.lock().unwrap().take();
+    }
+
+    #[test]
     fn a_tool_from_settings_joins_codex_unless_codex_has_its_own() {
         let dir = TestDir::new();
         let (core, id) = thread(&dir);
@@ -3004,6 +3034,10 @@ mod tests {
         assert_eq!((&turn(&st, &t)["serviceTier"], turn(&st, &t).get("cyberAccessProgram")), (&json!("default"), None));
         t.options = [("speed", "priority"), ("cyber", "daybreak_blue")].map(|(id, value)| (id.to_string(), value.to_string())).into();
         assert_eq!((&turn(&st, &t)["serviceTier"], &turn(&st, &t)["cyberAccessProgram"]), (&json!("priority"), &json!("daybreak_blue")));
+        assert!(turn_params(&t, "s", json!([]), true, &st.picks_for(&t)).get("cyberAccessProgram").is_none(), "strangers' files never get it");
+        let mut fix = t.clone();
+        fix.harness.pull.fixing = Some(Default::default());
+        assert_eq!((&turn(&st, &fix)["serviceTier"], turn(&st, &fix).get("cyberAccessProgram")), (&json!("priority"), None));
         st.offers.clear();
         assert!(turn(&st, &t).get("serviceTier").is_none(), "nothing is asked of a model that does not list it");
     }

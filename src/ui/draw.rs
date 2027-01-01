@@ -627,8 +627,8 @@ impl App {
         }
     }
 
-    pub(super) fn draw_copy(&mut self, ctx: &egui::Context, path: PathBuf) {
-        if let Some(owner) = self.draft_key().map(str::to_owned) {
+    pub(super) fn draw_copy(&mut self, ctx: &egui::Context, owner: Option<String>, path: PathBuf) {
+        if let Some(owner) = owner.or_else(|| self.draft_key().map(str::to_owned)) {
             self.open_sketch(ctx, Sketch::new(owner, vec![path], 0, Goal::Copy));
         }
     }
@@ -655,11 +655,7 @@ impl App {
         (self.focus_composer, self.side_focus_composer) = (false, false);
         let leaving = self.leaving.is_some();
         if self.sketch_frame(ctx, &mut sketch, leaving) {
-            if sketch.owner.starts_with("side:") {
-                self.side_focus_composer = true;
-            } else {
-                self.focus_composer = true;
-            }
+            self.focus_draft(&sketch.owner);
             ctx.request_repaint();
         } else {
             self.sketch = Some(sketch);

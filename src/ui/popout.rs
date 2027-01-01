@@ -198,7 +198,7 @@ impl App {
         }
     }
 
-    fn draft_for(&self, id: &str) -> Option<(&String, &Pastes)> {
+    pub(super) fn draft_for(&self, id: &str) -> Option<(&String, &Pastes)> {
         if self.draft_owner.as_deref() == Some(id) {
             return Some((&self.draft, &self.pastes));
         }
@@ -775,6 +775,21 @@ mod tests {
 
     fn enter(modifiers: egui::Modifiers) -> egui::Event {
         egui::Event::Key { key: Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers }
+    }
+
+    #[test]
+    fn the_big_window_keeps_its_own_focus_while_the_small_one_draws() {
+        let mut desk = desk();
+        let (id, mut text) = (egui::Id::new("big-window-text"), String::new());
+        let mut out = desk.ctx.run_ui(Default::default(), |ui| ui.add(egui::TextEdit::singleline(&mut text).id(id)).request_focus());
+        out.textures_delta.clear();
+        desk.small(vec![]);
+        desk.small(vec![]);
+        assert_eq!(main_focus(&desk.ctx), Some(id));
+        let escape = egui::Event::Key { key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() };
+        let mut raw = egui::RawInput { events: vec![escape], ..Default::default() };
+        eframe::App::raw_input_hook(&mut desk.app, &desk.ctx, &mut raw);
+        assert_eq!(desk.app.escape_text_edit, Some(id), "Escape would otherwise stop the running turn");
     }
 
     #[test]

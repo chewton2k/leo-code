@@ -111,7 +111,7 @@ impl Desk {
     }
 
     pub(super) fn focused_button(&self, ctx: &egui::Context) -> Option<egui::Id> {
-        ctx.memory(|m| m.focused()).filter(|id| self.buttons.is_some_and(|buttons| buttons.contains(id)))
+        main_focus(ctx).filter(|id| self.buttons.is_some_and(|buttons| buttons.contains(id)))
     }
 
     pub(super) fn secret_row(&mut self, ui: &mut Ui, owner: &str, edit_id: egui::Id, draft: &mut String, pastes: &mut Pastes, escaped: Option<egui::Id>) -> bool {

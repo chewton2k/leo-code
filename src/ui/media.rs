@@ -35,6 +35,7 @@ pub(super) struct Viewer {
     preview: ImagePreview,
     times: Vec<u64>,
     changed: bool,
+    owner: Option<String>,
 }
 
 impl Viewer {
@@ -46,7 +47,7 @@ impl Viewer {
             Source::File(path) => picture(&path),
             Source::Version(version) => version.picture(),
         };
-        Self { files, index, times, changed, preview: ImagePreview::Loading(spawn_job(ctx, load)) }
+        Self { files, index, times, changed, owner: None, preview: ImagePreview::Loading(spawn_job(ctx, load)) }
     }
 }
 
@@ -322,12 +323,12 @@ impl App {
                 ui.vertical_centered(|ui| ui.label(RichText::new(hint).size(12.0).color(p().faint)));
             });
         if let Some(path) = draw {
-            return self.draw_copy(ctx, path);
+            return self.draw_copy(ctx, viewer.owner, path);
         }
         close |= modal.backdrop_response.clicked();
         if !close {
             let next = (viewer.index as isize + step).clamp(0, viewer.files.len() as isize - 1) as usize;
-            if next != viewer.index { viewer = Viewer::new(ctx, viewer.files, viewer.times, next); }
+            if next != viewer.index { viewer = Viewer { owner: viewer.owner.take(), ..Viewer::new(ctx, viewer.files, viewer.times, next) }; }
             self.media_viewer = Some(viewer);
         }
     }
@@ -339,7 +340,7 @@ impl App {
             }
         });
         let files = files.into_iter().map(|(name, path)| (name, Source::File(path))).collect();
-        self.media_viewer = Some(Viewer::new(ui.ctx(), files, times, index));
+        self.media_viewer = Some(Viewer { owner: self.draft_key().map(str::to_owned), ..Viewer::new(ui.ctx(), files, times, index) });
     }
 
     pub(super) fn picture_strip(&mut self, ui: &mut Ui, run: &[&Item], row: Option<&str>) {

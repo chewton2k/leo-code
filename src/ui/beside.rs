@@ -191,6 +191,38 @@ impl App {
         }
     }
 
+    pub(super) fn with_chat_in_use(&mut self, run: impl FnOnce(&mut Self)) {
+        if self.beside_active() { self.with_beside(run) } else { run(self) }
+    }
+
+    fn beside_in_use(&self) -> Option<&str> {
+        self.beside.as_ref().filter(|_| self.beside_active()).map(|beside| beside.thread.as_str())
+    }
+
+    pub(super) fn draft_in_use(&self) -> &str {
+        match self.beside_in_use() {
+            Some(id) => self.draft_for(id).map_or("", |(text, _)| text.as_str()),
+            None => &self.draft,
+        }
+    }
+
+    pub(super) fn dir_in_use(&self) -> Option<String> {
+        match self.beside_in_use() {
+            Some(id) => self.dir_of_thread(id),
+            None => self.work_dir(),
+        }
+    }
+
+    pub(super) fn focus_draft(&mut self, owner: &str) {
+        if owner.starts_with("side:") {
+            self.side_focus_composer = true;
+        } else if self.beside_on_screen() == Some(owner) && let Some(beside) = &mut self.beside {
+            (beside.focus, beside.active) = (true, true);
+        } else {
+            self.focus_composer = true;
+        }
+    }
+
     pub(super) fn beside_shortcut(&mut self, ui: &Ui) -> bool {
         if !self.beside_active() {
             return false;
@@ -289,6 +321,8 @@ impl App {
     fn beside_chat(&mut self, ui: &mut Ui) {
         let Some(shown) = self.focused.take() else { return };
         let (ctx, t) = (ui.ctx().clone(), &shown.1);
+        let shared = thread::overlaps(&self.core.lock(), &t.id);
+        let shared = std::mem::replace(&mut self.overlaps, shared);
         let stop = self.beside.as_mut().is_some_and(|beside| std::mem::take(&mut beside.stop));
         let room = ui.available_height();
         egui::Panel::bottom("beside-composer").frame(Frame::new().inner_margin(Margin::symmetric(14, 0))).show_separator_line(false).show(ui, |ui| {
@@ -334,6 +368,7 @@ impl App {
         if self.selection_bar.as_ref().is_some_and(|bar| bar.thread == t.id && (offset - bar.scroll).length() > 0.5) {
             self.selection_bar = None;
         }
+        self.overlaps = shared;
         self.focused = Some(shown);
     }
 }
@@ -595,6 +630,22 @@ mod tests {
         assert_eq!(pair.queue(&right), ["hello"]);
         assert_eq!((pair.app.side_draft.as_str(), pair.app.side_draft_owner.as_ref()), ("side words", Some(&left)));
         assert!(pair.app.side_choice == Some(choice));
+    }
+
+    #[test]
+    fn the_palette_and_a_finished_drawing_follow_the_chat_in_use() {
+        for (pos, on_right) in [(ON_RIGHT, true), (ON_LEFT, false)] {
+            let mut pair = Pair::new();
+            let (left, right) = (pair.left.clone(), pair.right.clone());
+            pair.click(pos);
+            pair.app.palette_insert_for_test("@a.rs");
+            let drafts = [pair.app.draft.clone(), pair.draft(&right)];
+            assert_eq!(drafts, if on_right { ["", "@a.rs"] } else { ["@a.rs", ""] });
+            assert!(pair.app.palette_labels_for_test().iter().any(|label| label == "Send later…"));
+            pair.rest();
+            pair.app.focus_draft(if on_right { &right } else { &left });
+            assert_eq!((pair.app.beside.as_ref().unwrap().focus, pair.app.focus_composer), (on_right, !on_right));
+        }
     }
 
     #[test]

@@ -1855,12 +1855,17 @@ impl App {
     }
     /// The focused thread's own directory (an isolated worker's worktree), else the project path.
     pub(super) fn work_dir(&self) -> Option<String> {
-        let st = self.core.lock();
         if let Some(id) = &self.thread {
-            let t = st.thread(id)?;
-            return (!t.worktree_pending).then(|| thread_dir(&st, t)).filter(|dir| !dir.is_empty());
+            return self.dir_of_thread(id);
         }
+        let st = self.core.lock();
         self.project.as_ref().and_then(|id| st.project(id)).map(|p| p.path.clone())
+    }
+
+    pub(super) fn dir_of_thread(&self, id: &str) -> Option<String> {
+        let st = self.core.lock();
+        let t = st.thread(id)?;
+        (!t.worktree_pending).then(|| thread_dir(&st, t)).filter(|dir| !dir.is_empty())
     }
 
     pub(super) fn folder_on(&self, branch: &str) -> Option<String> {
