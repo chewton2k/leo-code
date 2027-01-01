@@ -482,7 +482,7 @@ fn quiet_button(glyph: &str, label: &str) -> egui::Button<'static> {
         .min_size(egui::vec2(0.0, 32.0))
 }
 
-fn duration(seconds: i64) -> String {
+pub(super) fn duration(seconds: i64) -> String {
     match seconds {
         ..60 => format!("{seconds}s"),
         _ => format!("{}m {}s", seconds / 60, seconds % 60),

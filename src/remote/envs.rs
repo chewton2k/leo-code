@@ -2215,6 +2215,7 @@ pub(super) mod tests {
             ("POST", &["threads", "t1", "pr", "fix"][..]),
             ("POST", &["threads", "t1", "pr", "merge"][..]),
             ("GET", &["threads", "t1", "pr", "check-log"][..]),
+            ("GET", &["threads", "t1", "pr", "check-steps"][..]),
             ("GET", &["threads", "t1", "media", "i1", "0"][..]),
             ("GET", &["threads", ".."][..]),
             ("GET", &["threads", "a%2fb"][..]),

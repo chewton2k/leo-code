@@ -4520,6 +4520,54 @@ button.option-row {
   color: var(--bad);
 }
 
+.check-open {
+  width: 100%;
+  padding: 0;
+  background: none;
+  border-radius: 0;
+  text-align: left;
+}
+
+.check-steps {
+  display: grid;
+  padding: 4px 0 4px 27px;
+}
+
+.check-step {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  min-height: 44px;
+  color: var(--muted);
+  font-size: 13.5px;
+  text-decoration: none;
+}
+
+.check-step .glyph {
+  flex: none;
+  width: 16px;
+  height: 16px;
+}
+
+.check-step-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.check-words {
+  margin: 0;
+  padding: 8px 0;
+  color: var(--muted);
+  font-size: 13.5px;
+  line-height: 1.4;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 .check-log {
   margin-top: 8px;
   padding: 12px;

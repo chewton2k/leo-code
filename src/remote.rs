@@ -130,6 +130,9 @@ type GhMock = Arc<dyn Fn(&str, &GhCall<'_>) -> Result<GhReply, String> + Send + 
 type CheckLogMock = Arc<dyn Fn(&str, &crate::git::Pr, &str) -> Result<crate::github::CheckLog, String> + Send + Sync>;
 
 #[cfg(test)]
+type CheckStepsMock = Arc<dyn Fn(&str, &crate::git::Check) -> Result<crate::github::CheckSteps, String> + Send + Sync>;
+
+#[cfg(test)]
 type PullListMock = Arc<dyn Fn(&str, usize) -> Result<Vec<crate::github::PullInfo>, String> + Send + Sync>;
 
 #[cfg(test)]
@@ -187,6 +190,8 @@ pub struct Remote {
     #[cfg(test)]
     check_log_mock: Mutex<Option<CheckLogMock>>,
     #[cfg(test)]
+    check_steps_mock: Mutex<Option<CheckStepsMock>>,
+    #[cfg(test)]
     pull_list_mock: Mutex<Option<PullListMock>>,
     #[cfg(test)]
     pull_view_mock: Mutex<Option<PullViewMock>>,
@@ -230,6 +235,8 @@ impl Remote {
             gh_mock: Mutex::default(),
             #[cfg(test)]
             check_log_mock: Mutex::default(),
+            #[cfg(test)]
+            check_steps_mock: Mutex::default(),
             #[cfg(test)]
             pull_list_mock: Mutex::default(),
             #[cfg(test)]
@@ -1069,6 +1076,10 @@ fn route(core: &Arc<Core>, request: &Request, peer: &Peer) -> Reply {
             Err((code, msg)) => answer(code, json!({"error": msg})),
         },
         ("GET", ["api", "threads", id, "pr", "check-log"]) => match pr_check_log_json(core, remote, id, &request.query) {
+            Ok(out) => answer(200, out),
+            Err((code, msg)) => answer(code, json!({"error": msg})),
+        },
+        ("GET", ["api", "threads", id, "pr", "check-steps"]) => match pr_check_steps_json(core, remote, id, &request.query) {
             Ok(out) => answer(200, out),
             Err((code, msg)) => answer(code, json!({"error": msg})),
         },
@@ -2665,6 +2676,15 @@ fn gh_check_log(remote: &Remote, cwd: &str, pr: &crate::git::Pr, name: &str) -> 
     crate::github::check_log(cwd, pr, name)
 }
 
+fn gh_check_steps(remote: &Remote, cwd: &str, pr: &crate::git::Pr, check: &crate::git::Check) -> Result<crate::github::CheckSteps, String> {
+    #[cfg(test)]
+    if let Some(mock) = remote.check_steps_mock.lock().unwrap().clone() {
+        return mock(cwd, check);
+    }
+    let _ = remote;
+    crate::github::check_steps(cwd, pr, check)
+}
+
 fn query_param(query: &str, key: &str) -> Option<String> {
     query.split('&').find_map(|pair| {
         let (k, v) = pair.split_once('=')?;
@@ -3294,11 +3314,52 @@ fn thread_file_json(core: &Core, id: &str, query: &str) -> Result<Value, (u16, S
     }))
 }
 
-fn pr_check_log_json(core: &Core, remote: &Remote, id: &str, query: &str) -> Result<Value, (u16, String)> {
-    let name = query_param(query, "name")
+fn check_name(query: &str) -> Result<String, (u16, String)> {
+    query_param(query, "name")
         .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty() && s.len() <= 200)
-        .ok_or((400, "Missing check name.".into()))?;
+        .filter(|s| !s.is_empty() && s.len() <= 400)
+        .ok_or((400, "Missing check name.".into()))
+}
+
+fn pr_check_steps_json(core: &Core, remote: &Remote, id: &str, query: &str) -> Result<Value, (u16, String)> {
+    let name = check_name(query)?;
+    let at = query_param(query, "at").and_then(|at| at.parse::<usize>().ok()).unwrap_or(0);
+    let number = query_param(query, "number").and_then(|n| n.parse::<u64>().ok()).filter(|n| *n > 0).ok_or((400, "Invalid pull request number.".into()))?;
+    let (project, cwd) = {
+        let state = core.lock();
+        let t = readable(&state, id).ok_or((404, "Thread not found.".into()))?;
+        (t.project.clone(), crate::state::thread_dir(&state, t))
+    };
+    if !has_git(&cwd) {
+        return Err((409, "This thread is not in a git repository.".into()));
+    }
+    let shown = query_param(query, "state");
+    let find = |pull: &crate::github::PullInfo, moved: bool| {
+        let same = |c: &&crate::git::Check| c.name == name && (moved || shown.as_deref().is_none_or(|state| state == check_state(c.state)));
+        pull.pr.checks.get(at).filter(same).or_else(|| pull.pr.checks.iter().find(same)).cloned()
+    };
+    let read = |cached| cached_pull_view(remote, &project, &cwd, Some(number), cached).map_err(|e| (502u16, e));
+    let mut pull = read(true)?;
+    let check = match find(&pull, false) {
+        Some(check) => check,
+        None => {
+            pull = read(false)?;
+            find(&pull, false).or_else(|| find(&pull, true)).ok_or((404, "This check is no longer on the pull request.".into()))?
+        }
+    };
+    let found = gh_check_steps(remote, &cwd, &pull.pr, &check).map_err(|e| (502, e))?;
+    let steps: Vec<Value> = found.steps.iter().map(|s| json!({"name": masked(&[], &s.name), "state": s.state, "seconds": s.seconds, "url": s.link})).collect();
+    Ok(json!({
+        "name": name,
+        "steps": steps,
+        "summary": masked(&[], &found.summary),
+        "url": check.link,
+        "onGithub": crate::github::on_github(&check.link),
+    }))
+}
+
+fn pr_check_log_json(core: &Core, remote: &Remote, id: &str, query: &str) -> Result<Value, (u16, String)> {
+    let name = check_name(query)?;
     let cwd = {
         let state = core.lock();
         let t = readable(&state, id).ok_or((404, "Thread not found.".into()))?;
@@ -3324,19 +3385,16 @@ fn pr_check_log_json(core: &Core, remote: &Remote, id: &str, query: &str) -> Res
     }))
 }
 
+fn check_state(state: crate::git::CheckState) -> &'static str {
+    match state {
+        crate::git::CheckState::Passed => "passed",
+        crate::git::CheckState::Failed => "failed",
+        crate::git::CheckState::Pending => "pending",
+    }
+}
+
 fn pr_json(pr: &crate::git::Pr, method: MergeMethod) -> Value {
-    let checks: Vec<Value> = pr
-        .checks
-        .iter()
-        .map(|c| {
-            let label = match c.state {
-                crate::git::CheckState::Passed => "passed",
-                crate::git::CheckState::Failed => "failed",
-                crate::git::CheckState::Pending => "pending",
-            };
-            json!({"name": c.name, "state": label})
-        })
-        .collect();
+    let checks: Vec<Value> = pr.checks.iter().map(|c| json!({"name": c.name, "state": check_state(c.state)})).collect();
     let can_merge = pr.can_merge() && pr.count(crate::git::CheckState::Pending) == 0;
     json!({
         "number": pr.number,
@@ -7554,6 +7612,15 @@ mod tests {
     }
 
     #[test]
+    fn the_phones_licenses_name_every_bundled_library() {
+        let screen = page_part("function renderLicensesScreen(");
+        for (name, license) in [("pele", "MIT"), ("egui_commonmark", "MIT"), ("tailscale.com (tsnet)", "BSD-3-Clause")] {
+            let listed = format!("const el = () => ({{ rows: [], append(row) {{ this.rows.push(row); }} }}); const sFact = (...row) => row.join(); {screen} renderLicensesScreen()[0].rows.includes('{name},{license},false')");
+            assert!(page_says(listed), "{name}");
+        }
+    }
+
+    #[test]
     fn a_drawn_diagram_takes_the_place_of_its_code() {
         let page = r#"
             class Node {
@@ -9327,6 +9394,65 @@ mod tests {
         assert_eq!(r.get(&format!("/api/threads/{}/pr/check-log?name=lint", r.id)).0, 404);
         assert_eq!(r.get(&format!("/api/threads/{}/pr/check-log?name=missing", r.id)).0, 404);
         assert_eq!(r.get(&format!("/api/threads/{}/pr/check-log", r.id)).0, 400);
+    }
+
+    #[test]
+    fn a_phone_reads_a_checks_steps_without_secrets() {
+        let r = Running::new();
+        let path = |rest: &str| format!("/api/threads/{}/pr/check-steps?{rest}", r.id);
+        assert_eq!(r.get(&path("number=42&name=ci")).0, 409);
+        let repo = r._dir.0.join("repo-check-steps");
+        init_git_repo(&repo);
+        r.core.edit(&r.id, |t| t.cwd = Some(repo.to_string_lossy().to_string()));
+        let remote = r.core.remote.get().unwrap();
+        *remote.pull_view_mock.lock().unwrap() = Some(Arc::new(|_, number| {
+            let mut pr = sample_pr("aaaa1111bbbb", "OPEN", vec![("ci", crate::git::CheckState::Passed), ("ci", crate::git::CheckState::Failed)]);
+            (pr.number, pr.checks[1].link) = (number.unwrap(), "https://github.com/org/repo/actions/runs/1/job/2".into());
+            Ok(crate::github::PullInfo { pr, ..Default::default() })
+        }));
+        *remote.check_steps_mock.lock().unwrap() = Some(Arc::new(|_, check| {
+            use crate::github::{CheckStep, CheckSteps, StepState};
+            if check.state == crate::git::CheckState::Passed {
+                return Err("No access to this check on GitHub.".into());
+            }
+            let step = |name: &str, state| CheckStep { name: name.into(), state, seconds: Some(3), link: format!("{}#step:1:1", check.link) };
+            Ok(CheckSteps { steps: vec![step("cargo test", StepState::Failed), step("echo ghp_abcdefghijklmnopqrstuvwxyz0123456789", StepState::Passed)], ..Default::default() })
+        }));
+        assert_eq!(r.request("GET", &path("number=42&name=ci&at=1"), "", "").0, 401);
+        let look = remote.add_device(&r.core, Level::Look).0;
+        let (code, body) = r.request("GET", &path("number=42&name=ci&at=1"), &look, "");
+        assert!(code == 200 && !body.contains("ghp_"), "{code} {body}");
+        let found: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(found["steps"][0], json!({"name": "cargo test", "state": "failed", "seconds": 3, "url": "https://github.com/org/repo/actions/runs/1/job/2#step:1:1"}));
+        assert_eq!((found["url"].as_str(), found["onGithub"].as_bool()), (Some("https://github.com/org/repo/actions/runs/1/job/2"), Some(true)));
+        let (code, error) = r.get(&path("number=42&name=ci&at=0"));
+        assert_eq!((code, error["error"].as_str()), (502, Some("No access to this check on GitHub.")));
+        for (rest, code) in [("number=42&name=ci&state=failed", 200), ("number=42&name=ci&state=pending", 502), ("number=42&name=gone", 404), ("number=42", 400), ("name=ci", 400)] {
+            assert_eq!(r.get(&path(rest)).0, code, "{rest}");
+        }
+    }
+
+    #[test]
+    fn a_checks_steps_on_the_phone_link_only_to_web_pages() {
+        let page = r#"
+            const el = (tag, cls, text) => ({ tag, cls, text, kids: [], append(...kids) { this.kids.push(...kids); } });
+            const icon = (name, cls) => el("svg", cls, name);
+            const safeHref = (url) => (String(url).startsWith("https://") ? url : "");
+            const took = (seconds) => seconds + "s";
+            const words = (node) => [node.text, ...node.kids.flatMap(words)].filter(Boolean);
+        "#;
+        let check = r#"
+            const nodes = stepNodes({ url: "https://github.com/a", onGithub: true, steps: [
+                { name: "cargo test", state: "failed", seconds: 3, url: "https://github.com/a#step:1:1" },
+                { name: "Upload", state: "skipped", seconds: 0, url: "javascript:alert(1)" },
+            ] }, "failed");
+            const outside = stepNodes({ url: "", summary: "2 pages broke", steps: [] }, "failed");
+            nodes.length === 3 && nodes[0].href === "https://github.com/a#step:1:1" && words(nodes[0]).join() === "badCircle,cargo test,3s" &&
+                nodes[1].tag === "div" && !nodes[1].href && words(nodes[1]).join() === "minus,Upload,Skipped" &&
+                words(nodes[2]).includes("Open on GitHub") && outside.length === 1 && words(outside[0]).join() === "2 pages broke" &&
+                words(stepNodes({ steps: [] }, "pending")[0]).join() === "No steps yet"
+        "#;
+        assert!(page_says(format!("{page}{}{check}", page_part("function stepNodes("))));
     }
 
     #[test]

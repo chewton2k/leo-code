@@ -236,7 +236,7 @@ pub(super) fn summary_card(ui: &mut Ui, view: &SummaryView<'_>) {
         }
         if view.state == Reviewed::Running && view.running {
             for file in view.files {
-                ui.add(egui::Label::new(RichText::new(&file.path).font(code_mono(12.0)).color(p().muted)).truncate());
+                path_label(ui, &file.path, code_mono(12.0), p().muted);
             }
         }
     });
@@ -598,7 +598,8 @@ pub(super) fn file_line(mut ui: Ui, lead: f32, path: &str, about: &str, (added, 
     let room = ui.available_width() - counts.as_ref().map_or(0.0, |c| c.size().x + 12.0);
     ui.vertical(|ui| {
         ui.set_width(room.max(20.0));
-        ui.add(egui::Label::new(RichText::new(path).font(code_mono(12.0)).color(ink)).truncate().selectable(false));
+        ui.style_mut().interaction.selectable_labels = false;
+        path_label(ui, path, code_mono(12.0), ink);
         if !about.is_empty() {
             ui.add(egui::Label::new(RichText::new(about).size(12.5).color(p().faint)).truncate().selectable(false));
         }

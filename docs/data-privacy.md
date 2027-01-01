@@ -5,6 +5,7 @@ Leo keeps its data in `~/Library/Application Support/leo-code`, or in `LEO_DATA_
 - `state.json` — projects, thread metadata and settings
 - `threads/<id>.jsonl` — one transcript per thread
 - `memory/<project>.json` — bounded per-project memory, swarm blackboard entries and worker routing trajectories (secret-filtered; clearable in Settings → Agents)
+- `pr-answers.json` — what agents answered about your newest 30 pull requests, without keys it recognizes
 - `logs/leo-YYYYMMDD.jsonl` — event log
 - `mcp/phone-devices` — each paired device's name, level, whether it may use terminals, last connection and a SHA-256 fingerprint of its key, not the key itself
 - `mcp/tailnet/` — only with phone access: this device's Tailscale keys and state

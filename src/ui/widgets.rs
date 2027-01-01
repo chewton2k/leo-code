@@ -575,6 +575,23 @@ pub(super) fn line_counts(added: usize, removed: usize) -> egui::text::LayoutJob
     job
 }
 
+fn short_path(path: &str, fits: impl Fn(&str) -> bool) -> String {
+    if fits(path) {
+        return path.to_string();
+    }
+    let whole = path.trim_end_matches('/');
+    let shorter = whole.match_indices('/').map(|(at, _)| format!("…{}", &path[at..])).find(|short| fits(short));
+    shorter.unwrap_or_else(|| whole.rsplit('/').next().unwrap_or(path).to_string())
+}
+
+pub(super) fn path_label(ui: &mut Ui, path: &str, font: egui::FontId, ink: Color32) -> egui::Response {
+    let room = ui.available_width();
+    let fits = |text: &str| ui.painter().layout_no_wrap(text.to_string(), font.clone(), ink).size().x <= room;
+    let (shown, whole) = (short_path(path, &fits), fits(path));
+    let label = ui.add(egui::Label::new(RichText::new(shown).font(font).color(ink)).truncate().show_tooltip_when_elided(false));
+    if whole { label } else { label.on_hover_text(path) }
+}
+
 pub(super) fn tag(s: &str) -> RichText {
     RichText::new(s).font(medium(12.5)).color(p().muted)
 }
@@ -1643,6 +1660,33 @@ pub(super) fn icon_button(ui: &mut Ui, glyph: &str, label: &str, primary: bool, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_narrow_path_gives_up_its_folders_before_its_file_name() {
+        let shown = |path: &str, room: usize| short_path(path, |text| text.chars().count() <= room);
+        let path = "src/ui/checkout/orders.rs";
+        assert_eq!(shown(path, 25), path);
+        assert_eq!(shown(path, 24), "…/ui/checkout/orders.rs");
+        assert_eq!(shown(path, 20), "…/checkout/orders.rs");
+        assert_eq!(shown(path, 19), "…/orders.rs");
+        assert_eq!(shown(path, 9), "orders.rs");
+        assert_eq!(shown(path, 4), "orders.rs", "the label cuts a name that does not fit by itself");
+        assert_eq!(shown("vendor/library/", 10), "…/library/");
+        assert_eq!(shown("vendor/library/", 9), "library");
+    }
+
+    #[test]
+    fn a_narrow_path_label_draws_the_whole_file_name() {
+        let drawn = |width: f32| {
+            let out = egui::Context::default().run_ui(Default::default(), |ui| {
+                ui.set_width(width);
+                path_label(ui, "src/orders/checkout/orders.rs", egui::FontId::monospace(12.0), Color32::WHITE);
+            });
+            out.shapes.iter().find_map(|s| if let egui::Shape::Text(t) = &s.shape { Some(t.galley.text().to_string()) } else { None }).unwrap()
+        };
+        assert_eq!(drawn(1000.0), "src/orders/checkout/orders.rs");
+        assert_eq!(drawn(100.0), "…/orders.rs");
+    }
 
     #[test]
     fn a_delayed_repaint_waits_the_whole_delay_and_draws_once() {

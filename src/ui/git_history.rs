@@ -367,7 +367,7 @@ fn file_row(ui: &mut Ui, file: &FileChange, height: f32, selected: bool) -> bool
                 None => ui.label(line_counts(file.added, file.removed)),
             };
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                ui.add(egui::Label::new(RichText::new(&file.path).font(mono(12.0)).color(p().text)).truncate());
+                path_label(ui, &file.path, mono(12.0), p().text);
             });
         });
     })
