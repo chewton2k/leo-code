@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 const MENU_ROWS: usize = 8;
+const EFFORT_SETTLES: Duration = Duration::from_millis(600);
+const EFFORT_NOTE: Duration = Duration::from_secs(2);
 const IMAGE_EXT: [&str; 5] = ["png", "jpg", "jpeg", "gif", "webp"];
 
 /// The native paste callback can finish writing after the active draft changes.
@@ -1391,6 +1393,15 @@ impl App {
                     && !composing
                     && ui.memory(|m| m.has_focus(edit_id))
                     && ui.input_mut(|input| consume_bare(input, Key::Enter));
+                if !composing && self.draft.is_empty() && ui.memory(|m| m.has_focus(edit_id)) {
+                    let mut choice = t.map_or_else(|| (self.provider, self.model.clone(), self.effort.clone()), |t| self.thread_choice(t));
+                    if let Some(next) = self.think(ui.ctx(), edit_id, busy, &choice) {
+                        self.pick_effort(t, next, &mut choice);
+                        if t.is_none() {
+                            self.effort = choice.2;
+                        }
+                    }
+                }
                 if let Some(t) = t.filter(|_| ui.memory(|m| m.has_focus(edit_id))) {
                     self.prompt_history(ui, t, edit_id);
                 }
@@ -1774,9 +1785,11 @@ impl App {
 
     fn footer_controls(&mut self, ui: &mut Ui, t: Option<&Thread>) {
         if let Some(t) = t {
-            let mut choice = shown_choice(&self.core.lock(), t);
+            let shown = self.thread_choice(t);
+            let mut choice = shown.clone();
             ui.add_enabled_ui(!t.busy(), |ui| self.pick_for(ui, &mut choice, true)).response.on_disabled_hover_text("Change the model after this turn");
-            self.apply_choice(t, &choice);
+            self.effort_note_ui(ui, draft_id().with(&t.id));
+            self.keep_choice(t, &shown, &choice);
             self.checks_chip(ui, t);
             if ui.available_width() >= 48.0 && let Some(cwd) = t.cwd.as_deref().filter(|c| c.contains("/.leo/worktrees/")) {
                 let branch = self.core.lock().branch_of(cwd);
@@ -1785,6 +1798,7 @@ impl App {
             }
         } else {
             self.model_picker(ui);
+            self.effort_note_ui(ui, draft_id().with(self.draft_key().unwrap_or_default()));
             if !self.can_copy() {
                 self.second = None;
                 self.project_pills(ui, false);
@@ -1884,6 +1898,81 @@ impl App {
         swap(self, choice);
         self.model_menu(ui, approvals, allowed);
         swap(self, choice);
+    }
+
+    pub(super) fn thread_choice(&self, t: &Thread) -> Choice {
+        match &self.effort_pick {
+            Some((thread, choice, _)) if *thread == t.id => choice.clone(),
+            _ => shown_choice(&self.core.lock(), t),
+        }
+    }
+
+    pub(super) fn keep_choice(&mut self, t: &Thread, shown: &Choice, choice: &Choice) {
+        if choice != shown {
+            self.effort_pick.take_if(|(thread, ..)| *thread == t.id);
+            self.apply_choice(t, choice);
+        }
+    }
+
+    pub(super) fn think(&mut self, ctx: &egui::Context, edit_id: egui::Id, busy: bool, choice: &Choice) -> Option<Choice> {
+        let more = self.keys.consume(ctx, Action::ThinkMore);
+        if !more && !self.keys.consume(ctx, Action::ThinkLess) {
+            return None;
+        }
+        if choice.1 == AUTO || busy {
+            let note = if choice.1 == AUTO { "Auto picks this" } else { "Change this after the current turn" };
+            self.effort_note = Some((edit_id, note, Instant::now()));
+            return None;
+        }
+        let efforts = self.core.lock().efforts(choice.0, &choice.1);
+        let at = efforts.iter().position(|effort| *effort == choice.2)?;
+        let next = efforts.get(if more { at + 1 } else { at.checked_sub(1)? })?;
+        Some((choice.0, choice.1.clone(), next.clone()))
+    }
+
+    pub(super) fn pick_effort(&mut self, t: Option<&Thread>, next: Choice, choice: &mut Choice) {
+        if let Some(t) = t {
+            self.effort_pick = Some((t.id.clone(), next.clone(), Instant::now()));
+        }
+        *choice = next;
+    }
+
+    pub(super) fn tick_effort(&mut self, ctx: &egui::Context) {
+        let Some((_, _, at)) = &self.effort_pick else { return };
+        match EFFORT_SETTLES.checked_sub(at.elapsed()) {
+            Some(left) if !left.is_zero() => ctx.request_repaint_after(left),
+            _ => self.settle_effort(),
+        }
+    }
+
+    pub(super) fn settle_effort(&mut self) {
+        let Some((thread, choice, _)) = self.effort_pick.take() else { return };
+        let listed = self.core.lock().thread(&thread).map(Thread::list_entry);
+        if let Some(t) = listed {
+            self.apply_choice(&t, &choice);
+        }
+    }
+
+    pub(super) fn effort_note_ui(&mut self, ui: &Ui, edit_id: egui::Id) {
+        let Some((_, note, at)) = self.effort_note.filter(|(owner, ..)| *owner == edit_id) else { return };
+        let Some(left) = EFFORT_NOTE.checked_sub(at.elapsed()).filter(|left| !left.is_zero()) else {
+            self.effort_note = None;
+            return;
+        };
+        ui.ctx().request_repaint_after(left);
+        let Some(chip) = self.hot.get("model-chip") else { return };
+        egui::Area::new(edit_id.with("effort-note"))
+            .order(egui::Order::Foreground)
+            .pivot(egui::Align2::LEFT_BOTTOM)
+            .fixed_pos(chip.left_top() - egui::vec2(0.0, 6.0))
+            .constrain_to(ui.ctx().content_rect().shrink(8.0))
+            .interactable(false)
+            .fade_in(false)
+            .show(ui.ctx(), |ui| {
+                Frame::popup(ui.style()).inner_margin(Margin::symmetric(12, 7)).show(ui, |ui| {
+                    ui.add(egui::Label::new(RichText::new(note).size(13.0).color(p().muted)).extend());
+                });
+            });
     }
 
     pub(super) fn apply_choice(&self, t: &Thread, choice: &Choice) -> bool {
@@ -2054,7 +2143,7 @@ impl App {
     /// Up in an empty composer recalls earlier prompts of this thread, Down goes forward.
     fn prompt_history(&mut self, ui: &mut Ui, t: &Thread, edit_id: egui::Id) {
         let (at, back) = recall(ui, t, &expand_pastes(&self.draft, &self.pastes));
-        let press = |key| ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, key));
+        let press = |key| ui.input_mut(|i| !i.modifiers.shift && i.consume_key(egui::Modifiers::NONE, key));
         let next = if (back > 0 || self.draft.is_empty()) && press(Key::ArrowUp) {
             back + 1
         } else if back > 0 && press(Key::ArrowDown) {
@@ -2721,6 +2810,47 @@ mod tests {
         d.frame(vec![]);
         assert!(d.focused());
         assert_eq!(d.app.core.lock().thread(&d.threads[0]).unwrap().status, Status::Running);
+    }
+
+    #[test]
+    fn shift_arrows_change_thinking_only_in_an_empty_box_and_once() {
+        let mut d = Draft::new(&[]);
+        let id = d.threads[0].clone();
+        d.app.core.edit(&id, |t| {
+            t.status = Status::Idle;
+            t.model = "claude-opus-5-6".into();
+            t.effort = Some("medium".into());
+            t.items.push(Item::new(Kind::User, "an old message"));
+        });
+        d.typed("");
+        let notices = |d: &Draft| d.app.core.lock().thread(&id).unwrap().items.iter().filter(|i| i.kind == Kind::Notice).count();
+        let effort = |d: &Draft| d.app.core.lock().thread(&id).unwrap().effort.clone();
+        for _ in 0..2 {
+            d.press(Key::ArrowUp, egui::Modifiers::SHIFT);
+        }
+        assert_eq!((d.app.draft.as_str(), effort(&d).as_deref(), notices(&d)), ("", Some("medium"), 0));
+        let thread = d.app.core.lock().thread(&id).cloned().unwrap();
+        assert_eq!(d.app.thread_choice(&thread).2, "xhigh");
+        d.press(Key::ArrowDown, egui::Modifiers::SHIFT);
+        d.app.settle_effort();
+        assert_eq!((effort(&d).as_deref(), notices(&d)), (Some("high"), 1));
+        for _ in 0..9 {
+            d.press(Key::ArrowUp, egui::Modifiers::SHIFT);
+        }
+        d.app.settle_effort();
+        assert_eq!(effort(&d).as_deref(), Some("max"));
+
+        d.key(Key::ArrowUp);
+        assert_eq!(d.app.draft, "an old message");
+        d.press(Key::ArrowUp, egui::Modifiers::SHIFT);
+        assert!(d.app.effort_pick.is_none());
+        assert_eq!(d.app.draft, "an old message");
+
+        d.app.core.edit(&id, |t| t.status = Status::Running);
+        d.typed("");
+        d.press(Key::ArrowDown, egui::Modifiers::SHIFT);
+        assert!(d.app.effort_pick.is_none());
+        assert_eq!(d.app.effort_note.map(|(_, note, _)| note), Some("Change this after the current turn"));
     }
 
     #[test]

@@ -73,6 +73,7 @@ impl App {
         if self.side_draft_held() {
             return;
         }
+        self.settle_effort();
         if composer::PASTING.load(std::sync::atomic::Ordering::SeqCst) > 0 {
             return;
         }
@@ -368,9 +369,10 @@ impl App {
             let st = self.core.lock();
             (st.settings.send_on_enter, st.settings.steer_mid_turn)
         };
-        let mut choice = t.map(|t| composer::shown_choice(&self.core.lock(), t)).unwrap_or_else(|| {
+        let mut choice = t.map(|t| self.thread_choice(t)).unwrap_or_else(|| {
             self.side_choice.clone().unwrap_or_else(|| side_default_choice(&self.core))
         });
+        let shown_choice = choice.clone();
 
         Frame::new()
             .fill(p().raised)
@@ -390,6 +392,11 @@ impl App {
                     ui.data_mut(|d| d.insert_temp(composer::draft_id(), owner.clone()));
                 }
                 let composing = composer::ime_composing_for(ui, edit_id);
+                if focused && !composing && self.side_draft.is_empty()
+                    && let Some(next) = self.think(ui.ctx(), edit_id, busy, &choice)
+                {
+                    self.pick_effort(t, next, &mut choice);
+                }
                 let plain_enter_sends = (busy || enter_sends)
                     && !composing
                     && focused
@@ -447,6 +454,7 @@ impl App {
                 if narrow {
                     ui.horizontal(|ui| {
                         ui.add_enabled_ui(!busy, |ui| self.pick_for(ui, &mut choice, true));
+                        self.effort_note_ui(ui, edit_id);
                     });
                 }
                 ui.horizontal(|ui| {
@@ -464,6 +472,7 @@ impl App {
                     }
                     if !narrow {
                         ui.add_enabled_ui(!busy, |ui| self.pick_for(ui, &mut choice, true));
+                        self.effort_note_ui(ui, edit_id);
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
@@ -504,7 +513,7 @@ impl App {
             });
 
         if let Some(t) = t {
-            self.apply_choice(t, &choice);
+            self.keep_choice(t, &shown_choice, &choice);
         } else {
             self.side_choice = Some(choice);
         }

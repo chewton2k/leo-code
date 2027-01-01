@@ -155,6 +155,8 @@ pub struct App {
     /// Large pastes shown as chips in the draft, chip text to full text; expanded on send.
     pastes: HashMap<String, String>,
     desk: drafts::Desk,
+    effort_pick: Option<(String, composer::Choice, Instant)>,
+    effort_note: Option<(egui::Id, &'static str, Instant)>,
     side_draft: String,
     side_drafts: HashMap<String, (String, HashMap<String, String>)>,
     side_draft_owner: Option<String>,
@@ -443,6 +445,8 @@ impl App {
             drafts: Default::default(),
             pastes: Default::default(),
             desk: Default::default(),
+            effort_pick: None,
+            effort_note: None,
             side_draft: String::new(),
             side_drafts: Default::default(),
             side_draft_owner: None,
@@ -890,7 +894,11 @@ impl App {
         if composer::PASTING.load(std::sync::atomic::Ordering::SeqCst) > 0 {
             return;
         }
-        if self.draft_held() || self.send_link(false) {
+        if self.draft_held() {
+            return;
+        }
+        self.settle_effort();
+        if self.send_link(false) {
             return;
         }
         let text = composer::expand_pastes(self.draft.trim(), &self.pastes);
@@ -1827,6 +1835,7 @@ impl eframe::App for App {
         self.preview.settle(&ctx);
         self.navigate(&ctx, stage);
         self.tick_drafts(&ctx);
+        self.tick_effort(&ctx);
         if self.draft_key() != self.draft_owner.as_deref() {
             ctx.request_repaint();
         }
@@ -1889,6 +1898,7 @@ impl eframe::App for App {
         self.editor.flush_sync();
         self.save_editor_recovery();
         self.save_drafts();
+        self.settle_effort();
         self.drawer_shells.clear();
         self.shells.clear();
         self.core.shutdown();

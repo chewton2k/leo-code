@@ -41,7 +41,7 @@ fn shortcut_group(bound: &Bound) -> usize {
     match bound {
         Bound::Set(Action::NewThread | Action::Threads | Action::Waiting | Action::Agents | Action::Filter, ..)
         | Bound::Fixed("Ctrl+Tab" | "Ctrl+Shift+Tab") => 0,
-        Bound::Set(Action::SendQueued | Action::Files | Action::Symbols | Action::Find | Action::PrevPrompt | Action::NextPrompt | Action::Details, ..)
+        Bound::Set(Action::SendQueued | Action::ThinkMore | Action::ThinkLess | Action::Files | Action::Symbols | Action::Find | Action::PrevPrompt | Action::NextPrompt | Action::Details, ..)
         | Bound::Fixed("⌘↵" | "esc") => 1,
         Bound::Set(Action::OpenProject | Action::Pulls | Action::Issues | Action::Changes | Action::Terminal | Action::Settings | Action::Palette | Action::Sidebar | Action::Shortcuts, ..)
         | Bound::Fixed(_) => 2,
