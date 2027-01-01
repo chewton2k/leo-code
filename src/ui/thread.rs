@@ -2802,7 +2802,7 @@ impl App {
                     }
                 };
                 if !summary_line.is_empty() {
-                    ui.add(egui::Label::new(RichText::new(summary_line).size(12.5).color(p().muted)).wrap());
+                    ui.add(egui::Label::new(pr_helper::answer::styled(&summary_line, 12.5, p().muted, false)).wrap());
                 }
                 ui.horizontal(|ui| {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {

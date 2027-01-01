@@ -2159,6 +2159,7 @@ fn item(provider: Provider, i: &Item) -> Value {
             let data = i.review();
             let (file_count, added, removed) = data.totals();
             let first = data.comments.first();
+            let [critical, high, medium, low] = data.counts();
             let error = if *state == Reviewed::Failed {
                 truncate(i.detail.lines().next().unwrap_or_default().trim(), 400)
             } else {
@@ -2172,7 +2173,10 @@ fn item(provider: Provider, i: &Item) -> Value {
                 "files": file_count,
                 "added": added,
                 "removed": removed,
-                "severities": data.counts(),
+                "severities": [critical, high, medium, low],
+                "bugs": critical + high,
+                "risks": medium,
+                "notes": low,
                 "comments": data.comments.len(),
                 "firstTitle": first.map_or("", |f| f.title.as_str()),
                 "firstNote": first.map_or("", |f| f.note.as_str()),
@@ -2497,7 +2501,7 @@ fn clean_rel_path(raw: &str) -> Result<PathBuf, (u16, String)> {
     Ok(out)
 }
 
-fn is_secret_name(name: &str) -> bool {
+pub(crate) fn is_secret_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     if lower == ".git"
         || lower.starts_with(".env")
@@ -7869,6 +7873,7 @@ mod tests {
         assert_eq!(card["review"]["added"], json!(1));
         assert_eq!(card["review"]["removed"], json!(1));
         assert_eq!(card["review"]["severities"], json!([0, 1, 0, 0]));
+        assert_eq!([&card["review"]["bugs"], &card["review"]["risks"], &card["review"]["notes"]], [&json!(1), &json!(0), &json!(0)]);
 
         assert_eq!(r.request("GET", &format!("/api/threads/{}/review/missing", r.id), &look, "").0, 404);
 

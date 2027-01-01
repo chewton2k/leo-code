@@ -209,7 +209,7 @@ pub(super) fn summary_card(ui: &mut Ui, view: &SummaryView<'_>) {
             _ => "",
         };
         if !body.is_empty() {
-            ui.add(egui::Label::new(styled(body, 13.0, p().muted, p().text)).selectable(true).wrap());
+            ui.add(egui::Label::new(styled(body, 13.0, p().muted, false)).selectable(true).wrap());
         }
         if view.state == Reviewed::Running && view.running {
             for file in view.files {
@@ -323,7 +323,7 @@ fn finding_card(ui: &mut Ui, id: egui::Id, item: &CommentItem<'_>, only: bool, a
         ui.spacing_mut().item_spacing.y = 6.0;
         let (title, note) = if finding.title.is_empty() { (finding.note.as_str(), "") } else { (finding.title.as_str(), finding.note.as_str()) };
         let mut head = egui::text::LayoutJob::default();
-        head.append(&title.replace('`', ""), 0.0, egui::TextFormat::simple(strong(13.0), p().text));
+        head.append(title, 0.0, egui::TextFormat::simple(strong(13.0), p().text));
         head.append(finding.severity.label(), 8.0, egui::TextFormat::simple(medium(12.0), ink));
         if let Some((word, _)) = &item.status {
             head.append(word, 8.0, egui::TextFormat::simple(medium(12.0), p().faint));
@@ -348,7 +348,7 @@ fn finding_card(ui: &mut Ui, id: egui::Id, item: &CommentItem<'_>, only: bool, a
             place(ui, finding, actions);
         }
         if !note.is_empty() {
-            ui.add(egui::Label::new(styled(note, 13.0, p().muted, p().text)).selectable(true).wrap());
+            ui.add(egui::Label::new(styled(note, 13.0, p().muted, false)).selectable(true).wrap());
         }
         if let Some(suggestion) = finding.suggestion.as_deref().filter(|s| !s.is_empty()) {
             let before = if finding.new_side { finding.text.as_str() } else { "" };

@@ -29,6 +29,7 @@ pub struct FileChange {
     pub seen: String,
     pub hunks: Vec<Vec<u8>>,
     pub note: Option<&'static str>,
+    pub header: Vec<String>,
 }
 
 #[derive(Default)]
@@ -264,6 +265,7 @@ pub fn changes(cwd: &str) -> Result<Vec<FileChange>, String> {
             f.removed = d.removed;
             f.lines = d.lines;
             f.nums = d.nums;
+            f.header = d.header;
         } else if f.status == 'A' || f.status == '?' {
             preview_new(cwd, f);
         }
@@ -374,6 +376,10 @@ pub fn parse_diff(s: &str) -> Vec<FileChange> {
             if let Some(path) = patch_path(path, prefix) {
                 f.path = path;
             }
+            continue;
+        }
+        if !in_hunk && ["new file mode ", "deleted file mode ", "old mode ", "new mode ", "rename from ", "copy from ", "Binary files ", "GIT binary patch"].iter().any(|s| line.starts_with(s)) {
+            f.header.push(line.to_string());
             continue;
         }
         if line.starts_with("@@") {

@@ -1620,9 +1620,11 @@ impl Detail {
         self.comments(ui, app, target, pull, state);
         section_end(ui);
         section_head(ui, icon::SPARKLE, "Agent answers", 0, |ui| audience(ui, icon::LOCK_SIMPLE, "Only you"));
-        for (index, answer) in state.answers.iter().enumerate() {
+        let newest = state.answers.iter().rposition(|a| a.action == Action::Review);
+        let replaced = |index: usize, a: &Answer| a.action == Action::Review && a.head != pull.pr.head && Some(index) != newest;
+        for (at, (index, answer)) in state.answers.iter().enumerate().filter(|(n, a)| !replaced(*n, a)).enumerate() {
             ui.push_id(index, |ui| {
-                if index > 0 {
+                if at > 0 {
                     ui.separator();
                     ui.add_space(14.0);
                 }
@@ -2107,7 +2109,7 @@ impl Detail {
                             ui.label(RichText::new(word).font(medium(12.0)).color(p().faint));
                         }
                     });
-                    ui.add(egui::Label::new(answer::styled(&github::clean_text(&issue.comment, 2000), 14.0, p().text, p().text)).wrap());
+                    ui.add(egui::Label::new(answer::styled(&github::clean_text(&issue.comment, 2000), 14.0, p().text, false)).wrap());
                     if ui.add(egui::Button::new(RichText::new("Ask about it").size(12.0).color(p().link)).frame(false)).clicked() {
                         self.finding = Some((answer_idx, issue_idx));
                         self.question = format!("How would I fix finding {} on line {}?", issue_idx + 1, issue.line);
@@ -2526,7 +2528,7 @@ fn fixed_findings_card(ui: &mut Ui, id: egui::Id, fixed: &[helper::FixedIssue], 
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 2.0;
             for item in fixed {
-                ui.add(egui::Label::new(answer::styled(&github::clean_text(&item.comment, 2000), 13.0, p().muted, p().text)).wrap());
+                ui.add(egui::Label::new(answer::styled(&github::clean_text(&item.comment, 2000), 13.0, p().muted, false)).wrap());
                 ui.add(egui::Label::new(RichText::new(format!("{}:{}", item.file, item.line)).font(mono(12.0)).color(p().faint)).wrap());
                 ui.add_space(8.0);
             }
@@ -3267,6 +3269,10 @@ mod tests {
         }
         let stale = draw(&mut app, &mut browser, 320.0);
         assert!(stale.contains("New commits pushed") && stale.contains("Outdated") && stale.contains("Re-review"), "{stale}");
+
+        session.lock().unwrap().answers.push(Arc::new(Answer { action: Action::Review, by: Provider::Codex, head: "abc".into(), cut: false, question: String::new(), text: String::new(), issues: vec![], skipped: 0, repeat: true, fixed: vec![] }));
+        let newer = draw(&mut app, &mut browser, 320.0);
+        assert!(newer.contains("No issues found") && !newer.contains("Outdated") && !newer.contains("Re-review"), "{newer}");
     }
 
     #[test]

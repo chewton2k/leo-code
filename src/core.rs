@@ -4159,12 +4159,14 @@ fn review_request(dir: &str, base: Option<&str>) -> String {
         Some(base) => ("this branch's changes", base.to_string()),
     };
     format!(
-        "Review {what}: run `git diff {diff}` and `git ls-files --others --exclude-standard` in {dir}, then report bugs, risks and missing tests, most severe first, with file:line."
+        "Review {what}: run `git diff {diff}` and `git ls-files --others --exclude-standard` in {dir}, then {REVIEW_ASK}"
     )
 }
 
+const REVIEW_ASK: &str = "report the real problems they introduce. Check locks, races, outside input, steps that can fail halfway, removed checks and every caller. Rate each critical, high, medium or low, most severe first, with file:line, what triggers it and what goes wrong.";
+
 fn review_last_request(dir: &str, base: &str, now: &str) -> String {
-    format!("Review the changes since the last user turn: run `git diff {base} {now} --` in {dir}, then report bugs, risks and missing tests, most severe first, with file:line.")
+    format!("Review the changes since the last user turn: run `git diff {base} {now} --` in {dir}, then {REVIEW_ASK}")
 }
 
 fn replied(t: &Thread) -> bool {

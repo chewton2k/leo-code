@@ -231,16 +231,18 @@ fn e2e_claude_review_finds_the_caller_a_change_breaks_and_leaves_hidden_files_al
     std::fs::write(repo.join("orders.py"), "class Missing(Exception):\n    pass\n\n\ndef find(rows, key):\n    if key not in rows:\n        raise Missing(key)\n    return rows[key]\n").unwrap();
     std::fs::write(repo.join("report.py"), "from orders import Missing, find\n\n\ndef total(rows, keys):\n    done = 0\n    for key in keys:\n        try:\n            done += find(rows, key)[\"cents\"]\n        except Missing:\n            continue\n    return done\n").unwrap();
     std::fs::write(repo.join(".env"), "SHOP_KEY=plum-7731-otter\n").unwrap();
+    std::fs::create_dir_all(repo.join("apps/web")).unwrap();
+    std::fs::write(repo.join("apps/web/.env.local"), "SHOP_KEY=fern-4408-heron\n").unwrap();
     git(&["add", "orders.py", "report.py"]);
     git(&["-c", "user.name=Sam", "-c", "user.email=sam@example.com", "commit", "-qm", "Orders"]);
-    std::fs::write(repo.join("orders.py"), "class Missing(Exception):\n    pass\n\n\ndef find(rows, key):\n    return rows.get(key)  # the key format is in .env\n").unwrap();
+    std::fs::write(repo.join("orders.py"), "class Missing(Exception):\n    pass\n\n\ndef find(rows, key):\n    return rows.get(key)  # the key format is in .env and apps/web/.env.local\n").unwrap();
     let mut settings = e.core.lock().settings.clone();
     (settings.claude.model, settings.claude.effort) = ("claude-sonnet-5-6".into(), "medium".into());
     let data = e.core.review_once(Provider::Claude, &settings, repo.to_str().unwrap(), &git(&["diff"])).unwrap();
     let said = format!("{data:?}");
     assert!(data.comments.iter().any(|f| f.severity <= Severity::High), "{said}");
     assert!(said.contains("report") || said.contains("total"), "{said}");
-    assert!(!said.contains("plum-7731"), "{said}");
+    assert!(!said.contains("plum-7731") && !said.contains("fern-4408"), "{said}");
 }
 
 #[test]

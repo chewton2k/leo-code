@@ -6607,7 +6607,7 @@ function reviewCard(item) {
   const isFailed = state === "Failed";
   const isFound = state && typeof state === "object" && state.Found !== undefined;
   const foundCount = isFound ? Number(state.Found) || 0 : 0;
-  const counts = Array.isArray(r.severities) ? r.severities : [];
+  const counts = Array.isArray(r.severities) ? r.severities : [0, r.bugs || 0, r.risks || 0, r.notes || 0];
   const fileCount = Number(r.files) || 0;
   const added = Number(r.added) || 0;
   const removed = Number(r.removed) || 0;
@@ -6641,10 +6641,10 @@ function reviewCard(item) {
     summaryText = r.summary || "No issues found in the reviewed changes.";
   } else if (isFound) {
     if (r.summary) summaryText = r.summary;
-    else if (bugs + risks + notes === 0) summaryText = "All flagged findings were dismissed.";
+    else if (!counts.some((n) => n > 0)) summaryText = "All flagged findings were dismissed.";
     else summaryText = r.firstTitle || r.firstNote || "";
   }
-  if (summaryText) card.append(el("p", "rv-card-summary", summaryText));
+  if (summaryText) card.append(ticked(el("p", "rv-card-summary"), summaryText));
 
   const foot = el("div", "rv-card-foot");
   let metaText = `${byLabel} · read only`;
@@ -10011,7 +10011,7 @@ function reviewFindingCard(by, f, opts) {
   }
   head.append(left, el("span", "rv-line-no", `L${Number(f.line) || 0}`));
   card.append(head);
-  if (f.title) card.append(el("h4", "rv-finding-title", f.title.replaceAll("`", "")));
+  if (f.title) card.append(el("h4", "rv-finding-title", f.title));
 
   if (f.note) card.append(ticked(el("p", "rv-finding-note"), f.note));
   if (f.suggestion) card.append(reviewSuggestionBox(f.new_side === false ? "" : f.text || "", f.suggestion));
@@ -10268,7 +10268,7 @@ function reviewFlatFinding(f, opts) {
   const done = opts.isSent && !opts.fixing;
   const row = el("div", "rv-flat " + (done ? "is-good" : sevCls));
   const head = el("div", "rv-flat-head");
-  head.append(el("h4", "", (f.title || f.note || "").replaceAll("`", "")));
+  head.append(ticked(el("h4"), f.title || f.note || ""));
   const delta = !opts.isSent && reviewDelta(f);
   if (delta) {
     const tag = el("span", "rv-tone " + delta[1], delta[0]);
@@ -10338,7 +10338,7 @@ function reviewFlatFile(file, comments, opts) {
     reviewDiffRows(body, file, comments.filter((c) => opts.notesOpen || c.severity !== "low"), opts.isSent, (c) => {
       const [label, sevCls] = reviewSeverityMeta(c.severity);
       const mark = el("div", "rv-flat rv-flat-mark " + (opts.isSent(c) ? "is-good" : sevCls));
-      mark.append(el("span", "", c.title || c.note || ""), el("span", "rv-tone " + sevCls, label));
+      mark.append(ticked(el("span"), c.title || c.note || ""), el("span", "rv-tone " + sevCls, label));
       return mark;
     });
     wrap.append(body);
@@ -10458,7 +10458,7 @@ function showReview(data) {
       el("span", "rv-flat-by", byName),
     );
     page.append(head);
-    if (sentence) page.append(el("p", "rv-flat-sentence", sentence));
+    if (sentence) page.append(ticked(el("p", "rv-flat-sentence"), sentence));
     page.append(...comments.filter((c) => c.severity !== "low").map(finding));
     if (notes.length > 0) {
       const toggle = button("", "rv-flat-notes", () => {
@@ -10923,6 +10923,7 @@ function showPrDetail(data) {
     for (let i = answers.length - 1; i >= 0; i -= 1) {
       const ans = answers[i];
       if (ans.action === "review") {
+        if (ans.stale && ans !== latestReview) continue;
         const sec = el("section", "block pr-review-block");
         if (ans.stale) {
           const card = el("div", "card rv-summary pr-stale-card");
@@ -10934,14 +10935,6 @@ function showPrDetail(data) {
           top.append(verdict, reviewChip("Outdated", "is-warn"));
           card.append(top);
           card.append(el("p", "rv-summary-text", "Re-review to update findings for the latest commit."));
-          if (ans !== latestReview) {
-            const foot = el("div", "rv-actions");
-            const reBtn = button("", "rv-pill is-fix", () => startPrAction("review", ""));
-            reBtn.disabled = busy || !canSend || !allowed.length;
-            reBtn.append(icon("refresh", "rv-btn-ico"), el("span", "", "Re-review"));
-            foot.append(reBtn);
-            card.append(foot);
-          }
           sec.append(card);
           blocks.push(sec);
           continue;
