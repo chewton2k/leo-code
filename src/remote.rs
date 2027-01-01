@@ -1598,6 +1598,7 @@ fn summary(state: &State, t: &Thread) -> Value {
         "keepWorkingAt": keep_working_eligible(state, t).then(|| t.harness.until.as_ref().map(|u| u.at)).flatten(),
     });
     row["options"] = json!(state.picks_for(t));
+    row["refused"] = json!(state.refused(t));
     row
 }
 
@@ -9520,6 +9521,26 @@ mod tests {
         assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert!(read("&head=head2").ends_with("/job/2"), "the first commit's run came back");
         assert!(read("&link=https%3A%2F%2Fgithub.com%2Forg%2Frepo%2Factions%2Fruns%2F3%2Fjob%2F3").ends_with("/job/3"), "the run before a rerun came back");
+    }
+
+    #[test]
+    fn the_phone_keeps_a_codex_choice_before_any_model_is_listed_and_hides_what_a_thread_refuses() {
+        let page = r#"
+            const newChoices = new Map([["p", { provider: "codex", model: "default", effort: "low" }]]);
+            const codex = { id: "codex", models: [], efforts: [] };
+            const claude = { id: "claude", models: [{ id: "opus" }], efforts: [] };
+            const currentCatalog = () => ({ defaultProvider: "claude", defaultModel: "opus", providers: [claude, codex] });
+            const isRemoteMac = () => false, activeMac = () => "", forModel = (prov) => prov;
+            const offeredOptions = () => [{ id: "speed" }, { id: "ultracode" }];
+            const view = { name: "thread" }, activeThread = { model: "gpt", refused: ["ultracode"] };
+        "#;
+        let check = r#"
+            const kept = defaultChoiceFor("p").provider === "codex";
+            codex.models = [{ id: "gpt" }];
+            const gone = defaultChoiceFor("p").provider === "claude";
+            kept && gone && optionsInView({ provider: "claude", model: "opus" }).map((o) => o.id).join() === "speed"
+        "#;
+        assert!(page_says(format!("{page}{}{}{check}", page_part("function defaultChoiceFor("), page_part("function optionsInView("))));
     }
 
     #[test]

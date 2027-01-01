@@ -84,12 +84,15 @@ pub fn claude(model: &str) -> Vec<Extra> {
     extras
 }
 
+fn refused(t: &Thread) -> Vec<&'static str> {
+    let foreign = t.fixing() || t.on_fork();
+    let alone = foreign || t.walled || t.leads_only_through_leo();
+    [(ULTRACODE, alone), (CYBER, foreign)].into_iter().filter(|(_, no)| *no).map(|(id, _)| id).collect()
+}
+
 fn allowed(t: &Thread, mut extras: Vec<Extra>) -> Vec<Extra> {
-    extras.retain(|extra| match extra.id.as_str() {
-        ULTRACODE => !t.leads_only_through_leo() && !t.walled && !t.fixing() && !t.on_fork(),
-        CYBER => !t.fixing() && !t.on_fork(),
-        _ => true,
-    });
+    let refused = refused(t);
+    extras.retain(|extra| !refused.contains(&extra.id.as_str()));
     extras
 }
 
@@ -114,11 +117,12 @@ impl State {
     }
 
     pub fn extras_with(&self, t: &Thread, provider: Provider, model: &str) -> Vec<Extra> {
-        let mut extras = allowed(t, self.offer(provider, model).extras);
-        if crate::core::from_fork(self, &t.id) {
-            extras.retain(|extra| !matches!(extra.id.as_str(), ULTRACODE | CYBER));
-        }
-        extras
+        let refused = self.refused(t);
+        self.offer(provider, model).extras.into_iter().filter(|extra| !refused.contains(&extra.id.as_str())).collect()
+    }
+
+    pub fn refused(&self, t: &Thread) -> Vec<&'static str> {
+        if crate::core::from_fork(self, &t.id) { vec![ULTRACODE, CYBER] } else { refused(t) }
     }
 
     pub fn picks_for(&self, t: &Thread) -> Picks {

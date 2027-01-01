@@ -216,6 +216,7 @@ impl Edit {
     }
 
     pub fn masked(mut self) -> Edit {
+        self.reason = crate::remote::masked(&[], &self.reason);
         for file in &mut self.files {
             if crate::remote::is_secret_path(&file.path) {
                 file.lines.clear();
@@ -318,6 +319,8 @@ mod tests {
             {"path": "/p/a.js", "kind": {"type": "add"}, "diff": "let a = 1;\nlet k = 'ghp_abcdefghijklmnop';\n"},
         ]);
         let masked = Edit::of_changes(&changes, "/p").masked();
+        let told = Edit { reason: "needs ghp_abcdefghijklmnopqrstuvwxyz0123456789".into(), ..Edit::default() }.masked();
+        assert!(!told.reason.contains("ghp_"), "{}", told.reason);
         assert_eq!((masked.files[0].added, masked.files[0].lines.len(), masked.files[0].note.as_str()), (1, 0, crate::remote::HIDDEN));
         assert_eq!(masked.files[1].lines, ["+let a = 1;", "+[redacted: looks like a secret]"]);
         let sent = masked.saved();

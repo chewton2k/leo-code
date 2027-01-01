@@ -590,6 +590,9 @@ impl Core {
                     } else {
                         let (text, images) = t.queue_take(0);
                         let scheduled = t.harness.runs.iter().any(|r| r.phase == RunPhase::Waiting && r.prompt == text);
+                        if scheduled && t.options.remove(crate::options::ULTRACODE).is_some() {
+                            self.kill_agent(thread);
+                        }
                         let from_captain = text.starts_with(super::JOB_PREFIX);
                         let why = self.auto_apply(t, auto_next);
                         let start = self.start_request(t, (&main, note), text, images);
@@ -627,6 +630,7 @@ impl Core {
                     t.provider = next;
                     t.model = model;
                     t.effort = Some(effort);
+                    t.options.clear();
                     t.session = None;
                     let start = begin_turn_with(t, task, images);
                     self.log_turn_start(t, false);

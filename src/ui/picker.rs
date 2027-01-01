@@ -542,6 +542,7 @@ impl App {
         ui.separator();
         let mut picked: Option<(String, String)> = None;
         let mut level = None;
+        let unset = matches!(approve, Approve::Thread(id) if self.core.lock().thread(id).is_some_and(|t| t.effort.is_none()));
         let pinned = egui::Id::new("picker-pinned-options");
         let below: f32 = ui.data(|d| d.get_temp(pinned)).filter(|_| !offered.is_empty()).unwrap_or_default();
         egui::ScrollArea::vertical().id_salt("picker-levels").auto_shrink([false, true]).max_height((ui.available_height() - below).max(LEVEL_ROW)).show(ui, |ui| {
@@ -549,7 +550,7 @@ impl App {
             let area = ui.scope(|ui| {
                 for effort in &efforts {
                     let on = self.chosen(provider) && !ultra_on && self.effort == effort.id;
-                    if level_row(ui, effort, on, if effort.id == default { "Default" } else { "" }, None).clicked() && !on {
+                    if level_row(ui, effort, on, if effort.id == default { "Default" } else { "" }, None).clicked() && (!on || unset) {
                         level = Some(effort.id.clone());
                     }
                 }
@@ -598,6 +599,7 @@ impl App {
         if model == AUTO {
             return vec![];
         }
+        let foreign = matches!(approve, Approve::Draft | Approve::Second) && self.picked().is_some_and(|picked| picked.from.fork);
         let st = self.core.lock();
         let (extras, picks) = match approve {
             Approve::Draft => (st.offer(provider, model).extras, st.last_picks(model)),
@@ -614,7 +616,7 @@ impl App {
         };
         extras
             .into_iter()
-            .filter(|extra| extra.choices.len() != 1)
+            .filter(|extra| extra.choices.len() != 1 && !(foreign && matches!(extra.id.as_str(), options::ULTRACODE | options::CYBER)))
             .map(|extra| {
                 let value = extra.value(&picks);
                 (extra, value)
@@ -700,6 +702,9 @@ impl App {
             picks.insert(option, value);
             self.second_picks = Some((model, picks));
         } else {
+            if let Some((_, other, _)) = self.second.clone().filter(|_| approve == Approve::Draft) {
+                self.second_picks = Some((other.clone(), self.second_options(&other)));
+            }
             self.change_settings(|s| drop(s.model_options.entry(model).or_default().insert(option, value)));
         }
     }
@@ -984,6 +989,11 @@ mod tests {
         picker.app.core.edit(&id, |t| t.effort = None);
         picker.settle();
         picker.click("model-chip");
+        picker.click_at(picker.app.hot["picker-efforts"].left_top() + egui::vec2(20.0, LEVEL_ROW * 2.5 + ROW_GAP * 2.0));
+        assert_eq!(picker.app.core.lock().thread(&id).unwrap().effort.as_deref(), Some("high"), "High looked chosen but was never sent");
+        picker.app.core.edit(&id, |t| t.effort = None);
+        picker.settle();
+        picker.click("model-chip");
         picker.click("picker-ultracode");
         picker.click("model-chip");
         picker.click_at(picker.app.hot["picker-efforts"].left_top() + egui::vec2(20.0, LEVEL_ROW * 2.5 + ROW_GAP * 2.0));
@@ -999,6 +1009,16 @@ mod tests {
         let word = |picker: &Picker, side| picker.app.level_and_speed(side).0;
         assert_eq!((word(&picker, Approve::Draft).as_str(), word(&picker, Approve::Second).as_str()), ("High", "Ultracode"));
         assert!(picker.app.core.lock().last_picks(model).is_empty());
+        (picker.app.second, picker.app.second_picks) = (Some((Provider::Claude, model.into(), "low".into())), None);
+        picker.app.keep_picks(Approve::Draft, false, Some((options::ULTRACODE.into(), options::ON.into())));
+        assert_eq!(word(&picker, Approve::Draft), "Ultracode");
+        assert!(!options::ultracode(&picker.app.second_options(model)), "the second side was not asked to run it");
+        let from = |fork| crate::state::BranchFrom { name: "b".into(), pull: Some(7), fork, url: String::new(), ticket: String::new() };
+        let project = picker.app.project.clone().unwrap();
+        for (fork, offers) in [(false, 1), (true, 0)] {
+            picker.app.picked.insert(project.clone(), crate::github::Picked { title: String::new(), block: String::new(), from: from(fork), here: false });
+            assert_eq!(picker.app.offered(Approve::Draft, Provider::Claude, model).len(), offers, "fork: {fork}");
+        }
     }
 
     #[test]

@@ -446,8 +446,11 @@ impl Core {
         });
         if !queued {
             self.update(|st| unqueue_prompt(st, &Schedule { target: Some(thread.clone()), ..s.clone() }));
+            let now = self.lock().thread(&thread).filter(|t| !t.auto && crate::options::ultracode(&t.options)).map(|t| (t.provider, t.model.clone(), t.effort.clone()));
             if self.lock().thread(&thread).is_some_and(|t| retargets(t, &s)) {
                 self.set_plain_model(&thread, s.provider, &s.model, s.effort.as_deref());
+            } else if let Some((provider, model, effort)) = now {
+                self.set_plain_model(&thread, provider, &model, effort.as_deref());
             }
         }
         self.update(|st| {
@@ -1029,6 +1032,30 @@ mod tests {
         let st = core.lock();
         let t = st.thread(&id).unwrap();
         assert_eq!((t.resume_at, t.resume_text.as_deref()), (None, None));
+    }
+
+    #[test]
+    fn a_run_in_a_thread_set_to_ultracode_goes_without_it() {
+        for (provider, waits) in [(Provider::Claude, true), (Provider::Codex, false)] {
+            let dir = TestDir::new();
+            let (core, project) = setup(&dir);
+            let id = core.new_thread(&project, Provider::Claude, "claude-opus-5-6", None);
+            core.edit(&id, |t| t.options = [(crate::options::ULTRACODE.to_string(), crate::options::ON.to_string())].into());
+            let plan = Schedule { provider, ..schedule(&project, Cadence::Hours(1), Some(&id)) };
+            let slot = create(&core, plan, 1_800_000_000);
+            if waits {
+                core.edit(&id, |t| drop(crate::core::begin_turn(t, "mine".into())));
+            }
+            assert_eq!(core.fire_due(slot).is_empty(), waits);
+            if waits {
+                assert!(crate::options::ultracode(&core.lock().thread(&id).unwrap().options), "the person's own turn keeps it");
+                assert!(core.finish_turn(&id, 1, TurnEnd::Completed(None)).is_some());
+            }
+            let st = core.lock();
+            let t = st.thread(&id).unwrap();
+            assert!(t.busy() && t.provider == Provider::Claude);
+            assert!(!crate::options::ultracode(&st.picks_for(t)), "{provider:?}");
+        }
     }
 
     #[test]

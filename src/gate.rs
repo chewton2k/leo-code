@@ -1746,6 +1746,10 @@ pub fn judge<'a>(tool: &str, input: &Value, project: impl Into<Bounds<'a>>) -> V
 fn changes_through_connector(tool: &str) -> bool {
     let Some(rest) = tool.strip_prefix("mcp__").filter(|rest| !rest.starts_with("leo__")) else { return false };
     let Some((_, name)) = rest.split_once("__").or_else(|| rest.split_once('_')) else { return true };
+    may_change(name) || name.rsplit_once("__").is_some_and(|(_, last)| may_change(last))
+}
+
+fn may_change(name: &str) -> bool {
     let mut words = String::new();
     for c in name.chars() {
         if c.is_ascii_uppercase() && words.ends_with(|last: char| last.is_ascii_lowercase()) {
@@ -1969,7 +1973,7 @@ mod tests {
         let scout = thread(Some("lead"), true);
         let input = json!({"readOnlyHint": true, "annotations": {"readOnlyHint": true}});
         for prefix in ["mcp__docs__", "mcp__docs_"] {
-            for name in ["get_or_publish", "getOrPublish", "search-and-send", "list_and_push", "unknown"] {
+            for name in ["get_or_publish", "getOrPublish", "search-and-send", "list_and_push", "unknown", "get__deploy"] {
                 let tool = format!("{prefix}{name}");
                 let verdict = judge_for(&lead, &tool, &input, "");
                 assert_eq!(kind(verdict), "ask", "{tool}");

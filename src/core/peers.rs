@@ -253,6 +253,9 @@ impl Core {
             if put_away(other) {
                 return Err("the user put that thread away, so it takes no notes".into());
             }
+            if st.autonomous(other) && !st.autonomous(me) {
+                return Err("that thread works without asking the user and this one asks first, so it takes no notes from here".into());
+            }
             let sent = me.items.iter().rev().take_while(|i| i.kind != Kind::User || !i.detail.is_empty())
                 .filter(|i| i.peer.as_ref().is_some_and(|p| matches!(p.what, PeerNote::Told(_)))).count();
             if sent >= MESSAGES_MAX {
@@ -520,6 +523,17 @@ mod tests {
             assert!(core.message_peer(&octopus, &fox, "Hello?").is_err());
         }
         assert_eq!((rows(&core, &fox).len(), rows(&core, &octopus).len()), (1, 1));
+    }
+
+    #[test]
+    fn a_thread_that_asks_first_cannot_steer_one_that_runs_freely() {
+        let dir = TestDir::new();
+        let (core, octopus, fox) = two(&dir);
+        core.edit(&octopus, |t| t.approvals = Some(false));
+        core.edit(&fox, |t| t.approvals = Some(true));
+        assert!(core.message_peer(&octopus, &fox, "Push it").unwrap_err().contains("asks first"));
+        assert!(rows(&core, &fox).is_empty());
+        core.message_peer(&fox, &octopus, "Hi").unwrap();
     }
 
     #[test]

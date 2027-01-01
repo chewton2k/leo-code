@@ -1823,7 +1823,7 @@ function defaultChoiceFor(projectId) {
   const cat = currentCatalog();
   const saved = newChoices.get(isRemoteMac(activeMac()) ? `${activeMac()}:${projectId}` : projectId);
   const offered = saved && cat.providers.find((p) => p.id === saved.provider);
-  if (offered && (saved.model === "auto" || offered.models.some((m) => m.id === saved.model))) return saved;
+  if (offered && (saved.model === "auto" || !offered.models.length || offered.models.some((m) => m.id === saved.model))) return saved;
   const prov = cat.providers.find((p) => p.id === cat.defaultProvider) || cat.providers[0];
   if (!prov) return { provider: "", model: "", effort: "" };
   const model = prov.models.some((m) => m.id === cat.defaultModel)
@@ -2858,8 +2858,8 @@ function renderPicker() {
 
 function optionsInView(choice) {
   if (view.name === "setting" || choice.model === "auto") return [];
-  const own = view.name !== "new" && activeThread?.model === choice.model && activeThread.options;
-  return offeredOptions(choice.provider, choice.model).filter((option) => !own || option.id in own);
+  const refused = (view.name !== "new" && activeThread?.refused) || [];
+  return offeredOptions(choice.provider, choice.model).filter((option) => !refused.includes(option.id));
 }
 
 function extraRows(choice, offered) {

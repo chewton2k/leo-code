@@ -1656,7 +1656,7 @@ impl Detail {
                     ui.separator();
                     ui.add_space(14.0);
                 }
-                if state.running.is_none() && index + 1 == state.answers.len() && std::mem::take(&mut self.watching) {
+                if state.running.is_none() && state.error.is_none() && index + 1 == state.answers.len() && std::mem::take(&mut self.watching) {
                     ui.scroll_to_cursor(Some(Align::TOP));
                 }
                 let made = state.made.get(&index).map_or_else(

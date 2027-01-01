@@ -459,11 +459,10 @@ fn open(core: &Arc<Core>, id: &str, number: u64) -> Result<Option<Session>, Stri
         if cwd.is_empty() {
             return Err("project is gone".into());
         }
-        let mut t = t.summary();
-        st.fit_run_effort(&mut t);
-        (t, cwd)
+        (t.summary(), cwd)
     };
     let srv = ensure(core, true)?;
+    core.lock().fit_run_effort(&mut t);
     if !core.lock().thread(id).is_some_and(|t| t.active_turn(number)) {
         return Ok(None);
     }
@@ -2273,6 +2272,40 @@ mod tests {
             assert_eq!((st.fit_effort(Provider::Codex, "top-astra", "ultra").as_str(), st.fit_effort(Provider::Codex, "top-astra", "low").as_str()), ("medium", "low"));
             assert!(st.efforts(Provider::Codex, "old").is_empty(), "a model that lists no levels shows none");
             assert_eq!(st.fit_effort(Provider::Codex, "unlisted", "none"), "high");
+        });
+    }
+
+    #[test]
+    fn the_first_turn_waits_for_the_model_list_to_fit_its_level() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        core.edit(&id, |t| {
+            (t.model, t.effort, t.session) = ("top-astra".into(), Some("ultra".into()), Some("s".into()));
+            (t.turn, t.status) = (1, Status::Running);
+        });
+        let (srv, reader) = fake_server();
+        *core.codex.lock().unwrap() = Some(srv.clone());
+        let plan = {
+            let st = core.lock();
+            st.wall_plan(st.thread(&id).unwrap(), core.store.dir())
+        };
+        let walls = plan.find();
+        srv.loaded.lock().unwrap().insert("s".into(), (walls, core.reach(&id), false, crate::tools::given(&core, &id)));
+        let weak = Arc::downgrade(&srv);
+        std::thread::scope(|scope| {
+            let replies = scope.spawn(|| {
+                BufReader::new(reader).lines().for_each(|line| {
+                    let req: Value = serde_json::from_str(&line.unwrap()).unwrap();
+                    assert_eq!(req["method"], "model/list");
+                    let models = json!({"data": [{"id": "top-astra", "supportedReasoningEfforts": [{"reasoningEffort": "low"}, {"reasoningEffort": "medium"}]}]});
+                    dispatch(&core, &weak.upgrade().unwrap(), &json!({"id": req["id"], "result": models}));
+                });
+            });
+            let opened = open(&core, &id, 1).map(|session| session.unwrap().1.effort);
+            core.codex.lock().unwrap().take();
+            drop(srv);
+            replies.join().unwrap();
+            assert_eq!(opened.unwrap().as_deref(), Some("medium"));
         });
     }
 

@@ -2466,9 +2466,8 @@ impl Core {
             }
             let resend = (t.status == Status::Failed).then(|| unfinished_request(t)).flatten();
             move_to(t, provider, model, effort, resend.as_ref().map(|(text, _)| text.as_str()));
-            if let Some(picks) = picks {
-                (t.auto, t.options) = (false, picks);
-            }
+            t.auto &= picks.is_none();
+            t.options = picks.unwrap_or_default();
             if let Some(left) = &mut t.left {
                 let notice = Item::new(Kind::Notice, format!("{CONTINUING}{name}"));
                 left.notice = Some(notice.id.clone());
@@ -6774,10 +6773,12 @@ pub(crate) mod tests {
             st.settings.provider_order = vec![Provider::Claude, Provider::Agy, Provider::Codex];
             let t = st.thread_mut(&lead).unwrap();
             t.provider = Provider::Claude;
-            t.model = "claude-opus-5-6".into();
+            t.model = "claude-opus-5-5".into();
+            t.options = Picks::from([(crate::options::SPEED.into(), crate::options::FAST.into())]);
             begin_turn(t, "ship it".into());
         });
         assert_eq!(core.finish_turn(&lead, 1, TurnEnd::Failed("Usage limit reached".into())).unwrap().0, Provider::Agy);
+        assert!(core.lock().thread(&lead).unwrap().options.is_empty(), "Fast was chosen for Claude only");
         assert_eq!(core.lock().thread(&lead).unwrap().provider, Provider::Agy);
         assert_eq!(core.finish_turn(&lead, 2, TurnEnd::Failed("Usage limit reached".into())).unwrap().0, Provider::Codex);
         assert_eq!(core.lock().thread(&lead).unwrap().provider, Provider::Codex);
@@ -7841,6 +7842,9 @@ pub(crate) mod tests {
         assert_eq!((t.provider, t.model.as_str(), t.effort.as_deref(), t.session.clone()), (Provider::Claude, "claude-sonnet-5-6", Some("medium"), None));
         assert_eq!((t.auto, &t.options), (false, &picks), "the message sent again already runs with what was picked");
         assert_eq!(t.items.last().unwrap().text, "Continuing with Claude");
+        drop(st);
+        core.apply_switch(&id, Provider::Codex, "default", None, None).unwrap();
+        assert!(core.lock().thread(&id).unwrap().options.is_empty(), "options belong to the model they were picked for");
     }
 
     #[test]
