@@ -1303,7 +1303,7 @@ pub fn free_name(repo: &str, name: &str, prefix: &str, spare: &str) -> String {
 }
 
 /// The remote that reads from (`(fetch)`) or pushes to (`(push)`) the repository behind a pull request link.
-fn remote_of(repo: &str, pull: &str, way: &str) -> Result<String, String> {
+pub(crate) fn remote_of(repo: &str, pull: &str, way: &str) -> Result<String, String> {
     let wanted = crate::github::repo_of(pull).ok_or("unreadable pull request link")?;
     let remotes = git_timed(repo, &["remote", "-v"], READ_TIMEOUT)?;
     let listed: Vec<_> = remotes.lines().filter_map(|l| {
@@ -1689,12 +1689,6 @@ pub fn catch_up(repo: &str, dir: &str, pr: &Pr) -> Result<(), String> {
 
 /// The command that pushes `made`, a commit from `commit_fix`, for the person to run.
 /// It runs no hooks: the project can keep them in a folder the fix could have written.
-pub fn push_command(repo: &str, pr: &Pr, made: &str) -> Result<String, String> {
-    let remote = remote_of(repo, &pr.url, "(push)")?;
-    let [repo, remote, what] = [repo, &remote, &format!("{made}:refs/heads/{}", pr.branch)].map(crate::compact::quote);
-    Ok(format!("git -C {repo} -c core.hooksPath=/dev/null push --recurse-submodules=no {remote} {what}"))
-}
-
 /// A project can keep its hooks in a tracked folder, and then a pull request brings its own.
 const NO_HOOKS: &str = "core.hooksPath=/dev/null";
 

@@ -2344,13 +2344,14 @@ impl Core {
             return switched;
         }
         self.update(|st| {
+            let named = model_label(st, model);
             let Some(t) = st.thread_mut_if(thread, |t| !t.busy()) else { return false };
             if t.provider != provider {
                 return false;
             }
             (t.model, t.effort, t.context_window, t.auto) = (model.into(), effort.map(str::to_string), 0, false);
             if t.turn > 0 || !t.items.is_empty() {
-                t.items.push(Item::new(Kind::Notice, format!("Next turn uses {model} · {}", effort.unwrap_or("default effort"))));
+                t.items.push(Item::new(Kind::Notice, format!("Next turn uses {named} · {}", effort.map_or_else(|| "default effort".into(), effort_label))));
             }
             self.kill_agent(thread);
             self.save_thread(t);
