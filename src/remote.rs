@@ -2182,7 +2182,8 @@ fn item(provider: Provider, i: &Item) -> Value {
         }
         _ => None,
     };
-    let (text, detail) = if open { (i.text.clone(), i.detail.clone()) } else { (truncate(&crate::github::shown(&i.text), TEXT_CAP), truncate(&i.detail, DETAIL_CAP)) };
+    let live = !i.done && i.is_command() && i.running.is_some_and(|running| running.output);
+    let (text, detail) = if open { (i.text.clone(), i.detail.clone()) } else { (truncate(&crate::github::shown(&i.text), TEXT_CAP), if i.kind == Kind::Tool { tool_output(&i.detail, live) } else { truncate(&i.detail, DETAIL_CAP) }) };
     let detail = if questions.is_some() || opinion.is_some() || review.is_some() { String::new() } else { detail };
     json!({
         "id": i.id,
@@ -2192,6 +2193,8 @@ fn item(provider: Provider, i: &Item) -> Value {
         "diff": truncate(&i.diff, DETAIL_CAP),
         "dispatch": i.dispatch,
         "done": i.done,
+        "seconds": i.running.filter(|_| !i.done && i.is_command()).map(|running| running.since.elapsed().as_secs()),
+        "live": live,
         "attachments": i.attachments.len(),
         "failed": i.kind == Kind::Tool && i.failed(provider),
         "thread": child,
@@ -2208,6 +2211,22 @@ fn item(provider: Provider, i: &Item) -> Value {
         "waiting": open,
         "answer": answer,
     })
+}
+
+fn tool_output(raw: &str, live: bool) -> String {
+    let plain = crate::compact::strip_ansi(raw);
+    let lines: Vec<&str> = plain.lines().collect();
+    let key_tail = lines
+        .iter()
+        .position(|line| line.contains("-----END ") && line.contains("PRIVATE KEY-----"))
+        .filter(|end| !lines[..*end].iter().any(|line| line.contains("-----BEGIN ") && line.contains("PRIVATE KEY-----")))
+        .map_or(0, |end| end + 1);
+    let (shown, _) = redact_secret_lines(lines[key_tail..].to_vec());
+    let shown = shown.join("\n");
+    if live {
+        return shown[shown.ceil_char_boundary(shown.len().saturating_sub(DETAIL_CAP))..].to_string();
+    }
+    truncate(&if key_tail > 0 { format!("[redacted: looks like a secret]\n{shown}") } else { shown }, DETAIL_CAP)
 }
 
 fn recent(items: &[Item]) -> Vec<Item> {
@@ -6274,6 +6293,26 @@ mod tests {
         codex_ok.done = true;
         codex_ok.detail = "ok\nexit 0".into();
         assert_eq!(item(Provider::Codex, &codex_ok)["failed"], false);
+    }
+
+    #[test]
+    fn a_running_command_reaches_the_phone_with_its_time_and_no_secrets() {
+        let since = std::time::Instant::now().checked_sub(Duration::from_secs(5)).unwrap();
+        let mut run = Item::new(Kind::Tool, "$ npm start");
+        run.done = false;
+        run.running = Some(crate::state::Running { since, output: true });
+        let secret = "GITHUB_TOKEN=ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+        run.detail = format!("{}\n{secret}\nlistening", "x\n".repeat(DETAIL_CAP));
+        let sent = item(Provider::Codex, &run);
+        assert_eq!((sent["live"].as_bool(), sent["seconds"].as_u64()), (Some(true), Some(5)));
+        let detail = sent["detail"].as_str().unwrap();
+        assert!(detail.ends_with("[redacted: looks like a secret]\nlistening") && !detail.contains("ghp_") && detail.len() <= DETAIL_CAP, "{detail}");
+        run.detail = "c2VjcmV0IGtleSBieXRlcw\n-----END RSA PRIVATE KEY-----\nok".into();
+        assert_eq!(item(Provider::Codex, &run)["detail"], "[redacted: looks like a secret]\nok");
+        run.done = true;
+        let sent = item(Provider::Codex, &run);
+        assert_eq!((sent["live"].as_bool(), sent["seconds"].as_u64()), (Some(false), None));
+        assert!(!sent["detail"].as_str().unwrap().contains("c2Vj"));
     }
 
     #[test]

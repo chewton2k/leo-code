@@ -1785,6 +1785,7 @@ impl App {
         let anchor = flash.as_ref().filter(|(_, at)| now - at < FIND_FLASH).and_then(|(id, _)| shown.iter().position(|i| &i.id == id));
         let replies = last_replies(&t.items, t.busy());
         let newest = replies.first().copied();
+        let live = (t.status == Status::Running).then(|| t.items.iter().rev().find(|i| i.slow_secs().is_some()).map(|i| i.id.as_str())).flatten();
         for run in shown.chunk_by(|left, right| matches!((&left.kind, &right.kind), (Kind::Tool, Kind::Tool) | (Kind::Check { .. }, Kind::Review { .. })) || (flat(left) && flat(right))) {
             let item = run[0];
             checks::GoalSetup::observe(&mut goal, item);
@@ -2010,7 +2011,7 @@ impl App {
                     ui.spacing_mut().item_spacing.y = 4.0;
                     if run.len() < 3 {
                         for (k, item) in run.iter().enumerate() {
-                            self.tool_row(ui, t.provider, item, first + k < known, None);
+                            self.tool_row(ui, t.provider, item, first + k < known, None, live);
                         }
                     } else {
                         let key = format!("tools:{}", item.id);
@@ -2054,10 +2055,15 @@ impl App {
                                 ui.set_width(ui.available_width());
                                 ui.spacing_mut().item_spacing.y = 5.0;
                                 for (k, item) in run.iter().enumerate() {
-                                    self.tool_row(ui, t.provider, item, first + k < known, Some(verb_width));
+                                    self.tool_row(ui, t.provider, item, first + k < known, Some(verb_width), live);
                                 }
                             });
                         });
+                        if !open && openness <= 0.0 {
+                            for item in run.iter().filter(|i| live.is_some() && i.slow_secs().is_some()) {
+                                self.tool_row(ui, t.provider, item, true, None, live);
+                            }
+                        }
                     }
                 }
                 Kind::Thinking => {
@@ -2552,7 +2558,7 @@ impl App {
         }
     }
 
-    fn tool_row(&mut self, ui: &mut Ui, provider: Provider, item: &Item, old: bool, table_verb: Option<f32>) {
+    fn tool_row(&mut self, ui: &mut Ui, provider: Provider, item: &Item, old: bool, table_verb: Option<f32>, newest: Option<&str>) {
         let key = format!("tool:{}", item.id);
         let failed = item.failed(provider);
         let default_open = self.details || self.tools_open;
@@ -2573,8 +2579,9 @@ impl App {
         let arg_color = if is_edit && table_verb.is_some() && !failed { p().link } else if ink == p().muted { p().faint } else { ink };
         let arg_text = RichText::new(arg_str).font(mono(if table_verb.is_some() { 12.5 } else { 13.5 })).color(arg_color);
         let glyph = tool_icon(&item.text);
+        let time = newest.and(item.slow_secs()).map(elapsed);
         let resp = if let Some(verb_w) = table_verb {
-            let result = tool_result(provider, item);
+            let result = time.map(|time| (time, Some(p().running), false)).or_else(|| tool_result(provider, item));
             let show_result = result.is_some() && ui.available_width() > verb_w + 140.0;
             let row = ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
@@ -2605,7 +2612,11 @@ impl App {
             let caret = if open { icon::CARET_DOWN } else { icon::CARET_RIGHT };
             let lead = |part: RichText| part.atom_align(if open { egui::Align2::LEFT_TOP } else { egui::Align2::LEFT_CENTER });
             let button = egui::Button::new((lead(ico(caret).color(p().faint)), lead(ico(glyph).color(color)), lead(verb_text), arg_text.atom_shrink(true))).frame(false);
-            ui.add(if open { button.wrap() } else { button.truncate() })
+            let button = if open { button.wrap() } else { button.truncate() };
+            ui.add(match time {
+                Some(time) => running_time(ui, button, time, open),
+                None => button,
+            })
         };
         if glyph == icon::TERMINAL && ui.clip_rect().contains(resp.rect.center()) {
             self.hot.entry(if open { "command-open" } else { "command-closed" }).or_insert(resp.rect);
@@ -2638,7 +2649,16 @@ impl App {
                 }
             });
         }
-        if open && item.diff.is_empty() && output.is_empty() {
+        if !open && newest == Some(item.id.as_str()) && item.slow_secs().is_some() {
+            live_output(ui, item);
+        }
+        let silent = matches!(provider, Provider::Claude | Provider::Agy) && !item.done && item.is_command() && item.running.is_some_and(|running| !running.output);
+        if open && silent {
+            Frame::new().fill(p().code_bg).corner_radius(10).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.add(egui::Label::new(RichText::new(format!("{} sends output when the command finishes", provider.spoken())).color(p().muted)).wrap());
+            });
+        } else if open && item.diff.is_empty() && output.is_empty() {
             if ui.button("Copy tool call").clicked() {
                 ui.ctx().copy_text(item.text.clone());
             }
@@ -2903,7 +2923,7 @@ impl App {
                 blot(ui, 12.0, p().running);
             }
             let secs = start.elapsed().as_secs();
-            let mut parts = vec![step.clone(), if secs < 60 { format!("{secs}s") } else { format!("{}m {:02}s", secs / 60, secs % 60) }];
+            let mut parts = vec![step.clone(), elapsed(secs)];
             // What else the turn is waiting on, so a long quiet step never reads as a hang.
             let workers = {
                 let st = self.core.lock();
@@ -4226,6 +4246,52 @@ fn working_step(summary: &str) -> String {
     if argument.is_empty() { verb.into() } else { format!("{verb} {argument}") }
 }
 
+pub(super) fn elapsed(secs: u64) -> String {
+    if secs < 60 { format!("{secs}s") } else { format!("{}m {:02}s", secs / 60, secs % 60) }
+}
+
+pub(super) fn running_time<'a>(ui: &Ui, button: egui::Button<'a>, time: String, open: bool) -> egui::Button<'a> {
+    let align = if open { egui::Align2::RIGHT_TOP } else { egui::Align2::RIGHT_CENTER };
+    button.right_text(RichText::new(time).size(13.0).color(p().running).atom_align(align)).min_size(egui::vec2(ui.available_width(), 0.0))
+}
+
+const LIVE_LINES: usize = 3;
+const LIVE_LINE: f32 = 19.0;
+const LIVE_EVERY: f64 = 0.25;
+pub(super) const UNDER_ROW: f32 = 40.0;
+
+pub(super) fn live_output(ui: &mut Ui, item: &Item) {
+    if !item.running.is_some_and(|running| running.output) {
+        return;
+    }
+    let fresh = crate::compact::last_lines(&item.detail, LIVE_LINES);
+    if fresh.is_empty() {
+        return;
+    }
+    let id = ui.make_persistent_id(("live-output", &item.id));
+    let now = ui.input(|i| i.time);
+    let lines = match ui.data(|d| d.get_temp::<(f64, Vec<String>)>(id)) {
+        Some((at, shown)) if shown != fresh && now - at < LIVE_EVERY => {
+            ui.ctx().request_repaint_after(Duration::from_secs_f64(LIVE_EVERY - (now - at)));
+            shown
+        }
+        Some((_, shown)) if shown == fresh => shown,
+        _ => {
+            ui.data_mut(|d| d.insert_temp(id, (now, fresh.clone())));
+            fresh
+        }
+    };
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), LIVE_LINE * LIVE_LINES as f32 + 4.0), Sense::hover());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, lines.join("\n")));
+    for (row, line) in lines.iter().enumerate() {
+        let mut job = egui::text::LayoutJob::simple_singleline(line.clone(), code_mono(12.5), p().faint);
+        job.wrap = egui::text::TextWrapping::truncate_at_width((rect.width() - UNDER_ROW).max(0.0));
+        let galley = ui.painter().layout_job(job);
+        let top = rect.top() + 2.0 + LIVE_LINE * row as f32;
+        ui.painter().galley(egui::pos2(rect.left() + UNDER_ROW, top + (LIVE_LINE - galley.size().y) / 2.0), galley, p().faint);
+    }
+}
+
 /// One line for a folded run of tool rows, e.g. "Read 4 files, edited 2, ran 3 commands, 1 failed".
 pub(super) fn activity_summary(provider: Provider, run: &[&Item]) -> String {
     let (mut read, mut searched, mut edited, mut ran, mut other, mut failed) = (0, 0, 0, 0, 0, 0);
@@ -4877,7 +4943,7 @@ mod tests {
         app.details = true;
         let output = ctx.run_ui(egui::RawInput::default(), |ui| {
             ui.set_width(320.0);
-            app.tool_row(ui, thread.provider, &thread.items[0], true, None);
+            app.tool_row(ui, thread.provider, &thread.items[0], true, None, None);
         });
         assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
             egui::Shape::Text(t) if t.galley.text() == &command[2..] && !t.galley.elided
@@ -4995,6 +5061,43 @@ mod tests {
     }
 
     #[test]
+    fn a_slow_command_shows_its_time_and_last_lines_until_it_ends() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+        let project = app.core.open_project(&dir.0.to_string_lossy());
+        let id = app.core.new_thread(&project, Provider::Codex, "default", None);
+        let mut thread = app.core.lock().thread(&id).unwrap().clone();
+        thread.status = Status::Running;
+        let step = |secs: u64, output: bool| {
+            let mut item = Item::new(Kind::Tool, "$ npm run rank");
+            item.done = false;
+            let since = Instant::now().checked_sub(Duration::from_secs(secs)).unwrap();
+            item.running = Some(crate::state::Running { since, output });
+            item.detail = "one\ntwo\nthree\nfour\n".into();
+            item
+        };
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let mut shown = |thread: &Thread| {
+            let output = ctx.run_ui(Default::default(), |ui| app.transcript(ui, thread));
+            let texts = |needle: &str| output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == needle));
+            ["1m 12s", "one", "two", "three", "four"].map(texts)
+        };
+        thread.items = vec![step(72, true)];
+        assert_eq!(shown(&thread), [true, false, true, true, true]);
+        thread.items = vec![step(72, false)];
+        assert_eq!(shown(&thread), [true, false, false, false, false]);
+        thread.items = vec![step(0, true)];
+        assert_eq!(shown(&thread), [false; 5]);
+        thread.items = vec![Item::new(Kind::Tool, "Read a.rs"), Item::new(Kind::Tool, "Read b.rs"), step(72, true)];
+        assert_eq!(shown(&thread), [true, false, true, true, true], "shown under a folded group");
+        thread.items[2].done = true;
+        assert_eq!(shown(&thread), [false; 5]);
+    }
+
+    #[test]
     fn expanded_diff_reveals_lines_after_the_preview() {
         let dir = crate::core::tests::TestDir::new();
         let store = crate::store::Store::open(dir.0.clone());
@@ -5006,7 +5109,7 @@ mod tests {
         let ctx = egui::Context::default();
         crate::theme::install(&ctx);
         for expected in [false, true, false] {
-            let output = ctx.run_ui(Default::default(), |ui| app.tool_row(ui, Provider::Claude, &tool, true, None));
+            let output = ctx.run_ui(Default::default(), |ui| app.tool_row(ui, Provider::Claude, &tool, true, None, None));
             assert_eq!(output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "+last")), expected);
             app.toggle_expanded(&format!("tool-diff:{}", tool.id), true);
         }

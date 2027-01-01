@@ -2173,6 +2173,50 @@ pre code {
   text-overflow: ellipsis;
 }
 
+.tool-stack {
+  min-width: 0;
+}
+
+.tool-time {
+  flex: none;
+  color: var(--running);
+  font-variant-numeric: tabular-nums;
+}
+
+.tool-line.has-time {
+  display: flex;
+  gap: 8px;
+}
+
+.tool-now,
+.tool-live {
+  display: none;
+}
+
+.tool-stack.is-slow > .tool-now {
+  display: flex;
+  gap: 8px;
+}
+
+.tool-stack.is-slow > .tool-live {
+  display: block;
+  height: 57px;
+  margin: 2px 0 6px;
+  padding: 0 0 0 23px;
+  overflow: hidden;
+  background: none;
+  border: 0;
+  color: var(--faint);
+  font: 12px/19px var(--mono);
+  white-space: pre;
+  text-overflow: ellipsis;
+}
+
+.tool-stack > [data-open="true"] ~ .tool-now,
+.tool-stack > [data-open="true"] ~ .tool-live {
+  display: none;
+}
+
 .tool-item > summary {
   min-height: 34px;
   padding: 4px 2px;

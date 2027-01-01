@@ -3568,6 +3568,7 @@ impl Core {
         let mut target = None;
         let mut logged = None;
         let mut asked = None;
+        let mut allowed = None;
         self.edit(thread, |t| {
             if t.status != Status::WaitingApproval {
                 return;
@@ -3585,6 +3586,7 @@ impl Core {
                     *answer = Some(valid && allow);
                     logged = Some((if !valid { "expired" } else if allow { "user" } else { "deny" }, i.text.clone()));
                     if valid {
+                        allowed = allow.then(|| i.detail.clone());
                         target = Some((provider, turn, request.clone()));
                         if let Some(questions) = questions {
                             let answers = reply.unwrap_or_default();
@@ -3594,6 +3596,12 @@ impl Core {
                     } else {
                         t.items.push(Item::new(Kind::Notice, "Approval expired"));
                     }
+                }
+            }
+            if let Some(detail) = &allowed {
+                let asked_for = |i: &Item| i.is_command() && i.text.lines().next().and_then(|l| l.split_once(' ')).is_some_and(|(_, command)| !command.is_empty() && detail.contains(command));
+                if let Some(i) = t.items.iter_mut().rev().find(|i| !i.done && asked_for(i)) {
+                    i.running = crate::state::Running::now();
                 }
             }
             if !t.items.iter().any(|i| matches!(i.kind, Kind::Approval { answer: None, .. })) {

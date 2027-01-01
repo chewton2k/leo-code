@@ -6092,7 +6092,65 @@ function bindDisclosure(fold, head, key, body, startOpen, onCloseExtra) {
   });
 }
 
+const SLOW_COMMAND_MS = 2000;
+let liveSince = new Map();
+
+function noteLive(list) {
+  const next = new Map();
+  for (const item of list) {
+    if (item.since) next.set(item.id, item.since);
+    if (typeof item.seconds !== "number") continue;
+    const at = Date.now() - item.seconds * 1000;
+    const old = liveSince.get(item.id);
+    item.since = old !== undefined && Math.abs(at - old) < 3000 ? old : at;
+    next.set(item.id, item.since);
+    delete item.seconds;
+  }
+  liveSince = next;
+}
+
+function tickLive(root) {
+  for (const time of root.querySelectorAll("[data-since]")) {
+    const ms = Date.now() - Number(time.dataset.since);
+    if (ms < SLOW_COMMAND_MS) continue;
+    const s = Math.floor(ms / 1000);
+    time.textContent = s < 60 ? `${s}s` : `${Math.floor(s / 60)}m ${String(s % 60).padStart(2, "0")}s`;
+    time.closest(".tool-stack").classList.add("is-slow");
+  }
+}
+
+setInterval(() => tickLive(content), 1000);
+
+function liveTime(item) {
+  const time = el("span", "tool-time");
+  time.dataset.since = item.since;
+  return time;
+}
+
+function liveLines(item) {
+  const lines = (item.live ? item.detail : "").split("\n").map((line) => line.replace(/\r+$/, "").split("\r").pop()).filter((line) => line.trim());
+  return lines.length ? [el("pre", "tool-live", lines.slice(-3).join("\n"))] : [];
+}
+
+function liveStack(...children) {
+  const stack = el("div", "tool-stack");
+  stack.append(...children);
+  tickLive(stack);
+  return stack;
+}
+
 function toolNode(item, insideGroup) {
+  const node = toolFold(item, insideGroup);
+  if (!item.since || item.done) return node;
+  if (node.tagName === "DETAILS") node.querySelector("summary .tool-chevron").before(liveTime(item));
+  else {
+    node.classList.add("has-time");
+    node.replaceChildren(el("span", "tool-label", node.textContent), liveTime(item));
+  }
+  return liveStack(node, ...liveLines(item));
+}
+
+function toolFold(item, insideGroup) {
   const firstLine = (item.text || "").split("\n")[0];
   if (item.detail || item.diff) {
     const fold = el("details", item.failed ? "tool-item failed" : "tool-item");
@@ -6130,7 +6188,11 @@ function toolGroup(run) {
   const startOpen = unfolded.has(groupKey) || (look().tools === "open" && !foldedTools.has(groupKey));
   bindDisclosure(fold, head, groupKey, body, startOpen);
   fold.append(head, body);
-  return fold;
+  const now = run.findLast((item) => item.since && !item.done);
+  if (!now) return fold;
+  const row = el("div", "tool-line tool-now");
+  row.append(el("span", "tool-label", (now.text || "").split("\n")[0]), liveTime(now));
+  return liveStack(fold, row, ...liveLines(now));
 }
 
 const CHECK_STATES = {
@@ -9319,6 +9381,7 @@ function showThread(data) {
   updateComposerControls(false);
   if (pickerOpen) renderPicker();
   if (data.items) {
+    noteLive(data.items);
     items = data.items;
     ran = data.ran || [];
     rev = data.rev;

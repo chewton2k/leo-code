@@ -1498,12 +1498,16 @@ fn apply(core: &Arc<Core>, srv: &Server, id: &str, number: u64, ev: Ev) {
                 let mut i = Item::new(kind, text);
                 i.id = item_id;
                 i.done = false;
+                i.running = crate::state::Running::now();
                 t.items.push(i);
             }
         }),
         Ev::Output { id: item_id, text } => core.edit_turn(id, number, |t| {
             if let Some(i) = t.item_mut(&item_id).filter(|i| !i.done) {
                 i.detail.push_str(&text);
+                if let Some(running) = &mut i.running {
+                    running.output = true;
+                }
                 if let Some(mut cut) = i.detail.len().checked_sub(8192).filter(|c| *c > 0) {
                     while !i.detail.is_char_boundary(cut) {
                         cut += 1;
@@ -2904,6 +2908,7 @@ mod tests {
             let st = core.lock();
             let items = &st.thread(&id).unwrap().items;
             assert!(items[0].detail.len() <= 8192 && items[0].detail.ends_with("éétail"));
+            assert!(items[0].running.is_some_and(|running| running.output));
             assert_eq!((items[1].kind.clone(), items[1].text.as_str(), items[1].done), (Kind::Thinking, "Plan", false));
         }
         run(json!({"method": "item/completed", "params": {"item": {"type": "commandExecution", "id": "c1", "aggregatedOutput": "final", "exitCode": 0}}}));

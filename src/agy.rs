@@ -26,6 +26,7 @@ const QUIET: Duration = Duration::from_secs(3);
 const ABANDONED: Duration = Duration::from_secs(300);
 const REFUSAL_ROUNDS: u32 = 5;
 const COMMAND_LIMIT: Duration = Duration::from_secs(600);
+const SHOWN_EVERY: Duration = Duration::from_millis(250);
 const OUTPUT_KEPT: usize = 32 * 1024;
 const HOOK: &str = r#"{"leo":{"PreToolUse":[{"matcher":"*","hooks":[{"type":"command","command":"echo '{\"decision\":\"force_ask\",\"reason\":\"leo decides\"}'"}]}]}}"#;
 const GONE: &str = "Antigravity exited";
@@ -1162,13 +1163,16 @@ fn tool(core: &Arc<Core>, id: &str, p: &Arc<AgyProc>, turn: u64, u: &Value) {
         if t.item_mut(call).is_none() {
             let mut i = Item::new(Kind::Tool, "");
             i.id = call.to_string();
+            i.running = crate::state::Running::now();
             t.items.push(i);
         }
         let Some(i) = t.item_mut(call) else { return };
         i.done = done || failed;
         i.text = crate::claude::tool_summary(&shared, &fields);
         i.diff = crate::claude::edit_diff(&shared, &fields);
-        i.detail = if i.done && !result.is_empty() { truncate(&result, 8192) } else { truncate(&serde_json::to_string_pretty(&input).unwrap_or_default(), 8192) };
+        if i.done || !i.running.is_some_and(|running| running.output) {
+            i.detail = if i.done && !result.is_empty() { truncate(&result, 8192) } else { truncate(&serde_json::to_string_pretty(&input).unwrap_or_default(), 8192) };
+        }
         if i.done && wrong {
             i.detail = format!("[tool failed]\n{}", i.detail);
         }
@@ -1351,7 +1355,17 @@ fn grant(core: &Arc<Core>, id: &str, p: &Arc<AgyProc>, turn: u64, pending: Pendi
     let (core, id, p) = (core.clone(), id.to_string(), p.clone());
     std::thread::spawn(move || {
         let (Some(shell), Some(command)) = (&p.shell, &pending.command) else { return };
-        let (output, failed, ended) = run_command(&core, &p, shell, command);
+        let show = |output: String| {
+            core.edit_turn(&id, turn, |t| {
+                if let Some(i) = t.item_mut(&pending.tool).filter(|i| !i.done)
+                    && let Some(running) = &mut i.running
+                {
+                    running.output = true;
+                    i.detail = output;
+                }
+            });
+        };
+        let (output, failed, ended) = run_command(&core, &p, shell, command, show);
         if !ended {
             kill_group(p.pid);
             finish(&core, &id, &p, turn, Err("leo stopped Antigravity because a process its command left running would not end. Restart leo to end it".into()));
@@ -1378,7 +1392,7 @@ fn grant(core: &Arc<Core>, id: &str, p: &Arc<AgyProc>, turn: u64, pending: Pendi
     true
 }
 
-fn run_command(core: &Arc<Core>, p: &AgyProc, shell: &Shell, command: &str) -> (String, bool, bool) {
+fn run_command(core: &Arc<Core>, p: &AgyProc, shell: &Shell, command: &str, show: impl Fn(String)) -> (String, bool, bool) {
     let var = |name: &str| format!("{name}={}", std::env::var(name).unwrap_or_default());
     let mut args = vec!["-i".to_string(), format!("PATH={}", crate::env::login_path()), var("HOME"), var("USER"), var("LOGNAME"), var("LANG")];
     args.extend(["SHELL=/bin/zsh".into(), "TERM=dumb".into(), format!("TMPDIR={}", shell.temp.display())]);
@@ -1397,7 +1411,7 @@ fn run_command(core: &Arc<Core>, p: &AgyProc, shell: &Shell, command: &str) -> (
         live.commands.insert(pid);
         live.stopping
     };
-    let (kept, (ended, end)) = (Arc::new(Mutex::new((Vec::new(), false))), channel());
+    let (kept, (ended, end)) = (Arc::new(Mutex::new((Vec::new(), false, 0usize))), channel());
     if let Some(mut out) = child.stdout.take() {
         let kept = kept.clone();
         std::thread::spawn(move || {
@@ -1405,6 +1419,7 @@ fn run_command(core: &Arc<Core>, p: &AgyProc, shell: &Shell, command: &str) -> (
             while let Ok(n @ 1..) = out.read(&mut buf) {
                 let mut kept = kept.lock().unwrap_or_else(|e| e.into_inner());
                 kept.0.extend_from_slice(&buf[..n]);
+                kept.2 = kept.2.wrapping_add(n);
                 if kept.0.len() > OUTPUT_KEPT * 2 {
                     let extra = kept.0.len() - OUTPUT_KEPT;
                     kept.0.drain(..extra);
@@ -1415,8 +1430,23 @@ fn run_command(core: &Arc<Core>, p: &AgyProc, shell: &Shell, command: &str) -> (
         });
     }
     let deadline = Instant::now() + COMMAND_LIMIT;
+    let (mut shown, mut next) = (0, Instant::now() + SHOWN_EVERY);
     while !stopping && crate::core::exited_unreaped(pid) == Some(false) && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(30));
+        if Instant::now() < next {
+            continue;
+        }
+        next = Instant::now() + SHOWN_EVERY;
+        let tail = {
+            let kept = kept.lock().unwrap_or_else(|e| e.into_inner());
+            (kept.2 != shown).then(|| {
+                shown = kept.2;
+                kept.0[kept.0.len().saturating_sub(8192)..].to_vec()
+            })
+        };
+        if let Some(tail) = tail {
+            show(String::from_utf8_lossy(&tail).into_owned());
+        }
     }
     let late = !stopping && Instant::now() >= deadline;
     let code = kill_group_and_wait(&mut child);
@@ -1424,7 +1454,7 @@ fn run_command(core: &Arc<Core>, p: &AgyProc, shell: &Shell, command: &str) -> (
     p.live().commands.remove(&pid);
     core.update(|st| st.procs.retain(|(p, _)| *p != pid));
     let _ = end.recv_timeout(Duration::from_secs(1));
-    let (bytes, cut) = std::mem::take(&mut *kept.lock().unwrap_or_else(|e| e.into_inner()));
+    let (bytes, cut, _) = std::mem::take(&mut *kept.lock().unwrap_or_else(|e| e.into_inner()));
     let state = match code {
         _ if late => format!("Stopped after {} minutes.", COMMAND_LIMIT.as_secs() / 60),
         Some(code) => format!("Exit code {code}."),
@@ -2159,13 +2189,15 @@ next; text step-2 heard; end; next
     #[test]
     fn stop_ends_a_command_leo_runs_for_a_walled_thread() {
         let rig = Rig::new(r#"next
-ask a run_command '{"CommandLine":"touch began; sleep 30; touch after"}'
+tool a run_command '{"CommandLine":"x"}' in_progress
+ask a run_command '{"CommandLine":"echo step one; touch began; sleep 30; touch after"}'
 while read -r line; do case $line in *session/cancel*) break;; esac; done
 ok '{"stopReason":"cancelled"}'; next
 "#);
         rig.core.edit(&rig.id, |t| t.walled = true);
         rig.core.send(&rig.id, "go");
         assert!(soon(|| rig.own.join("began").exists()));
+        assert!(soon(|| rig.thread().items.iter().any(|i| i.id == "a" && !i.done && i.detail == "step one\n" && i.running.is_some_and(|r| r.output))));
         rig.core.stop(&rig.id);
         rig.until("stopped", |t| !t.busy());
         let p = rig.core.agy.lock().unwrap().get(&rig.id).cloned().unwrap();

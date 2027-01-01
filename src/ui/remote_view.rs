@@ -516,6 +516,9 @@ fn parse_item(v: &Value) -> Option<RemoteItem> {
         snapshot: None,
         diff,
         dispatch,
+        running: v["seconds"].as_u64().and_then(|secs| {
+            Some(crate::state::Running { since: Instant::now().checked_sub(Duration::from_secs(secs))?, output: v["live"] == true })
+        }),
     };
     Some(RemoteItem { item, failed, attachment_count, waiting, is_question, questions, child_thread })
 }
@@ -2936,7 +2939,17 @@ impl App {
             RichText::new(shown_arg).font(mono(13.5)).color(p().faint).atom_shrink(true),
         ))
         .frame(false);
-        let resp = ui.add(if is_open { button.wrap() } else { button.truncate() });
+        let button = if is_open { button.wrap() } else { button.truncate() };
+        let resp = ui.add(match item.slow_secs() {
+            Some(secs) => {
+                ui.ctx().request_repaint_after(Duration::from_secs(1));
+                thread::running_time(ui, button, thread::elapsed(secs), is_open)
+            }
+            None => button,
+        });
+        if !is_open && item.slow_secs().is_some() {
+            thread::live_output(ui, item);
+        }
         self.toggle_tool_default(&key, default_open, resp.clicked());
         resp.context_menu(|ui| {
             menu_list(ui);
