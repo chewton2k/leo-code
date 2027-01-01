@@ -69,6 +69,7 @@ pub(crate) use thread::code_fence;
 pub(crate) use thread::{JOB_CARD, even_pace_left, job_fix_prompt, job_helpers, job_verdict};
 mod toast;
 mod usage;
+mod visit;
 mod widgets;
 
 use agents::Overview;
@@ -263,6 +264,7 @@ pub struct App {
     expanded: HashSet<String>,
     tools_open: bool,
     tools_hidden: bool,
+    visit: visit::Visit,
     tool_toggles: HashMap<String, bool>,
     compact_sidebar: bool,
     slots: Vec<carry::Slot>,
@@ -549,6 +551,7 @@ impl App {
             expanded: HashSet::new(),
             tools_open: settings.tools_open,
             tools_hidden: settings.tools_hidden,
+            visit: Default::default(),
             tool_toggles: folds,
             md: Default::default(),
             project_icons: HashMap::new(),
@@ -1649,6 +1652,7 @@ impl eframe::App for App {
         self.open_clicked_notification(ctx);
         let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
         self.core.note_use(focused, ctx.input(|i| !i.events.is_empty()));
+        self.watch_visit(focused);
         self.diag.frame(ctx.input(|i| i.unstable_dt));
         let pending = self.watch_agents(focused);
         self.watch_remote_alerts(focused);
@@ -1880,6 +1884,7 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self) {
+        self.end_visit();
         self.stop_cloning();
         self.editor.flush_sync();
         self.save_editor_recovery();

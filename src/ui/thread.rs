@@ -44,6 +44,7 @@ const READING: &str = "thread-reading";
 const SCROLL_SHIFT: &str = "transcript-scroll-shift";
 /// Temp data: true from opening a thread until its first frame has settled.
 const SETTLING: &str = "transcript-settling";
+const OPEN_AT_LAST: &str = "transcript-open-at-last";
 const SCROLL_STUCK: &str = "transcript-stuck-to-end";
 /// Temp data: (item id, time) of the match to flash.
 const FIND_HIT: &str = "thread-find-hit";
@@ -448,6 +449,7 @@ impl App {
         if self.thread.is_some() {
             self.composing = false;
         }
+        self.watch_visit(ui.input(|i| i.viewport().focused.unwrap_or(true)));
         if self.shown != self.thread {
             // A different transcript: drop caches that belonged to the old one.
             self.md = Default::default();
@@ -457,11 +459,15 @@ impl App {
             if let Some(id) = &self.thread {
                 self.clear_unread(id);
             }
+            let at_last = self.core.lock().settings.open_at_last;
             // Items already on screen when a thread opens do not fade in.
             let now = ui.input(|i| i.time);
             ui.data_mut(|d| {
                 d.insert_temp(egui::Id::new("arrive-open"), now);
                 d.insert_temp(egui::Id::new(SETTLING), true);
+                let fresh = d.get_temp::<egui::Vec2>(egui::Id::new(("transcript-scroll-offset", self.thread.as_deref().unwrap_or_default()))).is_none();
+                let found = d.get_temp::<(String, u8)>(egui::Id::new(FIND_JUMP)).is_some();
+                d.insert_temp(egui::Id::new(OPEN_AT_LAST), at_last && fresh && !found);
             });
             self.core.set_focus(self.thread.as_deref());
         }
@@ -485,6 +491,13 @@ impl App {
                 None => self.focused = None,
                 _ => {}
             }
+        }
+        self.begin_visit();
+        if let Some((_, t)) = self.focused.as_ref().filter(|(_, t)| t.loaded)
+            && ui.data_mut(|d| d.remove_temp::<bool>(egui::Id::new(OPEN_AT_LAST))) == Some(true)
+            && let Some(id) = super::visit::opening_message(&self.core.lock(), t)
+        {
+            ui.data_mut(|d| d.insert_temp(egui::Id::new(FIND_JUMP), (id.to_owned(), 0u8)));
         }
         // Taken for the frame so drawing can borrow `self` mutably; put back below.
         let mut focused = self.focused.take();
@@ -608,8 +621,8 @@ impl App {
         }
         // The first frame of a thread is drawn again until its end holds still, so it is never seen on its way there.
         if thread.is_some_and(|t| t.loaded) && ui.data(|d| d.get_temp(egui::Id::new(SETTLING)).unwrap_or(false)) {
-            if resized {
-                ui.ctx().request_discard("a thread opens at its end");
+            if resized || ui.data(|d| d.get_temp::<(String, u8)>(egui::Id::new(FIND_JUMP))).is_some() {
+                ui.ctx().request_discard("a thread opens where it will stay");
             }
             if !ui.ctx().will_discard() {
                 ui.data_mut(|d| d.remove::<bool>(egui::Id::new(SETTLING)));
@@ -1784,8 +1797,13 @@ impl App {
         }).collect();
         let anchor = flash.as_ref().filter(|(_, at)| now - at < FIND_FLASH).and_then(|(id, _)| shown.iter().position(|i| &i.id == id));
         let replies = last_replies(&t.items, t.busy());
+        let left_off = self.left_off(t).and_then(|after| Some((after.to_owned(), self.first_new(t, after)?.to_owned())))
+            .filter(|(_, new)| failure != Some(new.as_str()));
+        let starts_new = |id: &str| left_off.as_ref().is_some_and(|(_, new)| new == id);
+        let opening = ui.data(|d| d.get_temp::<bool>(egui::Id::new(SETTLING))).unwrap_or(false);
+        let animation = if opening { egui::style::ScrollAnimation::none() } else { ui.style().scroll_animation };
         let newest = replies.first().copied();
-        for run in shown.chunk_by(|left, right| matches!((&left.kind, &right.kind), (Kind::Tool, Kind::Tool) | (Kind::Check { .. }, Kind::Review { .. })) || (flat(left) && flat(right))) {
+        for run in shown.chunk_by(|left, right| !starts_new(&right.id) && (matches!((&left.kind, &right.kind), (Kind::Tool, Kind::Tool) | (Kind::Check { .. }, Kind::Review { .. })) || (flat(left) && flat(right)))) {
             let item = run[0];
             checks::GoalSetup::observe(&mut goal, item);
             let first = index;
@@ -1812,7 +1830,7 @@ impl App {
             let margin = view.height() * 0.5;
             if top + estimate < view.top() - margin || top > view.bottom() + margin {
                 if target {
-                    ui.scroll_to_rect(egui::Rect::from_min_size(egui::pos2(view.left(), top), egui::vec2(1.0, 1.0)), Some(Align::TOP));
+                    ui.scroll_to_rect_animation(egui::Rect::from_min_size(egui::pos2(view.left(), top), egui::vec2(1.0, 1.0)), Some(Align::TOP), animation);
                 }
                 skipped += estimate;
                 continue;
@@ -1832,6 +1850,9 @@ impl App {
             }
             let transcript = &mut *ui;
             let ui = &mut row;
+            if let Some((after, _)) = left_off.as_ref().filter(|_| starts_new(&item.id)) {
+                super::visit::new_line(ui, t, after);
+            }
             match &item.kind {
                 Kind::User if item.detail == crate::core::AUTO_DETAIL => {
                     let ink = arrive(ui, item, p().muted, old);
@@ -2177,7 +2198,7 @@ impl App {
             if target {
                 let y = matched.map_or(top, |rect| rect.top());
                 landed |= (y - view.top()).abs() <= 2.0;
-                ui.scroll_to_rect(egui::Rect::from_min_size(egui::pos2(view.left(), y), egui::vec2(1.0, 1.0)), Some(Align::TOP));
+                ui.scroll_to_rect_animation(egui::Rect::from_min_size(egui::pos2(view.left(), y), egui::vec2(1.0, 1.0)), Some(Align::TOP), animation);
             }
             if !hidden && find.is_none() && let Some((_, at)) = flash.as_ref().filter(|(id, _)| run.iter().any(|i| &i.id == id)) {
                 let fade = ((now - at) / FIND_FLASH) as f32;
@@ -3382,7 +3403,7 @@ pub(crate) struct JobHelper {
     pub(crate) status: &'static str,
 }
 
-fn last_replies(items: &[Item], busy: bool) -> Vec<&str> {
+pub(super) fn last_replies(items: &[Item], busy: bool) -> Vec<&str> {
     let mut open = !busy;
     let mut last = Vec::new();
     for item in items.iter().rev() {

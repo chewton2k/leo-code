@@ -1725,6 +1725,7 @@ pub(crate) mod tests {
             final_text: None,
             last_turn_stopped: false,
             read_turn: 0,
+            read_to: None,
             turn_ms: 0,
             usage: Default::default(),
             turn: 0,

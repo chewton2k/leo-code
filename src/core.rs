@@ -3897,6 +3897,7 @@ pub(crate) fn blank_thread<'a>(st: &'a mut State, project: &str, provider: Provi
         final_text: None,
         last_turn_stopped: false,
         read_turn: 0,
+        read_to: None,
         turn_ms: 0,
         usage: Default::default(),
         turn: 0,

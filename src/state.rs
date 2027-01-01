@@ -763,6 +763,8 @@ pub struct Thread {
     pub last_turn_stopped: bool,
     #[serde(skip)]
     pub read_turn: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_to: Option<String>,
     #[serde(default)]
     pub turn_ms: u64,
     #[serde(default)]
@@ -1124,6 +1126,7 @@ impl Thread {
             final_text: None,
             last_turn_stopped: self.last_turn_stopped,
             read_turn: self.read_turn,
+            read_to: self.read_to.clone(),
             turn_ms: self.turn_ms,
             usage: self.usage.clone(),
             turn: self.turn,
@@ -1371,6 +1374,7 @@ pub struct Settings {
     pub compact_sidebar: bool,
     pub tools_open: bool,
     pub tools_hidden: bool,
+    pub open_at_last: bool,
     pub code_size: String,
     pub sidebar_usage: bool,
     pub clock_24h: bool,
@@ -1528,6 +1532,7 @@ impl Default for Settings {
             compact_sidebar: false,
             tools_open: false,
             tools_hidden: false,
+            open_at_last: false,
             code_size: "medium".into(),
             sidebar_usage: true,
             clock_24h: false,
@@ -2421,6 +2426,7 @@ mod tests {
             final_text: None,
             last_turn_stopped: false,
             read_turn: 0,
+            read_to: None,
             turn_ms: 0,
             usage: Default::default(),
             turn: 0,
@@ -2554,6 +2560,7 @@ mod tests {
                 final_text: None,
                 last_turn_stopped: false,
                 read_turn: 0,
+                read_to: None,
                 turn_ms: 0,
                 usage: Usage { input: n, claude_cache_writes: n - 1, cached: n * 2, output: n * 3, turns: 1, ..Default::default() },
                 turn: 0,
