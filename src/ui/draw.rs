@@ -824,6 +824,12 @@ impl App {
 mod tests {
     use super::*;
 
+    fn room() -> Arc<crate::core::tests::TestDir> {
+        let dir = crate::core::tests::TestDir::new();
+        std::fs::create_dir_all(&dir.0).unwrap();
+        dir
+    }
+
     fn picture(path: &Path, width: u32, height: u32) {
         image::RgbaImage::from_pixel(width, height, image::Rgba([90, 90, 90, 255])).save(path).unwrap();
     }
@@ -841,7 +847,7 @@ mod tests {
         ctx: egui::Context,
         thread: String,
         pointer: Pos2,
-        dir: crate::core::tests::TestDir,
+        dir: Arc<crate::core::tests::TestDir>,
     }
 
     impl Drop for Desk {
@@ -852,7 +858,7 @@ mod tests {
 
     impl Desk {
         fn new(pictures: usize) -> Self {
-            let dir = crate::core::tests::TestDir::new();
+            let dir = room();
             let store = Store::open(dir.0.clone());
             let lock = store.lock().unwrap();
             let mut app = App::new(Core::new(store, || {}), lock, Default::default());
@@ -947,7 +953,7 @@ mod tests {
 
     #[test]
     fn a_mark_is_burned_in_at_the_right_place_and_the_original_stays() {
-        let dir = crate::core::tests::TestDir::new();
+        let dir = room();
         let path = dir.0.join("wide.png");
         picture(&path, 300, 120);
         let original = std::fs::read(&path).unwrap();
@@ -976,7 +982,7 @@ mod tests {
 
     #[test]
     fn typed_words_with_markup_are_drawn() {
-        let dir = crate::core::tests::TestDir::new();
+        let dir = room();
         let path = dir.0.join("words.png");
         picture(&path, 300, 120);
         let words = |text: &str| {
@@ -993,7 +999,7 @@ mod tests {
     #[test]
     fn a_turned_photo_comes_out_the_right_way_up() {
         use image::ImageEncoder;
-        let dir = crate::core::tests::TestDir::new();
+        let dir = room();
         let path = dir.0.join("phone.jpg");
         let photo = image::RgbImage::from_fn(64, 32, |x, _| image::Rgb(if x < 32 { [220, 20, 20] } else { [20, 20, 220] }));
         let mut bytes = vec![];
@@ -1013,7 +1019,7 @@ mod tests {
 
     #[test]
     fn a_picture_that_cannot_be_drawn_on_is_only_shown() {
-        let dir = crate::core::tests::TestDir::new();
+        let dir = room();
         let path = dir.0.join("moving.gif");
         std::fs::write(&path, b"GIF89a\x01\x00\x01\x00\x00\x00\x00;").unwrap();
         let (image, size) = open(&path);

@@ -620,9 +620,37 @@ impl CommonMarkViewerInternal {
                 ui.label(self.text_style.to_richtext(ui, &text[..at]));
             }
             ui.label(self.text_style.to_richtext(ui, &text[at..]));
+        } else if self.text_style.code {
+            let mut rest = &text[..];
+            while let Some(at) = self.code_break(rest, ui) {
+                if at > 0 {
+                    ui.label(self.text_style.to_richtext(ui, rest[..at].trim_end()));
+                }
+                let gap = std::mem::take(&mut ui.spacing_mut().item_spacing.y);
+                ui.end_row();
+                ui.spacing_mut().item_spacing.y = gap;
+                ui.set_row_height(ui.text_style_height(&egui::TextStyle::Body));
+                rest = &rest[at..];
+            }
+            ui.label(self.text_style.to_richtext(ui, rest));
         } else {
             ui.label(rich_text);
         }
+    }
+
+    fn code_break(&self, text: &str, ui: &Ui) -> Option<usize> {
+        let width = |text: &str| {
+            let text = egui::WidgetText::from(self.text_style.to_richtext(ui, text));
+            text.into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::FontSelection::Default).size().x
+        };
+        let (left, whole) = (ui.available_size_before_wrap().x, ui.max_rect().width());
+        if width(text) <= left {
+            return None;
+        }
+        let fits = |at: &usize| width(text[..*at].trim_end()) <= left;
+        let at = text.match_indices(' ').map(|(at, _)| at + 1).take_while(fits).last().unwrap_or(0);
+        let word = text[at..].split(' ').next().unwrap_or_default();
+        (at > 0 || left + 1.0 < whole && width(word) <= whole).then_some(at)
     }
 
     fn overlong(&self, text: &str, ui: &Ui) -> Option<usize> {
