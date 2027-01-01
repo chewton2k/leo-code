@@ -555,7 +555,9 @@ pub fn load_models(core: &Arc<Core>) {
             let parsed = families(listed);
             if !parsed.is_empty() {
                 core.update(|st| {
-                    st.agy_models = parsed;
+                    for (gone, _) in std::mem::replace(&mut st.agy_models, parsed) {
+                        st.offers.remove(&gone);
+                    }
                     st.offers.extend(offers);
                 });
             }

@@ -2169,6 +2169,10 @@ impl App {
                     self.approval(ui, t, item, *answer);
                 }
                 Kind::Notice if item.peer.is_some() => self.peer_row(ui, item, old),
+                Kind::Notice if item.detail == crate::copilot::ROUTED => {
+                    let ink = arrive(ui, item, p().muted, old);
+                    ui.add(egui::Label::new(RichText::new(&item.text).color(ink)).wrap());
+                }
                 Kind::Notice if item.text.starts_with("Note:") => {
                     let ink = arrive(ui, item, p().muted, old);
                     ui.horizontal_top(|ui| {

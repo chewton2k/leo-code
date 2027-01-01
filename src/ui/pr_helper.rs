@@ -115,6 +115,7 @@ struct Detail {
     focus_box: bool,
     box_height: f32,
     follow: bool,
+    watching: bool,
     scroll_after: Option<Arc<PullInfo>>,
     edit: Option<helper::Edit>,
     ticking: bool,
@@ -484,7 +485,7 @@ fn on_rail(ui: &mut Ui, who: &str, more: bool, content: impl FnOnce(&mut Ui)) {
     let rail = ui.painter().add(egui::Shape::Noop);
     let row = ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
-        person(ui, who, login_face(who).as_deref(), 18.0);
+        ui.horizontal(|ui| person(ui, who, login_face(who).as_deref(), 18.0));
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
             content(ui);
@@ -493,7 +494,7 @@ fn on_rail(ui: &mut Ui, who: &str, more: bool, content: impl FnOnce(&mut Ui)) {
     ui.add_space(12.0);
     if more {
         let x = row.response.rect.left() + 9.0;
-        let line = egui::Shape::line_segment([egui::pos2(x, row.response.rect.top() + 22.0), egui::pos2(x, ui.cursor().top() - 2.0)], Stroke::new(1.0, p().line));
+        let line = egui::Shape::line_segment([egui::pos2(x, row.response.rect.top() + ui.spacing().interact_size.y / 2.0 + 13.0), egui::pos2(x, ui.cursor().top() - 2.0)], Stroke::new(1.0, p().line));
         ui.painter().set(rail, line);
     }
 }
@@ -1651,6 +1652,9 @@ impl Detail {
                     ui.separator();
                     ui.add_space(14.0);
                 }
+                if state.running.is_none() && index + 1 == state.answers.len() && std::mem::take(&mut self.watching) {
+                    ui.scroll_to_cursor(Some(Align::TOP));
+                }
                 let made = state.made.get(&index).map_or_else(
                     || answer.by.short_label().to_string(),
                     |(model, at)| {
@@ -1672,7 +1676,8 @@ impl Detail {
             ui.add(egui::Label::new(RichText::new("Ask about this pull request below.").color(p().faint)).wrap());
         }
         if let Some(action) = state.running {
-            guide(ui, true, &format!("{} · Reading the diff…", action.label()));
+            let line = ui.scope(|ui| guide(ui, true, &format!("{} · Reading the diff…", action.label()))).response.rect;
+            self.watching = self.follow || ui.is_rect_visible(line);
             if std::mem::take(&mut self.follow) {
                 ui.scroll_to_cursor(Some(Align::BOTTOM));
             }

@@ -1,3 +1,4 @@
+use crate::options::Picks;
 use crate::state::*;
 use crate::store::Store;
 use crate::{claude, codex};
@@ -1602,7 +1603,7 @@ impl Core {
             return Some(self.new_captain(project, provider, &model, effort, captain));
         };
         if stale {
-            let _ = self.apply_switch(&id, provider, &model, effort.as_deref());
+            let _ = self.apply_switch(&id, provider, &model, effort.as_deref(), None);
         }
         Some(id)
     }
@@ -2345,8 +2346,12 @@ impl Core {
 
     /// Move an idle or failed thread to another provider; a failed thread's last message is sent again there.
     pub fn switch_provider(self: &Arc<Self>, thread: &str, provider: Provider, model: &str, effort: Option<&str>) -> bool {
+        self.switch_with(thread, provider, model, effort, None)
+    }
+
+    fn switch_with(self: &Arc<Self>, thread: &str, provider: Provider, model: &str, effort: Option<&str>, picks: Option<Picks>) -> bool {
         self.ensure_loaded(thread);
-        let Some(resend) = self.apply_switch(thread, provider, model, effort) else { return false };
+        let Some(resend) = self.apply_switch(thread, provider, model, effort, picks) else { return false };
         if let Some((text, images)) = resend
             && let Some(start) = self.prepare_send(thread, &text, images)
         {
@@ -2358,28 +2363,34 @@ impl Core {
     /// Change an idle thread's model or effort. The same provider keeps its session (Claude restarts
     /// its process with the new flags on the next send); another provider starts over with a handoff.
     pub fn set_model(self: &Arc<Self>, thread: &str, provider: Provider, model: &str, effort: Option<&str>) -> bool {
+        let picks = self.lock().picks_on(thread, provider, model);
+        self.set_choice(thread, provider, model, effort, picks)
+    }
+
+    pub fn set_plain_model(self: &Arc<Self>, thread: &str, provider: Provider, model: &str, effort: Option<&str>) -> bool {
+        let same = self.lock().thread(thread).is_some_and(|t| t.provider == provider && t.model == model && !t.auto);
+        let mut picks = if same { self.lock().picks_on(thread, provider, model) } else { Picks::new() };
+        picks.remove(crate::options::ULTRACODE);
+        self.set_choice(thread, provider, model, effort, picks)
+    }
+
+    pub fn set_choice(self: &Arc<Self>, thread: &str, provider: Provider, model: &str, effort: Option<&str>, picks: Picks) -> bool {
         let effort = effort.filter(|e| !e.is_empty());
         if model == AUTO {
             return self.set_auto(thread);
         }
         if !self.lock().thread(thread).is_some_and(|t| t.provider == provider) {
-            let switched = self.switch_provider(thread, provider, model, effort);
-            if switched {
-                let picks = self.lock().last_picks(model);
-                self.edit(thread, |t| (t.auto, t.options) = (false, picks));
-            }
-            return switched;
+            return self.switch_with(thread, provider, model, effort, Some(picks));
         }
         self.update(|st| {
-            let picks = st.last_picks(model);
             let Some(t) = st.thread_mut_if(thread, |t| !t.busy()) else { return false };
             if t.provider != provider {
                 return false;
             }
-            if t.model != model || t.auto {
-                t.options = picks;
+            if t.model != model {
+                t.harness.routed = None;
             }
-            (t.model, t.effort, t.context_window, t.auto) = (model.into(), effort.map(str::to_string), 0, false);
+            (t.model, t.effort, t.context_window, t.auto, t.options) = (model.into(), effort.map(str::to_string), 0, false, picks);
             self.kill_agent(thread);
             self.save_thread(t);
             self.store.save_meta(st);
@@ -2424,7 +2435,7 @@ impl Core {
             let (provider, model) = auto_start(st)?;
             let t = st.thread_mut(thread)?;
             if t.provider == provider {
-                (t.model, t.effort, t.context_window) = (model, None, 0);
+                (t.model, t.effort, t.context_window, t.harness.routed) = (model, None, 0, None);
             } else {
                 move_to(t, provider, &model, None, None);
             }
@@ -2455,7 +2466,7 @@ impl Core {
     }
 
     /// The state change of `switch_provider`; `None` means refused, `Some(resend)` means applied.
-    fn apply_switch(&self, thread: &str, provider: Provider, model: &str, effort: Option<&str>) -> Option<Option<(String, Vec<String>)>> {
+    fn apply_switch(&self, thread: &str, provider: Provider, model: &str, effort: Option<&str>, picks: Option<Picks>) -> Option<Option<(String, Vec<String>)>> {
         self.update(|st| {
             let enabled = st.settings.prefs(provider).enabled;
             let t = st.thread_mut_if(thread, |t| !t.busy())?;
@@ -2467,6 +2478,9 @@ impl Core {
             }
             let resend = (t.status == Status::Failed).then(|| unfinished_request(t)).flatten();
             move_to(t, provider, model, effort, resend.as_ref().map(|(text, _)| text.as_str()));
+            if let Some(picks) = picks {
+                (t.auto, t.options) = (false, picks);
+            }
             if let Some(left) = &mut t.left {
                 let notice = Item::new(Kind::Notice, format!("{CONTINUING}{name}"));
                 left.notice = Some(notice.id.clone());
@@ -3186,7 +3200,7 @@ impl Core {
             if freed {
                 t.approvals = Some(true);
             }
-            (t.provider, t.model, t.auto) = (provider, model, auto);
+            (t.provider, t.model, t.auto, t.options) = (provider, model, auto, Picks::new());
             t.effort = Some(effort);
             t.handoff = Some(wrap_handoff(provider, &carried));
             t.title = format!("Side chat: {source_title}");
@@ -4355,7 +4369,7 @@ fn move_to(t: &mut Thread, provider: Provider, model: &str, effort: Option<&str>
         t.items.retain(|i| i.id != notice);
     }
     (t.resume_at, t.resume_text) = (None, None);
-    (t.model, t.effort) = (model.into(), effort.map(str::to_string));
+    (t.model, t.effort, t.harness.routed) = (model.into(), effort.map(str::to_string), None);
     if let Some(back) = left.take_if(|left| left.provider == provider) {
         (t.provider, t.session, t.handoff) = (provider, back.session, back.handoff);
         (t.context, t.context_tokens, t.context_window) = (back.context, back.context_tokens, back.context_window);
@@ -7799,6 +7813,24 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_run_nobody_watches_never_picks_up_ultracode() {
+        let dir = TestDir::new();
+        let core = Core::new(Store::open(dir.0.clone()), || {});
+        let id = core.new_thread("p", Provider::Claude, "claude-opus-5-6", None);
+        let on = |id: &str, value: &str| (id.to_string(), value.to_string());
+        let picks = Picks::from([on(crate::options::ULTRACODE, crate::options::ON), on("speed", "fast")]);
+        core.update(|st| drop(st.settings.model_options.insert("claude-fable-5-2".into(), picks.clone())));
+        core.edit(&id, |t| t.options = picks.clone());
+        let options = || core.lock().thread(&id).unwrap().options.clone();
+        assert!(core.set_plain_model(&id, Provider::Claude, "claude-opus-5-6", Some("low")));
+        assert_eq!(options(), Picks::from([on("speed", "fast")]), "the thread keeps its other options");
+        assert!(core.set_plain_model(&id, Provider::Claude, "claude-fable-5-2", Some("low")));
+        assert!(options().is_empty(), "what was last used on that model stays with the person");
+        assert!(core.set_model(&id, Provider::Claude, "claude-opus-5-6", None) && core.set_model(&id, Provider::Claude, "claude-fable-5-2", None));
+        assert_eq!(options(), picks);
+    }
+
+    #[test]
     fn switching_a_failed_thread_clears_its_session_and_resends_the_last_message() {
         let dir = TestDir::new();
         let (core, id) = thread(&dir);
@@ -7809,11 +7841,14 @@ pub(crate) mod tests {
             t.status = Status::Failed;
             t.session = Some("old".into());
         });
-        let resend = core.apply_switch(&id, Provider::Claude, "claude-sonnet-5-6", Some("medium"));
+        core.edit(&id, |t| t.auto = true);
+        let picks = Picks::from([(crate::options::ULTRACODE.to_string(), crate::options::ON.to_string())]);
+        let resend = core.apply_switch(&id, Provider::Claude, "claude-sonnet-5-6", Some("medium"), Some(picks.clone()));
         assert_eq!(resend, Some(Some(("fix it".into(), vec!["shot.png".into()]))));
         let st = core.lock();
         let t = st.thread(&id).unwrap();
         assert_eq!((t.provider, t.model.as_str(), t.effort.as_deref(), t.session.clone()), (Provider::Claude, "claude-sonnet-5-6", Some("medium"), None));
+        assert_eq!((t.auto, &t.options), (false, &picks), "the message sent again already runs with what was picked");
         assert_eq!(t.items.last().unwrap().text, "Continuing with Claude");
     }
 
@@ -7825,7 +7860,7 @@ pub(crate) mod tests {
             t.status = Status::Running;
             t.session = Some("old".into());
         });
-        assert_eq!(core.apply_switch(&id, Provider::Claude, "claude-sonnet-5-6", None), None);
+        assert_eq!(core.apply_switch(&id, Provider::Claude, "claude-sonnet-5-6", None, None), None);
         let st = core.lock();
         let t = st.thread(&id).unwrap();
         assert_eq!((t.provider, t.session.as_deref(), t.items.len()), (Provider::Codex, Some("old"), 0));
@@ -8000,7 +8035,7 @@ pub(crate) mod tests {
             t.status = Status::Failed;
             armed(t);
         });
-        core.apply_switch(&id, Provider::Claude, "claude-sonnet-5-6", None);
+        core.apply_switch(&id, Provider::Claude, "claude-sonnet-5-6", None, None);
         let st = core.lock();
         assert_eq!((st.thread(&id).unwrap().resume_at, st.thread(&id).unwrap().resume_text.clone()), (None, None));
     }
@@ -8636,7 +8671,7 @@ pub(crate) mod tests {
         assert!(start.2.starts_with(ask) && start.2.contains("parser-rule"), "{}", start.2);
         assert_eq!(core.lock().thread(&id).unwrap().items.last().unwrap().text, ask);
         core.edit(&id, |t| t.status = Status::Idle);
-        assert_eq!(core.apply_switch(&id, Provider::Claude, "m", None), Some(None));
+        assert_eq!(core.apply_switch(&id, Provider::Claude, "m", None, None), Some(None));
         let retry = core.prepare_send(&id, ask, vec![]).unwrap();
         assert!(retry.2.contains("parser-rule"), "a switch before any reply keeps them: {}", retry.2);
         core.edit(&id, |t| {
@@ -8655,7 +8690,7 @@ pub(crate) mod tests {
             t.touched_paths.push("src/lib.rs".into());
         });
         for (provider, from) in [(Provider::Claude, "Codex"), (Provider::Codex, "Claude")] {
-            assert_eq!(core.apply_switch(&id, provider, "m", None), Some(None));
+            assert_eq!(core.apply_switch(&id, provider, "m", None, None), Some(None));
             let carried = core.lock().thread(&id).unwrap().handoff.clone().unwrap();
             assert!(carried.contains(&format!("with {from}")) && carried.contains("fix the parser") && carried.contains("src/lib.rs"));
             let start = core.update(|st| {
@@ -9657,6 +9692,7 @@ pub(crate) mod tests {
             t.provider = Provider::Codex;
             t.model = "codex-old".into();
             t.effort = Some("low".into());
+            t.options = Picks::from([(crate::options::ULTRACODE.to_string(), crate::options::ON.to_string())]);
             t.cwd = Some(dir.0.to_string_lossy().into_owned());
             t.items.extend([Item::new(Kind::User, "fix the parser"), Item::new(Kind::Assistant, "done in lib.rs")]);
         });
@@ -9671,6 +9707,7 @@ pub(crate) mod tests {
             assert_eq!(s.project, src.project);
             assert_eq!(s.cwd, src.cwd);
             assert_eq!((s.provider, s.model.as_str(), s.effort.as_deref()), (Provider::Claude, "claude-sonnet-5-6", Some("medium")));
+            assert!(s.options.is_empty(), "another model's Ultracode does not come along unseen");
             assert!(s.handoff.as_deref().unwrap().contains("fix the parser"));
             assert!(s.handoff.as_deref().unwrap().contains("done in lib.rs"));
             assert!(!s.walled);

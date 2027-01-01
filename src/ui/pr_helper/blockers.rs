@@ -565,9 +565,7 @@ impl Detail {
         if self.updating.as_ref().is_some_and(|(head, at)| *head != pull.pr.head || at.elapsed() > WAIT) {
             self.updating = None;
         }
-        if self.hurry.is_some_and(|until| Instant::now() < until) {
-            ui.ctx().request_repaint_after(AGAIN);
-        }
+        ui.ctx().request_repaint_after(self.reload_every());
         if let Some(t) = branch_thread(app, pull)
             && let Some(pushed) = app.core.take_pushed(&t.id)
         {
@@ -615,7 +613,11 @@ impl Detail {
     }
 
     pub(super) fn reload_every(&self) -> Duration {
-        if self.hurry.is_some_and(|until| Instant::now() < until) { AGAIN } else { Duration::from_secs(60) }
+        if self.hurry.is_some_and(|until| Instant::now() < until) {
+            return AGAIN;
+        }
+        let checking = self.pull.as_ref().is_some_and(|pull| pull.pr.count(CheckState::Pending) > 0);
+        Duration::from_secs(if checking { 15 } else { 60 })
     }
 
     pub(super) fn run_pending(&mut self, ctx: &egui::Context, app: &mut App, pull: &Arc<PullInfo>) {

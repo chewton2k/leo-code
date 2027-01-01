@@ -5113,11 +5113,10 @@ fn act(core: &Arc<Core>, remote: &Remote, id: &str, action: &[&str], body: &Valu
                 let options = validate_options(&state, provider, &model, body.get("options"))?;
                 (provider, model, effort, options)
             };
-            if !core.set_model(id, provider, &model, effort.as_deref()) {
+            let mut picks = core.lock().picks_on(id, provider, &model);
+            picks.extend(options.into_iter().flatten());
+            if !core.set_choice(id, provider, &model, effort.as_deref(), picks) {
                 return Err(409);
-            }
-            for (option, value) in options.into_iter().flatten() {
-                core.set_option(id, &option, &value);
             }
             core.log_event("remote", id, json!({"action": "model", "provider": provider.name(), "model": model, "effort": effort, "peer": peer.to_string()}));
             return Ok(());

@@ -236,7 +236,9 @@ fn refresh_models(core: &Core, server: &Server) {
     if !listed.is_empty() {
         let offers = model_offers(&models);
         core.update(|st| {
-            st.codex_models = listed;
+            for (gone, _) in std::mem::replace(&mut st.codex_models, listed) {
+                st.offers.remove(&gone);
+            }
             st.offers.extend(offers);
         });
     }
@@ -251,11 +253,15 @@ fn model_offers(models: &Value) -> Vec<(String, Offer)> {
             .filter_map(|e| Some(Choice::level(e["reasoningEffort"].as_str()?, e["description"].as_str().unwrap_or_default())))
             .collect();
         let mut extras = vec![];
-        let tiers: Vec<Choice> =
+        let mut tiers: Vec<Choice> =
             list(&m["serviceTiers"]).iter().filter_map(|t| Some(Choice::new(t["id"].as_str()?, t["name"].as_str()?, t["description"].as_str().unwrap_or_default()))).collect();
+        if tiers.is_empty() {
+            tiers = list(&m["additionalSpeedTiers"]).iter().filter_map(Value::as_str).map(|id| Choice::level(id, "")).collect();
+        }
         if !tiers.is_empty() {
+            let default = tiers.iter().find(|t| m["defaultServiceTier"] == t.id.as_str()).map_or("default", |t| &t.id).to_string();
             let choices = std::iter::once(Choice::new("default", "Standard", "")).chain(tiers.into_iter().filter(|t| t.id != "default")).collect();
-            extras.push(Extra { id: options::SPEED.into(), label: "Speed".into(), choices, default: "default".into(), ..Default::default() });
+            extras.push(Extra { id: options::SPEED.into(), label: "Speed".into(), choices, default, ..Default::default() });
         }
         let access: Vec<Choice> = list(&m["availableAccessPrograms"]["cyber"]).iter().filter_map(Value::as_str).map(|id| Choice::new(id, &access_label(id), "")).collect();
         if let Some(first) = access.first() {
@@ -265,7 +271,7 @@ fn model_offers(models: &Value) -> Vec<(String, Offer)> {
         }
         Offer { efforts, default: text(&m["defaultReasoningEffort"]), extras }
     };
-    list(&models["data"]).iter().filter_map(|m| Some((m["id"].as_str()?.to_string(), offer(m)))).filter(|(_, offer)| !offer.efforts.is_empty()).collect()
+    list(&models["data"]).iter().filter(|m| m["supportedReasoningEfforts"].is_array()).filter_map(|m| Some((m["id"].as_str()?.to_string(), offer(m)))).collect()
 }
 
 fn access_label(id: &str) -> String {
@@ -453,7 +459,9 @@ fn open(core: &Arc<Core>, id: &str, number: u64) -> Result<Option<Session>, Stri
         if cwd.is_empty() {
             return Err("project is gone".into());
         }
-        (t.summary(), cwd)
+        let mut t = t.summary();
+        st.fit_run_effort(&mut t);
+        (t, cwd)
     };
     let srv = ensure(core, true)?;
     if !core.lock().thread(id).is_some_and(|t| t.active_turn(number)) {
@@ -2060,7 +2068,7 @@ mod tests {
         let listed = json!({"data": [{"id": "fast-one", "supportedReasoningEfforts": [{"reasoningEffort": "high"}], "serviceTiers": [{"id": "priority", "name": "Fast"}]}]});
         core.update(|st| st.offers = model_offers(&listed).into_iter().collect());
         core.edit(&id, |t| {
-            (t.turn, t.status, t.model) = (1, Status::Running, "fast-one".into());
+            (t.turn, t.status, t.model, t.effort) = (1, Status::Running, "fast-one".into(), Some("ultra".into()));
             t.options.insert(options::SPEED.into(), "priority".into());
         });
         let (weak, replies) = (Arc::downgrade(&srv), core.clone());
@@ -2069,14 +2077,14 @@ mod tests {
                 let request: Value = serde_json::from_str(&line.unwrap()).unwrap();
                 if request["method"] == "turn/start" {
                     dispatch(&replies, &weak.upgrade().unwrap(), &json!({"id": request["id"], "result": {"turn": {"id": "one"}}}));
-                    return request["params"]["serviceTier"].clone();
+                    return json!([request["params"]["serviceTier"], request["params"]["effort"]]);
                 }
                 dispatch(&replies, &weak.upgrade().unwrap(), &json!({"id": request["id"], "result": {"thread": {"id": "new"}, "config": {}}}));
             }
             Value::Null
         });
         send(&core, &id, 1, "hi", &[]).unwrap();
-        assert_eq!(server.join().unwrap(), "priority");
+        assert_eq!(server.join().unwrap(), json!(["priority", "high"]), "a level the model never listed is not sent");
         core.codex.lock().unwrap().take();
     }
 
@@ -2260,8 +2268,8 @@ mod tests {
             let st = core.lock();
             assert_eq!(st.efforts(Provider::Codex, "top-astra"), ["low", "medium"]);
             assert_eq!((st.fit_effort(Provider::Codex, "top-astra", "ultra").as_str(), st.fit_effort(Provider::Codex, "top-astra", "low").as_str()), ("medium", "low"));
-            assert_eq!(st.efforts(Provider::Codex, "old"), Provider::Codex.efforts());
-            assert_eq!(st.fit_effort(Provider::Codex, "old", "none"), "high");
+            assert!(st.efforts(Provider::Codex, "old").is_empty(), "a model that lists no levels shows none");
+            assert_eq!(st.fit_effort(Provider::Codex, "unlisted", "none"), "high");
         });
     }
 
@@ -2992,6 +3000,7 @@ mod tests {
             {"id": "astra", "supportedReasoningEfforts": [{"reasoningEffort": "low", "description": ""}, {"reasoningEffort": "persistent", "description": "Keep working"}], "defaultReasoningEffort": "low",
              "serviceTiers": [{"id": "priority", "name": "Fast", "description": "2x speed"}], "availableAccessPrograms": {"cyber": ["standard", "daybreak_blue"]}},
             {"id": "plain", "supportedReasoningEfforts": [{"reasoningEffort": "high"}]},
+            {"id": "older", "supportedReasoningEfforts": [], "additionalSpeedTiers": ["fast"], "defaultServiceTier": "fast"},
         ]});
         let mut st = State { offers: model_offers(&listed).into_iter().collect(), ..Default::default() };
         let astra = st.offer(Provider::Codex, "astra");
@@ -2999,6 +3008,8 @@ mod tests {
         assert_eq!((labels(&astra.efforts), astra.efforts[1].note.as_str()), (vec!["Low".to_string(), "Persistent".into()], "Keep working"));
         assert_eq!((labels(&astra.extras[0].choices), labels(&astra.extras[1].choices)), (vec!["Standard".to_string(), "Fast".into()], vec!["Standard".to_string(), "Daybreak Blue".into()]));
         assert!(st.offer(Provider::Codex, "plain").extras.is_empty());
+        let older = st.offer(Provider::Codex, "older");
+        assert_eq!((older.efforts.len(), labels(&older.extras[0].choices), older.extras[0].default.as_str()), (0, vec!["Standard".to_string(), "Fast".into()], "fast"));
         let mut t: Thread = serde_json::from_value(json!({"id": "t", "project": "p", "title": "t", "provider": "codex", "model": "astra", "status": "Idle"})).unwrap();
         let turn = |st: &State, t: &Thread| turn_params(t, "s", json!([]), false, &st.picks_for(t));
         assert_eq!((&turn(&st, &t)["serviceTier"], turn(&st, &t).get("cyberAccessProgram")), (&json!("default"), None));

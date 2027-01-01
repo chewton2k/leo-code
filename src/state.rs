@@ -836,6 +836,8 @@ pub struct Harness {
     pub from: Option<BranchFrom>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub changed: Option<TurnChanged>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routed: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -1407,7 +1409,7 @@ impl Thread {
     }
 
     pub fn run_effort(&self) -> Option<&String> {
-        self.overload.backup.as_ref().map(|(_, effort)| effort).or(self.effort.as_ref())
+        self.overload.backup.as_ref().map(|(_, effort)| effort).or(self.effort.as_ref()).filter(|effort| !effort.is_empty())
     }
 
     /// The summary without touched paths, for lists drawn every frame.

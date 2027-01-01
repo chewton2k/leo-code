@@ -84,7 +84,14 @@ pub(super) enum Approve<'a> {
     Hidden,
     Everywhere,
     Draft,
+    Second,
     Thread(&'a str),
+}
+
+impl Approve<'_> {
+    fn drafting(self) -> bool {
+        matches!(self, Approve::Draft | Approve::Second)
+    }
 }
 
 impl App {
@@ -208,7 +215,7 @@ impl App {
     }
 
     fn drafted(&self, approve: Approve) -> Option<bool> {
-        self.project.as_ref().filter(|_| approve == Approve::Draft).and_then(|id| self.approval_picks.get(id).copied())
+        self.project.as_ref().filter(|_| approve.drafting()).and_then(|id| self.approval_picks.get(id).copied())
     }
 
     fn picker_approvals(&mut self, ui: &mut Ui, approve: Approve, everywhere: bool, width: f32) {
@@ -223,10 +230,10 @@ impl App {
                 Approve::Thread(_) => thread.map(|t| t.project.as_str()),
                 _ => self.project.as_deref().filter(|_| !self.show_settings),
             };
-            let walled = thread.is_some_and(|t| t.walled || t.project.is_empty()) || matches!(approve, Approve::Draft) && self.project.as_deref() == Some("");
+            let walled = thread.is_some_and(|t| t.walled || t.project.is_empty()) || approve.drafting() && self.project.as_deref() == Some("");
             let own = match approve {
                 Approve::Thread(_) => thread.filter(|t| !t.is_worker()).map(|t| t.approvals),
-                Approve::Draft => Some(self.drafted(approve)),
+                Approve::Draft | Approve::Second => Some(self.drafted(approve)),
                 _ => None,
             };
             let asks = project.filter(|id| st.project_asks(id)).map(|_| "This project asks first");
@@ -542,7 +549,7 @@ impl App {
             let area = ui.scope(|ui| {
                 for effort in &efforts {
                     let on = self.chosen(provider) && !ultra_on && self.effort == effort.id;
-                    if level_row(ui, effort, on, effort.id == default, None).clicked() && !on {
+                    if level_row(ui, effort, on, if effort.id == default { "Default" } else { "" }, None).clicked() && !on {
                         level = Some(effort.id.clone());
                     }
                 }
@@ -552,7 +559,7 @@ impl App {
             }
             if let Some((extra, _)) = &ultra {
                 let on = self.chosen(provider) && ultra_on;
-                let row = level_row(ui, &Choice::new(&extra.id, &extra.label, &extra.note), on, false, Some(icon::TREE_STRUCTURE));
+                let row = level_row(ui, &Choice::new(&extra.id, &extra.label, &extra.note), on, "Extra High", Some(icon::TREE_STRUCTURE));
                 self.hot.insert("picker-ultracode", row.rect);
                 if row.clicked() && !on {
                     picked = Some((extra.id.clone(), options::ON.into()));
@@ -572,17 +579,16 @@ impl App {
             ui.data_mut(|d| d.insert_temp(pinned, height));
             ui.ctx().request_repaint();
         }
-        if level.is_none() && picked.is_none() || !self.pick_provider(approve, models, provider, &model) {
+        if level.is_none() && picked.is_none() || !self.chosen(provider) && !self.pick_listed(models, provider, &model) {
             return;
         }
         let closes = level.is_some() || picked.as_ref().is_some_and(|(option, _)| option == options::ULTRACODE);
+        let leveled = level.is_some();
         if let Some(level) = level {
             self.effort = level;
             picked = ultra_on.then(|| (options::ULTRACODE.into(), String::new()));
         }
-        if let Some((option, value)) = picked {
-            self.pick_option(approve, option, value);
-        }
+        self.keep_picks(approve, leveled, picked);
         if closes {
             ui.close();
         }
@@ -595,9 +601,13 @@ impl App {
         let st = self.core.lock();
         let (extras, picks) = match approve {
             Approve::Draft => (st.offer(provider, model).extras, st.last_picks(model)),
+            Approve::Second => {
+                let extras = st.offer(provider, model).extras;
+                drop(st);
+                (extras, self.second_options(model))
+            }
             Approve::Thread(id) => match st.thread(id) {
-                Some(t) if t.provider == provider && t.model == model => (st.extras_for(t), t.options.clone()),
-                Some(t) => (st.extras_with(t, provider, model), st.last_picks(model)),
+                Some(t) => (st.extras_with(t, provider, model), st.picks_on(id, provider, model)),
                 None => return vec![],
             },
             _ => return vec![],
@@ -665,27 +675,33 @@ impl App {
         area.inner.then(|| chosen.to_string())
     }
 
-    fn pick_provider(&mut self, approve: Approve, models: &[Model], provider: Provider, model: &str) -> bool {
-        if self.chosen(provider) {
-            return true;
-        }
-        if !self.pick_listed(models, provider, model) {
-            return false;
-        }
-        match approve {
-            Approve::Thread(id) => self.core.set_model(id, self.provider, &self.model, Some(&self.effort)),
-            _ => true,
-        }
+    pub(super) fn second_options(&self, model: &str) -> options::Picks {
+        let own = self.second_picks.as_ref().filter(|(of, _)| of == model).map(|(_, picks)| picks.clone());
+        own.unwrap_or_else(|| self.core.lock().last_picks(model))
     }
 
-    fn pick_option(&mut self, approve: Approve, option: String, value: String) {
-        if let Approve::Thread(id) = approve
-            && !self.core.set_option(id, &option, &value)
-        {
-            return;
-        }
+    fn keep_picks(&mut self, approve: Approve, leveled: bool, picked: Option<(String, String)>) {
         let model = self.model.clone();
-        self.change_settings(|s| drop(s.model_options.entry(model).or_default().insert(option, value)));
+        if let Approve::Thread(id) = approve {
+            let (mut picks, unset) = {
+                let st = self.core.lock();
+                let here = st.thread(id).filter(|t| t.provider == self.provider && t.model == model);
+                (st.picks_on(id, self.provider, &model), here.is_some_and(|t| t.effort.is_none()))
+            };
+            picks.extend(picked.clone());
+            let effort = (leveled || !unset).then(|| self.effort.clone());
+            if !self.core.set_choice(id, self.provider, &model, effort.as_deref(), picks) {
+                return;
+            }
+        }
+        let Some((option, value)) = picked else { return };
+        if approve == Approve::Second {
+            let mut picks = self.second_options(&model);
+            picks.insert(option, value);
+            self.second_picks = Some((model, picks));
+        } else {
+            self.change_settings(|s| drop(s.model_options.entry(model).or_default().insert(option, value)));
+        }
     }
 
     fn pick_listed(&mut self, models: &[Model], provider: Provider, model: &str) -> bool {
@@ -715,7 +731,7 @@ impl App {
     }
 }
 
-fn level_row(ui: &mut Ui, level: &Choice, on: bool, usual: bool, glyph: Option<&str>) -> egui::Response {
+fn level_row(ui: &mut Ui, level: &Choice, on: bool, tag: &str, glyph: Option<&str>) -> egui::Response {
     let row = row_of(ui, LEVEL_ROW, &level.label, on, 0.0, |ui| {
         if let Some(glyph) = glyph {
             ui.add(Label::new(ico(glyph).color(p().muted)).selectable(false));
@@ -726,8 +742,8 @@ fn level_row(ui: &mut Ui, level: &Choice, on: bool, usual: bool, glyph: Option<&
             }
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                 ui.add(text(&level.label, p().text).truncate());
-                if usual {
-                    ui.add(text("Default", p().faint).truncate());
+                if !tag.is_empty() {
+                    ui.add(text(tag, p().faint).truncate());
                 }
             });
         });
@@ -966,6 +982,24 @@ mod tests {
         picker.click("picker-claude");
         picker.click_at(picker.app.hot["picker-efforts"].left_top() + egui::vec2(20.0, LEVEL_ROW / 2.0));
         assert_eq!(now(&picker), (Provider::Claude, "Low".into(), None), "a plain level leaves the Ultracode used last");
+        picker.app.core.edit(&id, |t| t.effort = None);
+        picker.settle();
+        picker.click("model-chip");
+        picker.click("picker-ultracode");
+        picker.click("model-chip");
+        picker.click_at(picker.app.hot["picker-efforts"].left_top() + egui::vec2(20.0, LEVEL_ROW * 2.5 + ROW_GAP * 2.0));
+        assert_eq!(picker.app.core.lock().thread(&id).unwrap().effort.as_deref(), Some("high"), "a clicked High is sent, not left to Claude's own default");
+    }
+
+    #[test]
+    fn each_side_of_try_two_keeps_its_own_options() {
+        let mut picker = Picker::new();
+        let model = "claude-opus-5-6";
+        (picker.app.provider, picker.app.model, picker.app.effort) = (Provider::Claude, model.into(), "high".into());
+        picker.app.keep_picks(Approve::Second, false, Some((options::ULTRACODE.into(), options::ON.into())));
+        let word = |picker: &Picker, side| picker.app.level_and_speed(side).0;
+        assert_eq!((word(&picker, Approve::Draft).as_str(), word(&picker, Approve::Second).as_str()), ("High", "Ultracode"));
+        assert!(picker.app.core.lock().last_picks(model).is_empty());
     }
 
     #[test]

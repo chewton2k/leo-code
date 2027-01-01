@@ -163,8 +163,8 @@ fn attempts(st: &State, pair: &str) -> Vec<Attempt> {
             title: t.title.clone(),
             turn: t.turn,
             provider: t.provider,
-            model: match &t.effort {
-                Some(effort) => format!("{} · {}", model_label(st, &t.model), effort_label(effort)),
+            model: match st.level_word(t) {
+                Some(level) => format!("{} · {level}", model_label(st, &t.model)),
                 None => model_label(st, &t.model),
             },
             busy: t.busy(),
@@ -341,6 +341,8 @@ impl App {
         let text = picked.as_ref().map_or_else(|| text.to_string(), |p| format!("{}\n\n{text}", p.block));
         let first = (self.provider, self.model.as_str(), self.effort.as_str());
         let ids = self.core.new_pair(project, [first, (second.0, second.1.as_str(), second.2.as_str())]);
+        let picks = self.second_options(&second.1);
+        self.core.edit(&ids[1], |t| t.options = picks);
         let pair = self.core.lock().thread(&ids[0]).and_then(|t| t.pair.clone());
         for id in &ids {
             if let Some(picked) = &picked {
@@ -351,7 +353,7 @@ impl App {
             }
             self.core.send_with(id, &text, images.clone());
         }
-        self.second = None;
+        (self.second, self.second_picks) = (None, None);
         self.clear_draft();
         if let Some(pair) = pair {
             self.open_compare(project.to_string(), pair);

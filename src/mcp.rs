@@ -1283,7 +1283,7 @@ fn size_job(core: &Arc<Core>, captain: &str, hand: &str, size: &str, deadline: I
             return Err("that project is still on a smaller task; wait for it, then send this one".into());
         }
     }
-    core.set_model(hand, provider, &model, effort.as_deref());
+    core.set_plain_model(hand, provider, &model, effort.as_deref());
     Ok(())
 }
 

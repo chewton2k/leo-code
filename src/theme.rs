@@ -399,6 +399,8 @@ pub fn menu_rows(ui: &mut egui::Ui) {
     let s = ui.style_mut();
     s.spacing.button_padding = egui::vec2(10.0, 6.0);
     s.spacing.interact_size.y = 34.0;
+    s.spacing.scroll.bar_width = 6.0;
+    s.spacing.scroll.interact_handle_opacity = 0.6;
     for w in [&mut s.visuals.widgets.inactive, &mut s.visuals.widgets.hovered, &mut s.visuals.widgets.active, &mut s.visuals.widgets.open] {
         w.corner_radius = CornerRadius::same(8);
     }

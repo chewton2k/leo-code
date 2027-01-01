@@ -1939,7 +1939,7 @@ impl App {
             let toggle = toggle_button(ui, icon::COLUMNS, "Try two: ask two models and keep the better answer", "", both);
             self.hot.insert("try-two", toggle.rect);
             if toggle.clicked() {
-                self.second = (!both).then(|| self.default_second());
+                (self.second, self.second_picks) = ((!both).then(|| self.default_second()), None);
             }
             self.project_pills(ui, worktree);
         }
@@ -2115,12 +2115,16 @@ impl App {
     }
 
     pub(super) fn apply_choice(&self, t: &Thread, choice: &Choice) -> bool {
-        let shown = shown_choice(&self.core.lock(), t);
+        let (shown, unset) = {
+            let st = self.core.lock();
+            let t = st.thread(&t.id).unwrap_or(t);
+            (shown_choice(&st, t), t.effort.is_none())
+        };
         if *choice == shown || (choice.1 == AUTO && shown.1 == AUTO) {
             return true;
         }
         // An untouched effort stays the provider's default rather than becoming the "high" shown for it.
-        let keep = t.effort.is_none() && choice.2 == shown.2;
+        let keep = unset && choice.2 == shown.2;
         self.core.set_model(&t.id, choice.0, &choice.1, (!keep).then_some(choice.2.as_str()))
     }
 
@@ -2161,7 +2165,7 @@ impl App {
                 std::mem::swap(&mut app.effort, &mut second.2);
             };
             swap(self);
-            ui.push_id("second-model", |ui| self.model_menu(ui, Approve::Draft, &Provider::ALL));
+            ui.push_id("second-model", |ui| self.model_menu(ui, Approve::Second, &Provider::ALL));
             swap(self);
         });
         self.second = Some(second);

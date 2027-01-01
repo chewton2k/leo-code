@@ -87,7 +87,7 @@ fn queued_at(t: &Thread, prompt: &str) -> Option<usize> {
 }
 
 fn retargets(t: &Thread, s: &Schedule) -> bool {
-    t.provider == s.provider && !(t.auto && s.model == AUTO) && (t.model != s.model || t.effort != s.effort)
+    t.provider == s.provider && !(t.auto && s.model == AUTO) && (t.model != s.model || t.effort != s.effort || crate::options::ultracode(&t.options))
 }
 
 fn await_run(t: &mut Thread, s: &Schedule) {
@@ -447,7 +447,7 @@ impl Core {
         if !queued {
             self.update(|st| unqueue_prompt(st, &Schedule { target: Some(thread.clone()), ..s.clone() }));
             if self.lock().thread(&thread).is_some_and(|t| retargets(t, &s)) {
-                self.set_model(&thread, s.provider, &s.model, s.effort.as_deref());
+                self.set_plain_model(&thread, s.provider, &s.model, s.effort.as_deref());
             }
         }
         self.update(|st| {

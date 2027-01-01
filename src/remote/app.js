@@ -1822,7 +1822,8 @@ function optionWords(choice) {
 function defaultChoiceFor(projectId) {
   const cat = currentCatalog();
   const saved = newChoices.get(isRemoteMac(activeMac()) ? `${activeMac()}:${projectId}` : projectId);
-  if (saved && cat.providers.some((p) => p.id === saved.provider)) return saved;
+  const offered = saved && cat.providers.find((p) => p.id === saved.provider);
+  if (offered && (saved.model === "auto" || offered.models.some((m) => m.id === saved.model))) return saved;
   const prov = cat.providers.find((p) => p.id === cat.defaultProvider) || cat.providers[0];
   if (!prov) return { provider: "", model: "", effort: "" };
   const model = prov.models.some((m) => m.id === cat.defaultModel)
@@ -2841,7 +2842,7 @@ function renderPicker() {
     return opt;
   });
   if (extras.some((option) => option.id === "ultracode")) {
-    const opt = el("option", "", "Ultracode");
+    const opt = el("option", "", "Ultracode (Extra High)");
     opt.value = "ultracode";
     opts.push(opt);
   }

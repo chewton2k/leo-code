@@ -86,8 +86,8 @@ pub fn claude(model: &str) -> Vec<Extra> {
 
 fn allowed(t: &Thread, mut extras: Vec<Extra>) -> Vec<Extra> {
     extras.retain(|extra| match extra.id.as_str() {
-        ULTRACODE => !t.leads_only_through_leo() && !t.walled && !t.fixing(),
-        CYBER => !t.fixing(),
+        ULTRACODE => !t.leads_only_through_leo() && !t.walled && !t.fixing() && !t.on_fork(),
+        CYBER => !t.fixing() && !t.on_fork(),
         _ => true,
     });
     extras
@@ -114,11 +114,32 @@ impl State {
     }
 
     pub fn extras_with(&self, t: &Thread, provider: Provider, model: &str) -> Vec<Extra> {
-        allowed(t, self.offer(provider, model).extras)
+        let mut extras = allowed(t, self.offer(provider, model).extras);
+        if crate::core::from_fork(self, &t.id) {
+            extras.retain(|extra| !matches!(extra.id.as_str(), ULTRACODE | CYBER));
+        }
+        extras
     }
 
     pub fn picks_for(&self, t: &Thread) -> Picks {
-        picks(t, self.offer(t.provider, t.run_model()).extras)
+        picks(t, self.extras_for(t))
+    }
+
+    pub fn picks_on(&self, thread: &str, provider: Provider, model: &str) -> Picks {
+        let own = self.thread(thread).filter(|t| t.provider == provider && t.model == model && !t.auto);
+        own.map_or_else(|| self.last_picks(model), |t| t.options.clone())
+    }
+
+    pub fn fit_run_effort(&self, t: &mut Thread) {
+        if !self.offers.contains_key(t.run_model()) {
+            return;
+        }
+        let fit = |effort: &str| self.fit_effort(t.provider, t.run_model(), effort);
+        let (own, backup) = (t.effort.as_deref().map(fit), t.overload.backup.as_ref().map(|(_, effort)| fit(effort)));
+        t.effort = own.filter(|effort| !effort.is_empty());
+        if let (Some((_, effort)), Some(fit)) = (&mut t.overload.backup, backup) {
+            *effort = fit;
+        }
     }
 
     pub fn level_word(&self, t: &Thread) -> Option<String> {
@@ -163,6 +184,9 @@ mod tests {
         assert_eq!(st.picks_for(&t)[SPEED], "standard");
         (t.auto, t.walled) = (false, true);
         assert_eq!(st.picks_for(&t).get(ULTRACODE), None, "it splits work outside leo's own walls");
+        (t.walled, t.cwd) = (false, Some("/Users/x/.leo/worktrees/pr-7".into()));
+        assert_eq!((st.picks_for(&t).get(ULTRACODE), st.level_word(&t)), (None, None), "a stranger's files never get it, so it is not shown");
+        (t.walled, t.cwd) = (true, None);
         assert!(!serde_json::to_string(&Thread { options: Picks::new(), ..t }).unwrap().contains("options"));
     }
 }

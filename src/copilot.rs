@@ -1,4 +1,5 @@
 use crate::core::{Core, TurnEnd, unix_now};
+use crate::github::one_line;
 use crate::options::{self, Choice, Extra, Offer};
 use crate::state::{Item, Kind, Provider, QUESTION, Question, ShellCommand, State, Status, Step, StepStatus, Thread, WallPlan, short_tokens, thread_dir, truncate};
 use copilot_sdk::{self as sdk, Client, ClientMode, CreateSessionOptions, ResumeSessionOptions, SessionId, session::Session};
@@ -43,7 +44,7 @@ pub struct Account {
 }
 
 const LONG: &str = "long_context";
-const ROUTED: &str = "routed:";
+pub(crate) const ROUTED: &str = "copilot-route";
 
 struct Contexts {
     usual: u64,
@@ -1188,7 +1189,7 @@ fn event(store: &crate::store::Store, t: &mut Thread, servers: &[String], kind: 
             let model = field(d, "responseModel").filter(|s| *s != "auto").unwrap_or(required("model")?);
             if model != "auto" && !t.served_models.iter().any(|m| m == model) {
                 t.served_models.push(model.into());
-                if routed(t) != Some(model) {
+                if t.harness.routed.as_deref() != Some(model) {
                     t.items.push(Item::new(Kind::Notice, format!("Copilot used {model}")));
                 }
             }
@@ -1283,16 +1284,22 @@ fn event(store: &crate::store::Store, t: &mut Thread, servers: &[String], kind: 
     Ok(())
 }
 
-fn routed(t: &Thread) -> Option<&str> {
-    t.items.iter().rev().find_map(|i| i.id.strip_prefix(ROUTED)?.rsplit_once(':')).map(|(model, _)| model)
+fn route(e: &sdk::SessionEvent) -> Option<&str> {
+    let whole_chat = e.event_type == "session.auto_mode_resolved" && e.agent_id.is_none();
+    field(&e.data, "chosenModel").filter(|_| whole_chat)
 }
 
-fn show_route(t: &mut Thread, d: &Value, name: &str) {
-    let Some(model) = field(d, "chosenModel").filter(|m| t.model == "copilot:auto" && routed(t) != Some(*m)) else { return };
-    let said = field(d, "selectionReason").and_then(|s| s.lines().map(str::trim).find(|line| !line.is_empty()));
-    let mut i = Item::new(Kind::Notice, said.map_or_else(|| format!("Routing to {name}"), |line| truncate(line, 300).to_string()));
-    i.id = format!("{ROUTED}{model}:{}", i.id);
+fn show_route(t: &mut Thread, d: &Value, model: &str, name: &str) {
+    if t.model != "copilot:auto" || t.harness.routed.as_deref() == Some(model) {
+        return;
+    }
+    let (name, said) = (one_line(name, 60), one_line(field(d, "selectionReason").unwrap_or_default(), 200));
+    let named = [model, &name].iter().any(|word| said.to_lowercase().contains(&word.to_lowercase()));
+    let text = if said.is_empty() { format!("Routing to {name}") } else if named { said } else { format!("{said} · {name}") };
+    let mut i = Item::new(Kind::Notice, text);
+    i.detail = ROUTED.into();
     t.items.push(i);
+    t.harness.routed = Some(model.into());
 }
 
 impl Host {
@@ -1451,7 +1458,7 @@ impl Host {
                 }
             };
             let d = &e.data;
-            if !seen.insert(e.id) {
+            if !seen.insert(e.id.clone()) {
                 continue;
             }
             if e.event_type == "session.idle" {
@@ -1488,10 +1495,9 @@ impl Host {
             {
                 self.core.apply_plan(&self.id, self.turn, |plan| *plan = steps(todos.rows));
             }
-            if e.event_type == "session.auto_mode_resolved" && e.agent_id.is_none() {
-                let id = format!("copilot:{}", field(d, "chosenModel").unwrap_or_default());
-                let name = crate::state::model_label(&self.core.lock(), &id).trim_start_matches("copilot:").to_string();
-                self.core.edit_turn(&self.id, self.turn, |t| show_route(t, d, &name));
+            if let Some(model) = route(&e) {
+                let name = crate::state::model_label(&self.core.lock(), &format!("copilot:{model}")).trim_start_matches("copilot:").to_string();
+                self.core.edit_turn(&self.id, self.turn, |t| show_route(t, d, model, &name));
             }
             let mut result = Ok(());
             if !self.core.edit_turn(&self.id, self.turn, |t| result = event(&self.core.store, t, self.servers(), &e.event_type, d)) {
@@ -1702,7 +1708,7 @@ impl Reader {
         let mut seen = HashSet::new();
         loop {
             let e = events.recv().await.map_err(|e| format!("Copilot event stream stopped: {e:?}"))?;
-            if !seen.insert(e.id) {
+            if !seen.insert(e.id.clone()) {
                 continue;
             }
             match e.event_type.as_str() {
@@ -2118,28 +2124,41 @@ pub(crate) mod tests {
     #[test]
     fn auto_says_where_it_routed_before_the_reply_and_only_when_that_changes() {
         let h = host();
+        let sent = |kind: &str, agent: Value, data: Value| -> sdk::SessionEvent {
+            serde_json::from_value(json!({"id": "e", "timestamp": "2027-01-01T00:00:00Z", "parentId": null, "type": kind, "agentId": agent, "data": data})).unwrap()
+        };
+        let resolved = |data: Value| sent("session.auto_mode_resolved", Value::Null, data);
+        let luna = resolved(json!({"chosenModel": "gpt-6-luna", "selectionReason": " Routing task to gpt-6-luna\n"}));
+        assert_eq!(route(&luna), Some("gpt-6-luna"));
+        assert_eq!(route(&resolved(json!({}))), None);
+        assert_eq!(route(&sent("session.auto_mode_resolved", json!("helper"), luna.data.clone())), None, "a helper's own route is not the chat's");
+        assert_eq!(route(&sent("assistant.message", Value::Null, luna.data.clone())), None);
         h.core.edit_turn(&h.id, h.turn, |t| {
             let lines = |t: &Thread| t.items.iter().filter(|i| i.kind == Kind::Notice).map(|i| i.text.clone()).collect::<Vec<_>>();
             let before = lines(t).len();
-            let luna = json!({"chosenModel": "gpt-6-luna", "selectionReason": " Routing task to gpt-6-luna\n"});
-            show_route(t, &luna, "GPT-6 Luna");
+            show_route(t, &luna.data, "gpt-6-luna", "GPT-6 Luna");
             event(&h.core.store, t, &[], "assistant.message", &json!({"messageId": "m", "content": "Hi"})).unwrap();
             event(&h.core.store, t, &[], "assistant.usage", &json!({"model": "auto", "responseModel": "gpt-6-luna"})).unwrap();
-            show_route(t, &luna, "GPT-6 Luna");
+            show_route(t, &luna.data, "gpt-6-luna", "GPT-6 Luna");
             assert_eq!(lines(t)[before..], ["Routing task to gpt-6-luna"], "GitHub's own words, once");
             let at = |t: &Thread, wanted: &str| t.items.iter().position(|i| i.text == wanted).unwrap();
             assert!(at(t, "Routing task to gpt-6-luna") < at(t, "Hi"));
             assert_eq!(t.served_models, ["gpt-6-luna"]);
-            show_route(t, &json!({"chosenModel": "claude-opus-5.6"}), "Claude Opus 5.6");
+            show_route(t, &json!({}), "claude-opus-5.6", "Claude Opus 5.6");
             event(&h.core.store, t, &[], "assistant.usage", &json!({"model": "auto", "responseModel": "gpt-5"})).unwrap();
-            show_route(t, &luna, "GPT-6 Luna");
-            assert_eq!(lines(t)[before + 1..], ["Routing to Claude Opus 5.6", "Copilot used gpt-5", "Routing task to gpt-6-luna"]);
+            show_route(t, &json!({"selectionReason": "Selected for\ncomplex reasoning"}), "gpt-6-luna", "GPT-6 Luna");
+            assert_eq!(lines(t)[before + 1..], ["Routing to Claude Opus 5.6", "Copilot used gpt-5", "Selected for complex reasoning · GPT-6 Luna"]);
+            show_route(t, &json!({"selectionReason": "x".repeat(900)}), "long", "Long");
+            assert!(!t.items.last().unwrap().text.contains('\n') && t.items.last().unwrap().text.chars().count() < 280);
             let shown = t.items.len();
-            show_route(t, &json!({}), "");
             t.model = "copilot:gpt-5".into();
-            show_route(t, &json!({"chosenModel": "gpt-5"}), "GPT-5");
+            show_route(t, &json!({}), "gpt-5", "GPT-5");
             assert_eq!(t.items.len(), shown, "a picked model is never announced");
         });
+        h.core.edit(&h.id, |t| (t.status, t.model) = (Status::Idle, "copilot:auto".into()));
+        h.core.set_model(&h.id, Provider::Copilot, "copilot:gpt-5", None);
+        h.core.set_model(&h.id, Provider::Copilot, "copilot:auto", None);
+        assert_eq!(h.core.lock().thread(&h.id).unwrap().harness.routed, None, "coming back to Auto says it again");
     }
 
     #[test]
