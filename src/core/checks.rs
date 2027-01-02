@@ -1029,6 +1029,7 @@ mod tests {
             self.core.edit(&self.id, |t| t.items.extend(ran));
             let turn = self.core.lock().thread(&self.id).unwrap().turn;
             self.core.end_turn(&self.id, turn, TurnEnd::Completed(None));
+            self.until("the turn ends", |t| t.turn != turn || !t.busy());
         }
 
         fn until(&self, what: &str, ok: impl Fn(&Thread) -> bool) {
