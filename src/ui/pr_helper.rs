@@ -1451,6 +1451,7 @@ impl Detail {
         (by, model, effort)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn compose_box(&mut self, ui: &mut Ui, app: &mut App, target: &Target, pull: &Arc<PullInfo>, state: &Session, signed: [bool; Provider::ALL.len()], busy: bool, focus: bool, start: &mut Option<(Action, String)>) {
         if focus {
             self.asking = true;

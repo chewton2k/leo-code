@@ -19,7 +19,7 @@ impl Core {
         Some(thread_dir(&st, t)).filter(|dir| !dir.is_empty()).ok_or_else(|| "this thread has no folder".into())
     }
 
-    fn rule(&self, thread: &str, deed: &Deed) -> Option<Say> {
+    pub(super) fn rule(&self, thread: &str, deed: &Deed) -> Option<Say> {
         let st = self.lock();
         st.thread(thread).and_then(|t| said(&st.rules(&t.project), deed))
     }
@@ -52,7 +52,7 @@ impl Core {
             return Err("body is too long".into());
         }
         let branch = crate::git::current_branch(&dir).ok_or("this folder is not on a branch; make one first")?;
-        if Some(&branch) == crate::git::default_branch(&dir).as_ref() || base == Some(branch.as_str()) {
+        if crate::gate::is_main(&branch, &dir) || base == Some(branch.as_str()) {
             return Err(format!("this folder is on {branch}; commit the work on its own branch first"));
         }
         if let Some(pr) = crate::git::pr_status(&dir, None)?.filter(|pr| pr.state == "OPEN") {
@@ -112,7 +112,7 @@ impl Core {
         if watch.number != pr.number && (watch.merge || watch.fix) {
             return Err(format!("leo is already watching #{} here; merge this one with gh, or wait until that one is merged", watch.number));
         }
-        self.set_pull_watch(thread, pr.number, |w| (w.merge, w.merge_head, w.merge_base) = (true, pr.head.clone(), pr.base.clone()));
+        self.set_pull_watch(thread, pr.number, |w| (w.merge, w.merge_head, w.merge_base, w.by_agent) = (true, pr.head.clone(), pr.base.clone(), w.by_agent || !w.merge));
         self.notice(thread, format!("Merges #{} when it is ready", pr.number));
         self.log_event("pr", thread, json!({"op": "merge when ready", "number": pr.number}));
         Ok(json!({"on": true, "number": pr.number, "ready": pr.can_merge(), "checks": pr.checks.len()}))

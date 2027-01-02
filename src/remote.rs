@@ -4148,7 +4148,7 @@ fn pr_watch(core: &Core, remote: &Remote, id: &str, body: &Value, token: &str, p
             if enabled && (pr.conflicting || t.fix_pending()) {
                 return Err(err(409, "Resolve conflicts or finish the current fix before turning on merging."));
             }
-            (watch.merge, watch.merge_head, watch.merge_base) = (enabled, pr.head, pr.base);
+            (watch.merge, watch.merge_head, watch.merge_base, watch.by_agent) = (enabled, pr.head, pr.base, false);
         }
         t.harness.pull = watch;
         core.store.save_meta(st);

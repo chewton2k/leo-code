@@ -34,6 +34,15 @@ pub(super) fn chip(ui: &Ui, left: f32, y: f32, name: &str, ink: Color32, most: f
 }
 
 impl Piece {
+    fn said(&self) -> Option<String> {
+        match self {
+            Piece::Icon(..) => None,
+            Piece::Words(words) | Piece::Chip(words, _) => Some(words.clone()),
+            Piece::Project(project) => Some(project.name.clone()),
+            Piece::Faces(faces) => Some(faces.iter().map(|(login, _)| login.as_str()).collect::<Vec<_>>().join(", ")),
+        }
+    }
+
     fn width(&self, ui: &Ui) -> f32 {
         match self {
             Piece::Icon(..) => ICON,
@@ -81,7 +90,7 @@ pub(super) struct Name<'a> {
 }
 
 pub(super) fn names(ui: &mut Ui, id: egui::Id, hint: &str, open: bool, mut rows: impl FnMut(&mut Ui, &str)) {
-    let mut query: String = ui.data(|d| d.get_temp(id)).unwrap_or_default();
+    let mut query: String = if open { String::new() } else { ui.data(|d| d.get_temp(id)).unwrap_or_default() };
     let field = menu_search(ui, &mut query, hint);
     if open {
         field.request_focus();
@@ -102,7 +111,13 @@ impl App {
         let caret = if name.drops { GAP + 11.0 } else { 0.0 };
         let width = widths.iter().sum::<f32>() + GAP * widths.len().saturating_sub(1) as f32 + caret + 2.0 * PAD;
         let (rect, response) = ui.allocate_exact_size(egui::vec2(width.max(HEIGHT), HEIGHT), Sense::click());
-        response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, response.enabled(), name.label));
+        response.widget_info(|| {
+            let mut said: Vec<String> = pieces.iter().filter_map(Piece::said).filter(|said| said != name.label).collect();
+            said.dedup();
+            let mut info = egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, response.enabled(), name.label);
+            info.current_text_value = (!said.is_empty()).then(|| said.join(" "));
+            info
+        });
         if !ui.is_rect_visible(rect) {
             return response;
         }

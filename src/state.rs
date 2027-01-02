@@ -973,6 +973,7 @@ pub struct PullWatch {
     /// The commit and base branch the person saw when they turned `merge` on.
     pub merge_head: String,
     pub merge_base: String,
+    pub by_agent: bool,
     pub fixing: Option<Fixing>,
     /// The pull request's commit leo last committed a fix on; automatic fixing waits there until it is pushed.
     pub committed: String,

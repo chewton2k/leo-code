@@ -328,6 +328,8 @@ impl App {
         if known.is_empty() {
             if self.rules.learning.is_some() {
                 quiet(ui, "Asking your tools what they can do…", p().faint);
+            } else if !self.core.lock().settings.tools.is_empty() {
+                quiet(ui, "Your tools did not say what they can do.", p().warn);
             } else if ui.add(secondary_button("Add a tool first")).clicked() {
                 self.open_connectors();
             }

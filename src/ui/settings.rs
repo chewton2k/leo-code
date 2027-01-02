@@ -2589,6 +2589,9 @@ impl App {
         if self.settings_tab != AGENTS_TAB {
             self.settle_profile_name(ctx);
         }
+        if !self.show_settings || self.settings_tab != CONNECTORS_TAB {
+            self.tools.read = false;
+        }
         if self.settings_tab != PROJECTS_TAB {
             self.settle_setup(ctx);
             ctx.data_mut(|d| d.remove::<String>(egui::Id::new(RESET_CONFIRM)));

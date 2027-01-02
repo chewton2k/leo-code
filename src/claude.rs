@@ -195,7 +195,7 @@ pub fn args(t: &Thread, prefs: &Settings, mcp_config: Option<&std::path::Path>, 
         }
     }
     denied_paths.push("CronCreate".into());
-    settings["permissions"] = json!({"deny": denied_paths, "ask": ["RemoteTrigger"]});
+    settings["permissions"] = json!({"deny": denied_paths, "ask": ["Bash", "mcp__*", "RemoteTrigger"]});
     if !fence.reach.open.is_empty() {
         settings["permissions"]["additionalDirectories"] = json!(fence.reach.open);
     }
@@ -204,7 +204,7 @@ pub fn args(t: &Thread, prefs: &Settings, mcp_config: Option<&std::path::Path>, 
         settings["sandbox"]["filesystem"]["denyWrite"] = json!(kept);
     }
     if t.walled {
-        settings["permissions"]["ask"] = json!(["Bash", "Edit", "Write", "NotebookEdit", "RemoteTrigger"]);
+        settings["permissions"]["ask"] = json!(["Bash", "mcp__*", "Edit", "Write", "NotebookEdit", "RemoteTrigger"]);
     }
     let picks = options::picks(t, options::claude(t.run_model()));
     let ultracode = !fence.foreign && options::ultracode(&picks);
@@ -2178,7 +2178,7 @@ pub(crate) mod tests {
         assert!(a.contains(&"--strict-mcp-config".to_string()));
         let settings: Value = serde_json::from_str(a.last().unwrap()).unwrap();
         assert_eq!(settings["permissions"]["deny"], json!(["Read(//other)", "Read(//other/**)", "Edit(//other)", "Edit(//other/**)", "CronCreate"]));
-        assert_eq!(settings["permissions"]["ask"], json!(["Bash", "Edit", "Write", "NotebookEdit", "RemoteTrigger"]));
+        assert_eq!(settings["permissions"]["ask"], json!(["Bash", "mcp__*", "Edit", "Write", "NotebookEdit", "RemoteTrigger"]));
     }
 
     #[test]

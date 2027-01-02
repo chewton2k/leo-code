@@ -378,8 +378,13 @@ impl Core {
             let st = self.lock();
             st.thread(thread).is_some_and(|t| t.harness.pull.merge && t.harness.pull.number == pr.number && free(&st, t) && !t.uncommitted())
         };
-        if !still {
+        let refused = self.lock().thread(thread).is_some_and(|t| t.harness.pull.by_agent) && self.rule(thread, &crate::gate::Deed::Merge) == Some(crate::gate::Say::Block);
+        if !still || refused {
             self.run_pull(thread, |run| run.merging = false);
+            if still {
+                self.set_pull_watch(thread, pr.number, |w| w.merge = false);
+                self.notice(thread, format!("Your rules now block merging, so #{} stays open", pr.number));
+            }
             return;
         }
         let method = self.lock().settings.merge_method;
@@ -884,6 +889,41 @@ mod tests {
         core.merge_ready(&id, "/nowhere", &pr(CheckState::Passed));
         assert!(core.lock().thread(&id).unwrap().harness.pull.merge);
         assert!(!core.run_pull(&id, |run| run.merging));
+    }
+
+    #[test]
+    fn a_merge_an_agent_asked_for_stops_when_the_person_blocks_merging() {
+        use crate::gate::{Deed, Rule, Say};
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        core.set_pull_watch(&id, 42, |w| (w.merge, w.by_agent) = (true, true));
+        core.update(|st| st.settings.rules = vec![Rule { deed: Deed::Merge, say: Say::Block }]);
+        core.merge_ready(&id, "/nowhere", &pr(CheckState::Passed));
+        let t = core.lock().thread(&id).unwrap().clone();
+        assert!(!t.harness.pull.merge);
+        assert!(t.items.last().unwrap().text.contains("rules now block merging"), "{:?}", t.items.last());
+    }
+
+    #[test]
+    fn allowing_merges_covers_only_a_lead_in_the_persons_own_folder() {
+        use crate::gate::{Deed, Rule, Say, Verdict};
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        core.update(|st| st.settings.rules = vec![Rule { deed: Deed::Merge, say: Say::Allow }]);
+        let input = [serde_json::json!({"command": "gh pr merge 42 --squash"})];
+        let merges = || core.decide(&id, Verdict::Allow, Some(true), "Bash", &input, "/tmp") == Verdict::Allow;
+        assert!(merges());
+        for (on, off) in [
+            ((|t| t.walled = true) as fn(&mut Thread), (|t| t.walled = false) as fn(&mut Thread)),
+            (|t| t.scout = true, |t| t.scout = false),
+            (|t| t.ask_push = true, |t| t.ask_push = false),
+            (|t| t.parent = Some("lead".into()), |t| t.parent = None),
+        ] {
+            core.edit(&id, on);
+            assert!(!merges());
+            core.edit(&id, off);
+        }
+        assert!(merges());
     }
 
     #[test]

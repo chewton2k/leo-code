@@ -796,7 +796,7 @@ impl App {
                 self.hot.insert("pr-ready-yes", on.rect);
                 if on.clicked() {
                     self.side.confirm_ready = None;
-                    self.core.set_pull_watch(&t.id, pr.number, |w| (w.merge, w.merge_head, w.merge_base) = (true, pr.head.clone(), pr.base.clone()));
+                    self.core.set_pull_watch(&t.id, pr.number, |w| (w.merge, w.merge_head, w.merge_base, w.by_agent) = (true, pr.head.clone(), pr.base.clone(), false));
                 }
                 if ui.button("Cancel").clicked() {
                     self.side.confirm_ready = None;

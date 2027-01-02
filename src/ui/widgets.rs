@@ -446,6 +446,8 @@ pub(super) fn drop_button<'a>(ui: &mut Ui, name: &str, parts: impl egui::IntoAto
 }
 
 pub(super) fn outlined<'a>(ui: &mut Ui, name: &str, parts: impl egui::IntoAtoms<'a>) -> egui::Response {
+    let parts = parts.into_atoms();
+    let said = parts.text().map(|text| text.chars().filter(|c| !matches!(c, '\u{e000}'..='\u{f8ff}')).collect::<String>().trim().to_string()).filter(|said| !said.is_empty() && said != name);
     let response = ui.scope(|ui| {
         let style = ui.style_mut();
         style.spacing.button_padding = egui::vec2(9.0, 4.0);
@@ -457,13 +459,18 @@ pub(super) fn outlined<'a>(ui: &mut Ui, name: &str, parts: impl egui::IntoAtoms<
         ui.add(egui::Button::new(parts).gap(7.0).truncate().corner_radius(8).min_size(egui::vec2(30.0, 30.0)))
     });
     let response = response.inner;
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, response.enabled(), name));
+    response.widget_info(|| {
+        let mut info = egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, response.enabled(), name);
+        info.current_text_value = said.clone();
+        info
+    });
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 pub(super) fn drop_list<'a, R>(ui: &mut Ui, name: &str, parts: impl egui::IntoAtoms<'a>, rows: impl FnOnce(&mut Ui) -> R) -> egui::InnerResponse<Option<R>> {
+    let side = if ui.layout().prefer_right_to_left() { egui::RectAlign::BOTTOM_END } else { egui::RectAlign::BOTTOM_START };
     let response = drop_button(ui, name, parts);
-    let shown = egui::Popup::menu(&response).show(|ui| {
+    let shown = egui::Popup::menu(&response).align(side).show(|ui| {
         menu_list(ui);
         menu_scroll(ui, rows)
     });

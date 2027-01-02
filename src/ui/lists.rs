@@ -9,6 +9,8 @@ const AFTER_FAILURE: Duration = Duration::from_secs(8);
 const WIDTH: f32 = 980.0;
 const SPLIT: f32 = 900.0;
 const WORDS: f32 = 640.0;
+const PICK: f32 = 70.0;
+const SEARCH: f32 = 140.0;
 const ROW: f32 = 56.0;
 const HEAD: f32 = 34.0;
 const PAD: f32 = 12.0;
@@ -292,6 +294,7 @@ fn rows_loading(ui: &mut Ui) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_row(ui: &mut Ui, row: &Listed, home: Option<(&mut App, &Project, &str)>, mark: Option<&Mark>, sort: Sort, now: i64, rect: egui::Rect, offers_start: bool) -> bool {
     let (first, second) = (rect.top() + 19.0, rect.top() + 39.0);
     let (left, text) = (rect.left() + PAD, rect.left() + PAD + 26.0);
@@ -471,9 +474,13 @@ impl App {
     }
 
     fn list_tools(&mut self, ui: &mut Ui, pull: bool) {
-        let roomy = ui.available_width() >= WORDS;
         let homes = self.list_homes();
         let mut page = std::mem::take(&mut self.lists.pages[usize::from(pull)]);
+        if !homes.is_empty() {
+            page.repo.take_if(|repo| !homes.iter().any(|(name, ..)| name.eq_ignore_ascii_case(repo)));
+        }
+        let picks = [page.repo.is_some(), !page.labels.is_empty(), !page.people.is_empty()].into_iter().filter(|on| *on).count();
+        let roomy = ui.available_width() >= WORDS + PICK * picks as f32;
         let fetch = &page.shelves[page.view.shelf() as usize];
         let rows = fetch.found.as_ref().map(|found| found.rows.as_slice()).unwrap_or_default();
         let (labels, people) = (labels_in(rows), people_in(rows));
@@ -491,7 +498,8 @@ impl App {
                 pieces.push(Piece::Words(if roomy { format!("{count} picked") } else { count.to_string() }));
             }
         };
-        let mut refresh = false;
+        let (mut refresh, mut beside) = (false, true);
+        let (find, hint) = (egui::Id::new(("list-search", pull)), if pull { "Search pull requests" } else { "Search issues" });
         ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), filters::HEIGHT), Layout::right_to_left(Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             let hint = if idle { "Refresh" } else { "Refreshing" };
@@ -515,7 +523,8 @@ impl App {
 
             let ink_of = |name: &str| labels.get(name).map_or(p().muted, |rgb| label_color(*rgb));
             let mut pieces = match page.labels.first() {
-                Some(first) => vec![Piece::Chip(first.clone(), ink_of(first))],
+                Some(first) if roomy => vec![Piece::Chip(first.clone(), ink_of(first))],
+                Some(first) => vec![Piece::Icon(icon::TAG, ink_of(first))],
                 None => worded(vec![plain(icon::TAG)], "Label"),
             };
             more(&mut pieces, page.labels.len());
@@ -610,9 +619,15 @@ impl App {
                     }
                 }
             });
-            let hint = if pull { "Search pull requests" } else { "Search issues" };
-            search_bar(ui, egui::Id::new(("list-search", pull)), &mut page.query, hint);
+            beside = ui.available_width() >= SEARCH;
+            if beside {
+                search_bar(ui, find, &mut page.query, hint);
+            }
         });
+        if !beside {
+            ui.add_space(8.0);
+            search_bar(ui, find, &mut page.query, hint);
+        }
         self.lists.pages[usize::from(pull)] = page;
         if refresh {
             self.refresh_list(ui.ctx(), pull, true);

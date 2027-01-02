@@ -163,10 +163,9 @@ fn trusted_shell_hook(list: &Value, command: &str) -> Option<Value> {
 
 fn start_server(core: &Arc<Core>) -> Result<Arc<Server>, String> {
     let home = std::env::var("HOME").unwrap_or_else(|_| "/".into());
-    let hook = crate::compact::hook_command_for("codex").map(|command| match core.mcp.get().and_then(crate::mcp::Endpoint::hook_file) {
-        Some(file) => format!("{command} {}", crate::compact::quote(&file.to_string_lossy())),
-        None => command,
-    });
+    let hook = crate::compact::hook_command_for("codex")
+        .zip(core.mcp.get().and_then(crate::mcp::Endpoint::hook_file))
+        .map(|(command, file)| format!("{command} {}", crate::compact::quote(&file.to_string_lossy())));
     // Codex otherwise offers its question tool only in plan mode.
     let mut args = vec!["app-server".into(), "-c".into(), "features.default_mode_request_user_input=true".into()];
     if let Some(command) = &hook {
@@ -224,10 +223,12 @@ fn start_server(core: &Arc<Core>) -> Result<Arc<Server>, String> {
         return Err(e);
     }
     if let Some(command) = hook
-        && let Ok(list) = server.request("hooks/list", json!({"cwds": [home]}), Duration::from_secs(3))
+        && let Ok(list) = server.request("hooks/list", json!({"cwds": [home]}), Duration::from_secs(10))
         && let Some(config) = trusted_shell_hook(&list, &command)
     {
         let _ = server.shell_hook.set(config);
+    } else {
+        core.log_event("codex_hook_missing", "", json!({"pid": pid}));
     }
     let mut slot = core.codex.lock().unwrap();
     if server.closed.load(Ordering::Relaxed) {
@@ -555,10 +556,11 @@ fn open(core: &Arc<Core>, id: &str, number: u64) -> Result<Option<Session>, Stri
         }
     }
     set_reply_style(&mut params, core.lock().settings.terse_replies, t.is_worker());
-    if !t.scout
-        && let Some(hook) = srv.shell_hook.get()
-    {
-        params["config"]["hooks"] = hook.clone();
+    if !t.scout {
+        match srv.shell_hook.get() {
+            Some(hook) => params["config"]["hooks"] = hook.clone(),
+            None => params["approvalPolicy"] = json!("untrusted"),
+        }
     }
     let mut fresh = None;
     let codex_id = match &t.session {
@@ -1856,6 +1858,7 @@ fn apply(core: &Arc<Core>, srv: &Server, id: &str, number: u64, ev: Ev) {
             let mut contained = Verdict::Allow;
             let mut at = project.clone();
             let mut asked = Vec::new();
+            let mut whole = None;
             let mut shell = None;
             let mut change = None;
             let shell_asked = matches!(kind, ApprovalKind::Command { .. });
@@ -1884,6 +1887,7 @@ fn apply(core: &Arc<Core>, srv: &Server, id: &str, number: u64, ev: Ev) {
                         contained = crate::gate::fix_guard(t, "Bash", &json!({"dangerouslyDisableSandbox": true}), &project);
                     }
                     if !typed && !escalates && !detail.trim().is_empty() {
+                        whole = Some(json!({"command": detail}));
                         shell = Some(crate::state::ShellCommand {
                             provider: Provider::Codex, command: detail.clone(), cwd: base.to_string_lossy().into_owned(), outside_sandbox: true,
                         });
@@ -1929,7 +1933,8 @@ fn apply(core: &Arc<Core>, srv: &Server, id: &str, number: u64, ev: Ev) {
                 explain_block(core, id, number, why);
                 return;
             }
-            let told = !foreign && inputs.iter().any(|input| srv.cleared(id, number, "Bash", input)) && core.lock().thread(id).is_some_and(Thread::can_remember_command);
+            let told = !foreign && matches!(verdict, Verdict::Ask(why) if whole.as_ref().is_some_and(|input| srv.cleared(id, number, ("Bash", input), &at, why)))
+                && core.lock().thread(id).is_some_and(Thread::can_remember_command);
             if told && !stopping || shell.as_ref().is_some_and(|cmd| core.lock().thread(id).is_some_and(|t| t.active_turn(number) && t.status != Status::Stopping && t.command_allowed(cmd))) {
                 core.log_event("approval", id, json!({"how": "auto", "rule": "allowed here"}));
                 answer(srv, &request, true);
@@ -1968,7 +1973,7 @@ fn apply(core: &Arc<Core>, srv: &Server, id: &str, number: u64, ev: Ev) {
                 (settled, guards, t.is_none_or(|t| t.status == Status::Stopping), t.map(|t| thread_dir(&st, t)).unwrap_or_default())
             };
             let verdict = match core.decide(id, settled, free, &name, std::slice::from_ref(&input), &cwd).max(guards) {
-                crate::gate::Verdict::Ask(_) if srv.cleared(id, number, &name, &input) && core.lock().thread(id).is_some_and(Thread::can_remember_command) => crate::gate::Verdict::Allow,
+                crate::gate::Verdict::Ask(why) if srv.cleared(id, number, (&name, &input), &cwd, why) && core.lock().thread(id).is_some_and(Thread::can_remember_command) => crate::gate::Verdict::Allow,
                 verdict => verdict,
             };
             match verdict {

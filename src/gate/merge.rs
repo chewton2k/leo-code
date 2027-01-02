@@ -34,11 +34,11 @@ pub fn merge_guard(t: &Thread, free: Option<bool>, tool: &str, cmd: &str) -> Ver
     if free == Some(false) { Verdict::Block(MERGES) } else { Verdict::Ask(MERGES) }
 }
 
-pub fn merge_rule(t: &Thread, rules: &[Rule], free: Option<bool>, tool: &str, cmd: &str) -> (Option<Deed>, Verdict) {
+pub fn merge_rule(t: &Thread, rules: &[Rule], trusted: bool, free: Option<bool>, tool: &str, cmd: &str) -> (Option<Deed>, Verdict) {
     let Some(target) = merging(tool, cmd) else { return (None, Verdict::Allow) };
     let verdict = match said(rules, &Deed::Merge) {
         Some(Say::Block) => Verdict::Block(REFUSED),
-        Some(Say::Allow) if !target.forced => Verdict::Allow,
+        Some(Say::Allow) if trusted && !target.forced => Verdict::Allow,
         _ => merge_guard(t, free, tool, cmd),
     };
     (Some(Deed::Merge), verdict)

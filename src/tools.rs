@@ -477,13 +477,63 @@ fn codex_servers(config: &str) -> Vec<Found> {
     found
 }
 
+fn joined<'a>(words: impl Iterator<Item = &'a str>) -> String {
+    let plain = |word: &str| word.chars().all(|c| c.is_ascii_alphanumeric() || "-_./:@=,+%".contains(c));
+    words.map(|word| if plain(word) { word.to_string() } else { crate::compact::quote(word) }).collect::<Vec<_>>().join(" ")
+}
+
+fn names_a_secret(name: &str) -> bool {
+    let name = name.to_lowercase();
+    name.split(|c: char| !c.is_ascii_alphanumeric()).any(|word| {
+        matches!(word, "auth" | "authorization" | "bearer" | "pass" | "pat" | "sig" | "signature" | "jwt") || ["key", "token", "secret", "password", "passwd", "credential", "credentials"].iter().any(|end| word.ends_with(end))
+    })
+}
+
+fn open_address(url: &str) -> String {
+    let (url, mark) = url.split_once('#').map_or((url, None), |(url, mark)| (url, Some(mark)));
+    let (place, query) = url.split_once('?').unwrap_or((url, ""));
+    let host = place.find("://").map_or(0, |at| at + 3);
+    let end = place[host..].find('/').map_or(place.len(), |at| host + at);
+    let user = place[host..end].rfind('@').map_or(host, |at| host + at + 1);
+    let held = |part: &str| names_a_secret(part.split('=').next().unwrap_or_default()) || crate::memory::looks_secret(part);
+    let kept = query.split('&').filter(|part| !part.is_empty() && !held(part)).collect::<Vec<_>>().join("&");
+    let mark = mark.filter(|mark| !held(mark));
+    format!("{}{}{}{kept}{}{}", &place[..host], &place[user..], if kept.is_empty() { "" } else { "?" }, if mark.is_some() { "#" } else { "" }, mark.unwrap_or_default())
+}
+
+fn open_command(command: &str) -> String {
+    let mut out: Vec<String> = vec![];
+    let mut words = shlex::split(command).unwrap_or_default().into_iter().peekable();
+    while let Some(word) = words.next() {
+        let (name, value) = word.split_once('=').map_or((word.as_str(), None), |(name, value)| (name, Some(value)));
+        let flag = word.starts_with('-');
+        if word.contains("://") {
+            out.push(open_address(&word));
+        } else if word.split_once(':').is_some_and(|(name, value)| names_a_secret(name) && !value.trim().is_empty()) || crate::memory::looks_secret(&word) && value.is_none() {
+            out.pop_if(|before| before.starts_with('-'));
+        } else if names_a_secret(name) && flag {
+            if value.is_none() {
+                words.next_if(|next| !next.starts_with('-'));
+            }
+        } else if value.is_some() && (names_a_secret(name) || crate::memory::looks_secret(&word)) {
+            out.push(name.into());
+        } else {
+            out.push(word);
+        }
+    }
+    joined(out.iter().map(String::as_str))
+}
+
+pub fn shown(at: &str, runs: bool) -> String {
+    let open = if runs { open_command(at) } else { open_address(at).split(['?', '#']).next().unwrap_or_default().to_string() };
+    crate::remote::masked(&[], &open)
+}
+
 fn goes(name: String, at: &Value) -> Own {
     let text = |key: &str| at[key].as_str().filter(|text| !text.contains(char::is_control)).unwrap_or_default();
     let url = ["url", "serverUrl", "httpUrl"].into_iter().map(text).find(|url| !url.is_empty()).unwrap_or_default();
     let args = at["args"].as_array().into_iter().flatten().filter_map(Value::as_str);
-    let plain = |word: &str| word.chars().all(|c| c.is_ascii_alphanumeric() || "-_./:@=,+%".contains(c));
-    let words = std::iter::once(text("command")).chain(args).filter(|word| !word.is_empty());
-    let command = words.map(|word| if plain(word) { word.to_string() } else { crate::compact::quote(word) }).collect::<Vec<_>>().join(" ");
+    let command = joined(std::iter::once(text("command")).chain(args).filter(|word| !word.is_empty()));
     let mut secrets = at[if url.is_empty() { "env" } else { "headers" }].as_object().into_iter().flatten().map(|(name, _)| name.clone());
     let secret_name = secrets.next().filter(|_| secrets.next().is_none()).unwrap_or_default();
     Own { name, at: if url.is_empty() { command } else { url.into() }, runs: url.is_empty(), secret_name, by: vec![] }
@@ -507,12 +557,13 @@ fn grouped(found: [(Provider, Vec<Found>); 4]) -> Vec<Own> {
 
 impl Own {
     pub fn shown(&self) -> String {
-        let at = if self.runs { self.at.as_str() } else { self.at.split(['?', '#']).next().unwrap_or_default() };
-        crate::remote::masked(&[], at)
+        shown(&self.at, self.runs)
     }
 
-    pub fn draft(&self) -> Draft {
-        Draft { name: self.name.clone(), runs: self.runs, at: self.at.clone(), secret_name: self.secret_name.clone(), secret: String::new() }
+    pub fn draft(&self) -> (Draft, bool) {
+        let at = if self.runs { open_command(&self.at) } else { open_address(&self.at) };
+        let left_out = at != self.at;
+        (Draft { name: self.name.clone(), runs: self.runs, at, secret_name: self.secret_name.clone(), secret: String::new() }, left_out)
     }
 }
 
@@ -739,6 +790,30 @@ mod tests {
             ("hidden", String::new(), &[Provider::Claude][..]),
             ("my.notes", "notes --all".into(), &[Provider::Codex][..]),
         ]);
-        assert_eq!(goes("browser".into(), &claude["projects"]["/work/app"]["mcpServers"]["browser"]).draft().secret_name, "KEY");
+        assert_eq!(goes("browser".into(), &claude["projects"]["/work/app"]["mcpServers"]["browser"]).draft().0.secret_name, "KEY");
+    }
+
+    #[test]
+    fn a_shared_tool_leaves_its_keys_behind() {
+        let drafted = |at: &str, runs| {
+            let (draft, left_out) = Own { name: "x".into(), at: at.into(), runs, secret_name: String::new(), by: vec![] }.draft();
+            (draft.at, left_out)
+        };
+        for (at, left) in [
+            ("https://a.b/mcp?apiKey=hush&team=2", "https://a.b/mcp?team=2"), ("https://a.b/mcp?access_token=hush", "https://a.b/mcp"), ("https://me:hush@a.b/mcp", "https://a.b/mcp"), ("https://a.b/mcp#token=hush", "https://a.b/mcp"),
+        ] {
+            assert_eq!(drafted(at, false), (left.into(), true), "{at}");
+            assert!(!shown(at, false).contains("hush"));
+        }
+        for (at, left) in [
+            ("npx tool --api-key hush --all", "npx tool --all"), ("npx tool --token=hush", "npx tool"), ("npx mcp-remote https://a.b/mcp?key=hush", "npx mcp-remote https://a.b/mcp"),
+            ("npx mcp-remote https://a.b --header 'Authorization: Bearer hush'", "npx mcp-remote https://a.b"), ("docker run -e API_TOKEN=hush image", "docker run -e API_TOKEN image"), ("db-mcp postgres://me:hush@db/app", "db-mcp postgres://db/app"), ("x --url=https://a.b/?sig=hush", "x --url=https://a.b/"),
+        ] {
+            assert_eq!(drafted(at, true), (left.into(), true), "{at}");
+            assert!(!shown(at, true).contains("hush"));
+        }
+        for (at, runs) in [("https://a.b/mcp?team=2#top", false), ("npx -y 'the browser' --author me", true), ("docker run -e API_TOKEN image", true)] {
+            assert_eq!(drafted(at, runs), (at.into(), false), "{at}");
+        }
     }
 }

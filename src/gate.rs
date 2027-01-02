@@ -11,7 +11,7 @@ mod rules;
 pub(crate) use merge::{asked_to_merge, may_merge_pull, merge_rule};
 use merge::MERGES;
 pub use rules::{Deed, Rule, Say, said, set};
-pub(crate) use rules::{deeds, loosened, ruled};
+pub(crate) use rules::{deeds, is_main, loosened, ruled};
 use rules::REFUSED;
 
 /// Never run, whoever is watching: the agent is told why and keeps working.
@@ -158,7 +158,7 @@ fn clean(word: &str) -> String {
     word.chars().filter(|c| !matches!(c, '\'' | '"' | '\\')).collect()
 }
 
-fn basename(word: &str) -> &str {
+pub(crate) fn basename(word: &str) -> &str {
     word.rsplit('/').next().unwrap_or(word)
 }
 
@@ -267,7 +267,7 @@ fn protected(word: &str, project: Bounds) -> Verdict {
         }
         let rc = path.strip_prefix("~/.").is_some_and(|name| name.ends_with("rc") && !name.contains('/'));
         if (hit && home) || rc {
-            verdict = verdict.max(Verdict::Block("touches your SSH keys, shell or agent config"));
+            verdict = verdict.max(project.elsewhere("touches your SSH keys, shell or agent config"));
         } else if hit {
             verdict = verdict.max(Verdict::Ask("touches repo metadata, agent config or secrets"));
         }
@@ -359,27 +359,36 @@ pub struct Bounds<'a> {
     own: &'a str,
     repos: &'a [PathBuf],
     closed: bool,
+    contained: bool,
 }
 
 impl<'a> From<&'a str> for Bounds<'a> {
     fn from(own: &'a str) -> Self {
-        Bounds { own, repos: &[], closed: false }
+        Bounds { own, repos: &[], closed: false, contained: false }
     }
 }
 
 impl<'a> From<&'a String> for Bounds<'a> {
     fn from(own: &'a String) -> Self {
-        Bounds { own, repos: &[], closed: false }
+        Bounds { own, repos: &[], closed: false, contained: false }
     }
 }
 
 impl<'a> Bounds<'a> {
     pub fn new(own: &'a str, repos: &'a [PathBuf]) -> Self {
-        Bounds { own, repos, closed: false }
+        Bounds { own, repos, closed: false, contained: false }
     }
 
     pub fn closed(self, closed: bool) -> Self {
         Bounds { closed: self.closed || closed, ..self }
+    }
+
+    pub fn contained(self) -> Self {
+        Bounds { contained: true, ..self }
+    }
+
+    fn elsewhere(self, why: &'static str) -> Verdict {
+        if self.contained { Verdict::Ask(why) } else { Verdict::Block(why) }
     }
 
     fn trusts(self, dir: &Path) -> bool {
@@ -547,7 +556,7 @@ fn judge_inline(code: &str, python: bool, project: Bounds, cwd: Option<&Path>) -
                 verdict = verdict.max(Verdict::Block("runs inline code that deletes or moves the project or its history"));
             }
             Err(Verdict::Block(_)) if (lit.starts_with('/') && !joined || lit.starts_with('~')) && !temp_path(lit) => {
-                verdict = verdict.max(Verdict::Block("runs inline code that deletes or moves files outside the project"));
+                verdict = verdict.max(project.elsewhere("runs inline code that deletes or moves files outside the project"));
             }
             _ => {}
         }
@@ -558,7 +567,7 @@ fn judge_inline(code: &str, python: bool, project: Bounds, cwd: Option<&Path>) -
     }
     // A home path built at run time names no literal to check.
     if ["expanduser", "Path.home", "homedir", "HOME"].iter().any(|h| code.contains(h)) {
-        verdict = verdict.max(Verdict::Block("runs inline code that deletes or moves files in your home folder"));
+        verdict = verdict.max(project.elsewhere("runs inline code that deletes or moves files in your home folder"));
     }
     verdict
 }
@@ -1635,7 +1644,7 @@ pub fn autonomous(verdict: Verdict, attended: bool) -> Verdict {
 
 pub fn refusal(why: &str) -> String {
     if why == REFUSED {
-        return "The person's rules in Leo do not allow this. Do not look for another way around it; do the rest of the task and say what you left out.".into();
+        return "The person's rules in Leo do not allow this one action. Do not look for another way around it. Other commands still run, so do the rest and say what you left out.".into();
     }
     let way = match why {
         "runs inline code outside the sandbox" => "Run it inside the sandbox",
@@ -2280,7 +2289,7 @@ Use Leo's own tools                    yes        yes         yes    yes        
         let may: String = does.iter().map(|(name, (tool, input))| {
             let cmd = input["command"].as_str().unwrap_or_default();
             let said = who.iter().map(|(t, free)| {
-                let verdict = settle(judge_for(t, tool, input, project), *free).max(publish_guard(t, tool, cmd)).max(merge_rule(t, &[], *free, tool, cmd).1).max(ruled(&[], &deeds(tool, input, project, &[]), tool, input, *free));
+                let verdict = settle(judge_for(t, tool, input, project), *free).max(publish_guard(t, tool, cmd)).max(merge_rule(t, &[], false, *free, tool, cmd).1).max(ruled(&[], &deeds(tool, input, project, &[]), tool, input, *free));
                 match verdict { Verdict::Allow => "yes", Verdict::Ask(_) => "ask", Verdict::Block(_) => "no" }
             });
             format!("{name}: {}\n", said.collect::<Vec<_>>().join(" "))

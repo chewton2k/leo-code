@@ -5,6 +5,7 @@ edition = "2024"
 license = "Apache-2.0"
 
 [dependencies]
+shlex = "2"
 async-trait = "0.1"
 copilot-sdk = { version = "=2.0.16", default-features = false }
 tokio = { version = "1", features = ["rt", "process", "time", "macros"] }

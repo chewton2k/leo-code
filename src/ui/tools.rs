@@ -33,7 +33,7 @@ pub(super) struct Tools {
     leaving: Option<(Tool, Job<Result<(), String>>)>,
     own: Vec<Own>,
     reading: Option<Job<Vec<Own>>>,
-    read: bool,
+    pub(super) read: bool,
     only: Option<Provider>,
 }
 
@@ -238,10 +238,10 @@ impl App {
             [one] => format!("{one} keeps its own tool with this name."),
             many => format!("{} keep their own tool with this name.", many.join(" and ")),
         };
-        let address = if tool.url.is_empty() { &tool.command } else { &tool.url };
+        let address = if tool.url.is_empty() { tools::shown(&tool.command, true) } else { tools::shown(&tool.url, false) };
         let (mut on, mut edit, mut remove) = (tool.on, false, false);
         let free = self.tools.leaving.is_none() && self.tools.form.is_none();
-        let shown = Entry { name: &tool.name, note: &note, at: address, ink: if tool.on { p().text } else { p().muted } };
+        let shown = Entry { name: &tool.name, note: &note, at: &address, ink: if tool.on { p().text } else { p().muted } };
         entry(ui, first, shown, |ui| {
             let more = tip_icon_button(ui, icon::DOTS_THREE, &format!("More for {}", tool.name), true);
             egui::Popup::menu(&more).show(|ui| {
@@ -384,8 +384,9 @@ impl App {
             }
             ui.add_space(24.0);
         });
-        if let Some(draft) = share {
-            self.tools.form = Some(Form { draft, editing: None, error: String::new(), soft: false, focus: true, job: None });
+        if let Some((draft, left_out)) = share {
+            let error = if left_out { "Leo left its key out. Add it under Secret.".into() } else { String::new() };
+            self.tools.form = Some(Form { draft, editing: None, error, soft: false, focus: true, job: None });
         }
     }
 

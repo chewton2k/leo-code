@@ -78,7 +78,8 @@ fn smooth(name: &str) -> String {
 fn is_action(tool: &str, app: &str, action: &str) -> bool {
     let (tool, app) = (smooth(tool), smooth(app).replace('_', ""));
     let Some(before) = tool.strip_suffix(&smooth(action)).and_then(|rest| rest.strip_suffix('_')) else { return false };
-    !app.is_empty() && before.replace('_', "").ends_with(&app)
+    let words: Vec<&str> = before.split('_').collect();
+    !app.is_empty() && (0..words.len()).any(|at| words[at..].concat() == app)
 }
 
 fn follows(words: &[String], rule: &[&str]) -> bool {
@@ -114,7 +115,9 @@ fn commands(line: &str, depth: usize) -> Vec<Vec<String>> {
         let words: Vec<String> = shell_split(segment, char::is_whitespace).filter(|w| !w.is_empty()).map(clean).collect();
         let mut rest = words.iter().map(String::as_str).peekable();
         let mut name = executable(&mut rest).to_string();
+        let mut launched = None;
         if matches!(name.as_str(), "npx" | "bunx" | "uvx") {
+            launched = Some(std::iter::once(name.clone()).chain(rest.clone().map(str::to_string)).collect::<Vec<_>>());
             while rest.next_if(|w| w.starts_with('-')).is_some() {}
             name = rest.next().map(basename).unwrap_or_default().to_string();
         }
@@ -122,12 +125,16 @@ fn commands(line: &str, depth: usize) -> Vec<Vec<String>> {
         let nested: Vec<Vec<String>> = match name.as_str() {
             _ if depth >= 4 => vec![],
             "eval" => commands(&args.join(" "), depth + 1),
-            shell if is_shell(shell) => args.iter().filter(|a| a.contains(char::is_whitespace)).flat_map(|script| commands(script, depth + 1)).collect(),
+            shell if is_shell(shell) => {
+                let file = args.iter().position(|a| !a.starts_with('-')).filter(|at| !args[*at].contains(char::is_whitespace));
+                let run = file.map(|at| std::iter::once(basename(&args[at]).to_string()).chain(args[at + 1..].iter().cloned()).collect());
+                args.iter().filter(|a| a.contains(char::is_whitespace)).flat_map(|script| commands(script, depth + 1)).chain(run).collect()
+            }
             "python" | "python3" | "node" | "ruby" | "perl" => args.iter().filter(|a| a.contains(['(', ' '])).flat_map(|code| spoken(code)).collect(),
             _ => vec![],
         };
         let own = (!name.is_empty()).then(|| std::iter::once(name).chain(args).collect());
-        own.into_iter().chain(nested).collect::<Vec<_>>()
+        own.into_iter().chain(launched).chain(nested).collect::<Vec<_>>()
     }).collect()
 }
 
@@ -139,41 +146,60 @@ fn spoken(code: &str) -> Vec<Vec<String>> {
 fn installs(words: &[String]) -> bool {
     let any = |rules: &[&[&str]]| rules.iter().any(|rule| follows(words, rule));
     let node = ["npm", "pnpm", "yarn", "bun"].contains(&words[0].as_str()) && ["install", "i", "add", "ci"].iter().any(|verb| follows(words, &[&words[0], verb]));
-    node || words == ["yarn"]
+    let bare = words[0] == "yarn" && words[1..].iter().all(|w| w.starts_with('-') && !["-v", "--version", "-h", "--help"].contains(&w.as_str()));
+    node || bare
         || any(&[
-            &["pip", "install"], &["pip3", "install"], &["python", "pip", "install"], &["python3", "pip", "install"], &["pipx", "install"], &["uv", "add"], &["uv", "pip", "install"], &["uv", "tool", "install"],
+            &["pip", "install"], &["pip3", "install"], &["python", "pip", "install"], &["python3", "pip", "install"], &["pipx", "install"], &["uv", "add"], &["uv", "sync"], &["uv", "pip", "install"], &["uv", "tool", "install"],
             &["poetry", "add"], &["poetry", "install"], &["brew", "install"], &["cargo", "add"], &["cargo", "install"], &["gem", "install"], &["bundle", "install"], &["bundle", "add"],
             &["go", "get"], &["go", "install"], &["composer", "require"], &["composer", "install"], &["pod", "install"],
         ])
 }
 
-fn is_main(branch: &str, cwd: &str) -> bool {
+pub(crate) fn is_main(branch: &str, cwd: &str) -> bool {
     let branch = branch.trim_start_matches('+').trim_start_matches("refs/heads/");
     matches!(branch, "main" | "master") || crate::git::default_branch(cwd).as_deref() == Some(branch)
 }
 
-fn push(words: &[String], here: Option<&str>, cwd: &str) -> Option<Deed> {
-    let args = &words[words.iter().position(|w| w == "push")? + 1..];
+fn inside(from: Option<&str>, to: &str) -> Option<String> {
+    let to = to.strip_prefix('~').map_or_else(|| to.to_string(), |rest| format!("{}{rest}", std::env::var("HOME").unwrap_or_default()));
+    let folder = std::path::Path::new(from?).join(to);
+    folder.is_dir().then(|| folder.to_string_lossy().into_owned())
+}
+
+fn push(words: &[String], here: Option<&str>, cwd: Option<&str>) -> Vec<Deed> {
+    let Some(at) = words.iter().position(|w| w == "push") else { return vec![] };
+    let args = &words[at + 1..];
     if args.iter().any(|a| matches!(a.as_str(), "--dry-run" | "-n" | "-h" | "--help")) {
-        return None;
+        return vec![];
     }
     if args.iter().any(|a| matches!(a.as_str(), "--all" | "--branches" | "--mirror")) {
-        return Some(Deed::PushMain);
+        return vec![Deed::PushMain, Deed::Push];
     }
+    let (mut folder, mut here) = (cwd.map(str::to_string), here);
+    for pair in words[..at].windows(2).filter(|pair| pair[0] == "-C") {
+        (folder, here) = (inside(folder.as_deref(), &pair[1]), here.filter(|_| pair[1] == "."));
+    }
+    let Some(cwd) = folder.as_deref() else { return vec![Deed::PushMain] };
     let valued = |flag: &String| matches!(flag.as_str(), "-o" | "--push-option" | "--receive-pack" | "--exec" | "--repo");
     let plain = args.iter().enumerate().filter(|(n, a)| !a.starts_with(['-', '<', '>']) && !a.starts_with("2>") && !n.checked_sub(1).is_some_and(|before| valued(&args[before])));
     let mut refs: Vec<&str> = plain.skip(1).map(|(_, a)| a.rsplit(':').next().unwrap_or(a)).collect();
     if refs.is_empty() {
         refs.push("HEAD");
     }
-    let to_main = refs.into_iter().any(|to| {
+    let to_main = |to: &str| {
         if matches!(to, "HEAD" | "@") || to.contains(['$', '`']) {
             here.map(str::to_string).or_else(|| crate::git::current_branch(cwd)).is_some_and(|branch| is_main(&branch, cwd))
         } else {
             is_main(to, cwd)
         }
-    });
-    Some(if to_main { Deed::PushMain } else { Deed::Push })
+    };
+    let mut done: Vec<Deed> = refs.into_iter().map(|to| if to_main(to) { Deed::PushMain } else { Deed::Push }).collect();
+    done.dedup();
+    done
+}
+
+fn rule_words(text: &str) -> Vec<String> {
+    commands(text, 0).into_iter().next().unwrap_or_else(|| text.split_whitespace().map(clean).collect())
 }
 
 fn goes_to(words: &[String], cwd: &str) -> Option<String> {
@@ -193,24 +219,33 @@ fn shell_deeds(cmd: &str, cwd: &str, rules: &[Rule]) -> Vec<Deed> {
     let rest = filled(&documents.rest);
     let inner = documents.expanded.iter().flat_map(|body| substitutions(body)).chain(substitutions(&rest)).map(str::to_string);
     let lines: Vec<String> = std::iter::once(rest.clone()).chain(readings(&rest)).chain(inner).collect();
-    let own: Vec<(Vec<&str>, &Deed)> = rules.iter().filter_map(|rule| if let Deed::Command(text) = &rule.deed { Some((text.split_whitespace().collect(), &rule.deed)) } else { None }).collect();
+    let own: Vec<(Vec<String>, &Deed)> = rules.iter().filter_map(|rule| if let Deed::Command(text) = &rule.deed { Some((rule_words(text), &rule.deed)) } else { None }).collect();
     let mut done: Vec<Deed> = vec![];
     for (line, coded) in lines.iter().map(|line| (line, false)).chain(documents.programs.iter().map(|code| (code, true))) {
-        let mut here = None;
+        let (mut here, mut at) = (None, Some(cwd.to_string()));
         for words in if coded { spoken(line) } else { commands(line, 0) } {
-            here = goes_to(&words, cwd).or(here);
+            if matches!(words[0].as_str(), "cd" | "pushd") {
+                (here, at) = (None, words.iter().skip(1).find(|w| !w.starts_with('-')).and_then(|to| inside(at.as_deref(), to)));
+            }
+            here = at.as_deref().and_then(|at| goes_to(&words, at)).or(here);
             let is = |rule: &[&str]| follows(&words, rule);
             let opens = is(&["gh", "pr", "create"]) || is(&["gh", "pr", "new"])
                 || is(&["gh", "api"]) && words.iter().any(|w| w.split('?').next().is_some_and(|path| path.ends_with("/pulls"))) && words.iter().any(|w| ["-f", "-F", "--field", "--raw-field", "--input", "POST", "-XPOST", "--method=POST"].contains(&w.as_str()));
-            let found = [is(&["git", "push"]).then(|| push(&words, here.as_deref(), cwd)).flatten(), opens.then_some(Deed::OpenPull), installs(&words).then_some(Deed::Install)];
-            done.extend(found.into_iter().flatten().chain(own.iter().filter(|(rule, _)| is(rule)).map(|(_, deed)| (*deed).clone())));
+            if is(&["git", "push"]) {
+                done.extend(push(&words, here.as_deref(), at.as_deref()));
+                if line.contains('(') && at.as_deref() != Some(cwd) {
+                    done.extend(push(&words, None, Some(cwd)));
+                }
+            }
+            done.extend(opens.then_some(Deed::OpenPull).into_iter().chain(installs(&words).then_some(Deed::Install)));
+            done.extend(own.iter().filter(|(rule, _)| is(&rule.iter().map(String::as_str).collect::<Vec<_>>())).map(|(_, deed)| (*deed).clone()));
         }
     }
     done
 }
 
 fn app_deeds(tool: &str, input: &Value, cwd: &str, rules: &[Rule]) -> Vec<Deed> {
-    if tool.starts_with("mcp__leo") {
+    if tool.starts_with("mcp__leo__") || tool == "mcp__leo_leo_run" {
         return vec![];
     }
     let name = smooth(tool);
@@ -310,6 +345,15 @@ mod tests {
         git(&["switch", "-q", "-c", "fix"]);
         assert_eq!(done("git push", repo), [Deed::Push]);
         assert_eq!(done("git checkout main && git merge fix && git push", repo), [Deed::PushMain]);
+        assert_eq!(done("git push origin fix main", repo), [Deed::Push, Deed::PushMain]);
+        let other = dir.0.join("other");
+        std::fs::create_dir(&other).unwrap();
+        assert!(std::process::Command::new("git").args(["init", "-q", "-b", "main"]).current_dir(&other).status().unwrap().success());
+        for cmd in ["cd other && git push", "git -C other push", "cd missing && git push origin fix", "cd \"$DIR\" && git push"] {
+            assert!(done(cmd, repo).contains(&Deed::PushMain), "{cmd}");
+        }
+        assert!(done("(cd other && ls); git push", other.to_str().unwrap()).contains(&Deed::PushMain));
+        assert_eq!(done("cd . && git push", repo), [Deed::Push]);
     }
 
     #[test]
@@ -319,6 +363,10 @@ mod tests {
             "docker push a/b", "cd x && docker push a", "docker --context prod push a", "/usr/local/bin/docker push a", "FOO=1 docker push a", "env FOO=1 docker push a", "bash -c 'docker push a'", "echo $(docker push a)",
             "python3 -c \"import os; os.system('docker push a')\"", "npx docker push a", "aws deploy api --prod", "aws --region=x deploy --prod=true", "time docker push a", "\"docker\" push a", "true || docker push a",
         ] {
+            assert_eq!(outcome(&rules, cmd, Some(true)), Verdict::Block(REFUSED), "{cmd}");
+        }
+        let rules = rules.into_iter().chain([own("npx deploy", Say::Block), own("deploy.sh", Say::Block), own("docker 'push'", Say::Block)]).collect::<Vec<_>>();
+        for cmd in ["npx deploy", "npx -y deploy", "./deploy.sh api", "bash deploy.sh", "sh -e ./deploy.sh api", "docker push a"] {
             assert_eq!(outcome(&rules, cmd, Some(true)), Verdict::Block(REFUSED), "{cmd}");
         }
         for cmd in ["docker pull a", "docker build push", "echo docker push", "git commit -m 'docker push'", "aws deploy api", "grep -rn 'docker push' ."] {
@@ -363,10 +411,10 @@ mod tests {
 
     #[test]
     fn packages_and_pull_requests_are_recognized() {
-        for cmd in ["npm install", "npm i left-pad", "pnpm add x", "yarn", "pip install x", "python3 -m pip install x", "brew install jq", "cargo add serde", "uv pip install x"] {
+        for cmd in ["npm install", "npm i left-pad", "pnpm add x", "yarn", "yarn --frozen-lockfile", "uv sync", "pip install x", "python3 -m pip install x", "brew install jq", "cargo add serde", "uv pip install x"] {
             assert_eq!(done(cmd, NOWHERE), [Deed::Install], "{cmd}");
         }
-        for cmd in ["npm run install-check", "npm test", "yarn test", "cargo build", "pip list", "go test ./..."] {
+        for cmd in ["npm run install-check", "npm test", "yarn test", "yarn --version", "cargo build", "pip list", "go test ./..."] {
             assert_eq!(done(cmd, NOWHERE), [], "{cmd}");
         }
         for cmd in ["gh pr create --fill", "gh pr new", "gh api repos/a/b/pulls -f title=x", "gh -R a/b pr create"] {
@@ -384,9 +432,11 @@ mod tests {
         for tool in ["mcp__team-chat__send-message", "mcp__team_chat__send_message", "mcp__teamchat_send_message", "mcp__claude_ai_Team_Chat__send_message"] {
             assert_eq!(app(tool), Verdict::Block(REFUSED), "{tool}");
         }
-        for tool in ["mcp__team-chat__read_messages", "mcp__other__send_message", "mcp__team-chat__send_message_later"] {
+        for tool in ["mcp__myteamchat__send_message", "mcp__team-chat__read_messages", "mcp__other__send_message", "mcp__team-chat__send_message_later"] {
             assert_eq!(app(tool), Verdict::Allow, "{tool}");
         }
+        let named = [rule(Deed::App("Leonardo".into(), "send".into()), Say::Block)];
+        assert!(!deeds("mcp__leonardo__send", &json!({}), NOWHERE, &named).is_empty() && deeds("mcp__leo__send", &json!({}), NOWHERE, &named).is_empty());
         let github = |input: Value| deeds("mcp__github__push_files", &input, NOWHERE, &[]);
         assert!(github(json!({"branch": "main"})).contains(&Deed::PushMain) && github(json!({"branch": "fix"})).contains(&Deed::Push));
     }
