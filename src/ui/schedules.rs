@@ -860,7 +860,7 @@ impl App {
                 Err(error) => form.error = Some(error),
             }
         }
-        if !cancel && !modal.should_close() {
+        if !cancel && !leaves(&modal) {
             self.schedules_page_state.form = Some(form);
         }
     }
@@ -977,7 +977,7 @@ impl App {
         ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 34.0), Layout::left_to_right(Align::Center), |ui| {
             ui.set_min_height(34.0);
             let kinds = [(When::Time, "At a time"), (When::Once, "Once"), (When::Interval, "Every interval")];
-            let when = ui.scope(|ui| choice(ui, &mut form.when, &kinds)).response;
+            let when = ui.scope(|ui| choice(ui, "Runs", &mut form.when, &kinds)).response;
             self.hot.insert("schedule-when", when.rect);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;

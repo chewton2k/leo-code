@@ -92,7 +92,7 @@ Native desktop app (Rust, eframe/egui 0.35, wgpu) that runs and orchestrates Cla
 | `src/ui/spend.rs` | the Usage window's Cost and Tokens pages |
 | `src/usage_log.rs` | token counts and API-price estimates read from Claude, Codex and Antigravity logs on this Mac |
 | `src/ui/schedules.rs` | the Scheduled tasks tab in Settings, its form and missed-run banners |
-| `src/ui/history.rs` | settled and archived threads, searchable |
+| `src/ui/history.rs` | settled and archived threads: search, and filters by status, project and agent |
 | `src/ui/avatar.rs` | a project's own icon from its folder, a lettered tile, or a stack of blocks for a project that holds several repos |
 | `src/ui/thread.rs` | header, transcript, approvals, child cards |
 | `src/ui/checks.rs` | the check's row in a chat and what it opens to, the row for a pull request an agent opened, and goal rounds |
@@ -140,7 +140,7 @@ Native desktop app (Rust, eframe/egui 0.35, wgpu) that runs and orchestrates Cla
 | `src/ui/pr_helper/answer.rs` | splits an Explain or Ask answer into parts and draws them |
 | `src/ui/pr_helper/views.rs` | the failed check log, review comment and issue views inside the side panel |
 | `src/ui/activity.rs` | the side panel's Agents, Pull requests and Usage views |
-| `src/ui/settings.rs` | settings tabs, provider checks |
+| `src/ui/settings.rs` | settings tabs, the list its search looks through (`FOUND`), worker profiles, provider checks |
 | `src/ui/environments.rs` | the Environments tab in Settings: phone access, paired devices, pairing and removal |
 | `src/ui/widgets.rs` | shared widgets: blot, row, keycap, switch, choice, column |
 | `src/ui/updates.rs` | the Update button and its list: agents one at a time, then leo |

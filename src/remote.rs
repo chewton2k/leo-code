@@ -2,7 +2,7 @@ mod devices;
 mod envs;
 mod preview;
 mod push;
-mod settings;
+pub(crate) mod settings;
 
 use crate::core::{Core, snooze};
 use crate::options::Picks;
@@ -7017,7 +7017,7 @@ mod tests {
             assert_eq!(r.request("GET", &format!("/api/sky/{scene}?tone=dark&size=small"), &r.token, "").0, 200);
         }
         assert_eq!(r.request("GET", "/api/sky/none", &r.token, "").0, 404);
-        for (saved, scene) in [("bamboo", "bamboo"), ("reef", "reef"), ("temple", "constellation")] {
+        for (saved, scene) in [("bamboo", "bamboo"), ("reef", "reef"), ("temple", "none")] {
             r.core.update(|st| st.settings.background = saved.into());
             assert_eq!(r.get("/api/threads").1["background"], scene);
             assert_eq!(r.read()["background"], scene);

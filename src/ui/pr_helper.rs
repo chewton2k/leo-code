@@ -808,7 +808,7 @@ fn pull_loading(ui: &mut Ui, asking: bool, box_height: f32) {
     compose_frame().show(ui, |ui| {
         ui.set_width(ui.available_width());
         let mut selected = asking;
-        ui.add_enabled_ui(false, |ui| choice(ui, &mut selected, &[(false, "Comment"), (true, "Ask agent")]));
+        ui.add_enabled_ui(false, |ui| tabs(ui, &mut selected, &[(false, "Comment"), (true, "Ask agent")]));
         ui.add_space(6.0);
         ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), BOX_TEXT), Layout::left_to_right(Align::Center), |ui| {
             skeleton.label(ui, 112.0, egui::TextStyle::Body.resolve(ui.style()));
@@ -1470,7 +1470,7 @@ impl Detail {
         }
         let frame = compose_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
-            choice(ui, &mut self.asking, &[(false, "Comment"), (true, "Ask agent")]);
+            tabs(ui, &mut self.asking, &[(false, "Comment"), (true, "Ask agent")]);
             ui.add_space(6.0);
             if self.asking {
                 let id = egui::Id::new(("pr-ask", &pull.pr.url));

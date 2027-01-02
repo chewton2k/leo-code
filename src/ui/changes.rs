@@ -261,7 +261,6 @@ pub(super) struct CodeEditor {
     pub(super) expanded: bool,
     tree_hidden: bool,
     files_hidden: bool,
-    wrap: bool,
     root: Option<String>,
     pub(super) branch: Option<String>,
     pub(super) branch_root: Option<String>,
@@ -1085,9 +1084,11 @@ impl App {
         let mut revert = false;
         egui::Popup::menu(&more).show(|ui| {
             menu_list(ui);
-            let (toggled, at) = menu_switch(ui, "Wrap long lines", &mut self.editor.wrap).inner;
+            let mut wrap = self.core.lock().settings.diff_wrap;
+            let (toggled, at) = menu_switch(ui, "Wrap long lines", &mut wrap).inner;
             self.hot.insert("editor-wrap", at);
             if toggled {
+                self.core.update(|st| st.settings.diff_wrap = wrap);
                 ui.close();
             }
             if menu_item(ui, icon::COPY, "Copy path", "", p().text).clicked() {
@@ -1585,7 +1586,7 @@ impl App {
             editor_footer().show(ui, |ui| {
                 ui.horizontal(|ui| skeleton.label(ui, 136.0, mono(11.0)));
             });
-            let wrap = self.editor.wrap;
+            let wrap = self.core.lock().settings.diff_wrap;
             editor_frame().show(ui, |ui| {
                 let scroll = if wrap { egui::ScrollArea::vertical() } else { egui::ScrollArea::both() };
                 scroll.id_salt(("code-editor", &open_path)).auto_shrink(false).show(ui, |ui| {
@@ -1666,7 +1667,7 @@ impl App {
                 });
             let matches_snapshot = self.editor.cached_matches.clone();
             let active_match = self.editor.find_idx;
-            let wrap = self.editor.wrap;
+            let wrap = self.core.lock().settings.diff_wrap;
             let mut layouter = |ui: &Ui, text: &dyn egui::TextBuffer, width: f32| {
                 let width = if wrap { width } else { f32::INFINITY };
                 let mut job = (*super::syntax::cached_job(ui.ctx(), text.as_str(), lang, code_mono(12.5), &matches_snapshot, active_match)).clone();
@@ -2770,7 +2771,7 @@ impl App {
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                         if self.git_thread.is_some() {
                             let label = format!("All · {}", view.all_files);
-                            let switch = ui.add_enabled_ui(idle, |ui| segmented(ui, &mut scope, &[(false, "This thread"), (true, label.as_str())], Some("Change scope")));
+                            let switch = ui.add_enabled_ui(idle, |ui| choice(ui, "Changes from", &mut scope, &[(false, "This thread"), (true, label.as_str())]));
                             self.hot.insert("changes-scope", switch.response.rect);
                         } else {
                             ui.label(tag(&format!("All · {}", view.all_files)));
@@ -4460,10 +4461,13 @@ END
         assert_eq!(disk(), text("first", "line 18").replace("line 9\n", "mine\n"));
 
         app.changes_job = Some((cwd.into(), Default::default()));
-        let all = app.hot["changes-scope"].right_center() - egui::vec2(14.0, 0.0);
-        for pressed in [true, false] {
-            let button = egui::Event::PointerButton { pos: all, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE };
-            frame(&mut app, vec![egui::Event::PointerMoved(all), button]);
+        let scope_button = app.hot["changes-scope"];
+        for pos in [scope_button.center(), scope_button.left_bottom() + egui::vec2(40.0, 54.0)] {
+            for pressed in [true, false] {
+                let button = egui::Event::PointerButton { pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE };
+                frame(&mut app, vec![egui::Event::PointerMoved(pos), button]);
+            }
+            frame(&mut app, vec![]);
         }
         let scope = notes_id(&app.git_project, &app.git_thread).with("all-changes");
         assert_eq!(ctx.data(|d| d.get_temp::<bool>(scope)), Some(true), "a background refresh must not swallow the click");

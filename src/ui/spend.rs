@@ -898,7 +898,7 @@ impl App {
         ui.horizontal(|ui| {
             ui.label(RichText::new("Breakdown").font(medium(14.0)).color(p().text));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                choice(ui, &mut by, &[(By::Model, "Model"), (By::Time, if hourly { "Hour" } else { "Day" })]);
+                choice(ui, "Break down by", &mut by, &[(By::Model, "By model"), (By::Time, if hourly { "By hour" } else { "By day" })]);
             });
         });
         ui.add_space(8.0);

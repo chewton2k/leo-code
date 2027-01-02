@@ -8,7 +8,7 @@ How Leo Code looks and behaves, on the Mac and on the phone page. Read it before
 
 ## Surfaces
 
-- Flat by default. A fill or border means it floats (menu, dialog, toast, overview card), takes input, or is selected.
+- Flat by default. A fill or border means it floats (menu, dialog, toast, overview card), takes input, or is selected. Never put a gray block behind or around text to point it out.
 - Separate rows with hairlines and groups with space. One container deep: a card holds rows.
 - A section name is a small muted label above its rows.
 
@@ -18,7 +18,7 @@ Logical points, from `src/theme.rs` and `src/ui/widgets.rs`. Use the shared help
 
 | Thing | Value |
 | --- | --- |
-| Interface font | SF Pro, slightly heavier than regular. `medium()` for titles and names. SF Mono for code and commands |
+| Interface font | SF Pro by default, slightly heavier than regular; the person can change it. `medium()` for titles and names. SF Mono for code and commands |
 | Text | 14 titles and body, 13 buttons and menus, 12 notes and section names. Chat text starts at 14 and the person can change it |
 | Spacing | 8 between related things, 24 between groups, 20 at a page's left and right edges |
 | Row height | 28 in menus, 44 to 56 in lists |
@@ -53,13 +53,13 @@ Logical points, from `src/theme.rs` and `src/ui/widgets.rs`. Use the shared help
 
 | Need | Use |
 | --- | --- |
-| A setting | Name on the left, control on the right, hairline between rows. An ⓘ holds the explanation, or one short line sits under the name when the choice has consequences. An undo arrow appears once it differs from the default (`setting`, `switch_setting`, `setting_choice`) |
-| Pick one of two | Segmented control |
-| Pick one of three | The owner decides case by case. Start with a dropdown, say so when showing the screen, and leave existing ones as they are |
-| Pick one of four or more, or when the row is narrow | Dropdown |
+| A setting | Name on the left, control on the right, hairline between rows. One short line sits under the name when the choice has consequences. An ⓘ appears only where the name alone could confuse someone, and clicking it opens the explanation. An undo arrow appears once it differs from the default (`setting`, `switch_setting`, `setting_choice`) |
+| Pick one of any number | Dropdown. Side by side only where the owner asked for it: Comment / Ask agent on a pull request, List / Board, Cost / Tokens / Limits and the model picker |
 | Dropdown | Page black, thin outline, tight 28-point rows, up to 8 before it scrolls, lined up with its button. The button shows what is picked (`drop_list`) |
 | Filter a list | One dropdown per thing to filter, its choices drawn with their real logo, picture or label color |
-| Turn several on or off | Checked gray chips |
+| Turn several on or off | The same dropdown, with a checkmark on each one that is on. It stays open while picking, and its button names what is on |
+| Add or edit an item in a list | The row opens in place and saves as it changes. A new one opens at the top of the list with Add and Cancel. No modal |
+| A text box in a form | Thin outline, no fill, 12 × 9 points of room around the text |
 | Switch views in a panel | Underline tabs |
 | A page with nothing in it yet | Centered icon, title, one line and the white action, with example cards side by side under it |
 | One empty section among several | A single muted line |

@@ -283,7 +283,7 @@ impl App {
             ui.add_enabled_ui(!busy, |ui| {
                 let draft = &mut form.draft;
                 go |= field(ui, "Name", "Linear", &mut draft.name, std::mem::take(&mut form.focus));
-                if line(ui, "Runs from", |ui, _| choice(ui, &mut draft.runs, &[(false, "Web address"), (true, "Command")])) {
+                if line(ui, "Runs from", |ui, _| choice(ui, "Runs from", &mut draft.runs, &[(false, "Web address"), (true, "Command")])) {
                     draft.at.clear();
                     (form.error, form.soft) = (String::new(), false);
                 }

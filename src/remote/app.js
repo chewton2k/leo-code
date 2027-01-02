@@ -478,7 +478,7 @@ function look() {
   return {
     theme: myLook.theme || macLook.theme || "system",
     accent: validAccent(myLook.accent) || validAccent(macLook.accent) || "default",
-    background: validScene(myLook.background) || validScene(macLook.background) || "constellation",
+    background: validScene(myLook.background) || validScene(macLook.background) || "none",
     strength: myLook.strength || macLook.strength || "normal",
     textSize: Number(myLook.textSize) || 16,
     codeSize: myLook.codeSize || "m",
@@ -708,7 +708,7 @@ function followMac(data) {
   if (!data.theme && typeof data.steerMidTurn !== "boolean") return;
   const next = {
     theme: data.theme || macLook.theme || "system",
-    background: data.background || macLook.background || "constellation",
+    background: data.background || macLook.background || "none",
     strength: data.backgroundStrength || macLook.strength || "normal",
     accent: data.accent || macLook.accent || "default",
     motion: data.theme ? Boolean(data.reduceMotion) : Boolean(macLook.motion),

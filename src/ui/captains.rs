@@ -544,7 +544,7 @@ impl App {
             false,
             |ui| label_with_note(ui, "Workers at once", ""),
             |ui| {
-                choice(ui, &mut form.captain.crew_limit, &[(0, "None"), (2, "2"), (4, "4"), (6, "6")]);
+                choice(ui, "Workers at once", &mut form.captain.crew_limit, &[(0, "None"), (2, "2"), (4, "4"), (6, "6")]);
             },
         );
     }

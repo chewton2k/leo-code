@@ -446,7 +446,7 @@ impl App {
             && available.len() > 1
         {
             let options: Vec<_> = available.iter().map(|&p| (p, super::limits::plan_name(p))).collect();
-            let switch = ui.scope(|ui| segmented(ui, &mut provider, &options, None));
+            let switch = ui.scope(|ui| choice_of(ui, "Provider", &mut provider, &options, |&p| Some(provider_logo(p, 15.0).into())));
             self.hot.insert("usage-codex", switch.response.rect);
             if switch.inner {
                 self.usage_provider = Some(provider);

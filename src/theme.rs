@@ -200,24 +200,34 @@ const LIGHTS: [Palette; 6] = [
     with_accent(LIGHT, ACCENTS[5].light, ACCENTS[5].on_light),
 ];
 
-pub const CODE_SIZES: [(&str, &str); 3] = [("small", "Small"), ("medium", "Medium"), ("large", "Large")];
+pub const CHAT_SIZES: [f32; 9] = [12.0, 13.0, 14.0, 15.0, 16.0, 17.0, 18.0, 20.0, 24.0];
+pub const CODE_SIZES: [f32; 10] = [10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0, 18.0, 20.0, 22.0];
+pub const DEFAULT_CODE_SIZE: f32 = 13.0;
+pub const INTERFACE_FONTS: [(&str, &str); 4] = [("sf", "SF Pro"), ("inter", "Inter"), ("helvetica", "Helvetica Neue"), ("avenir", "Avenir Next")];
+pub const CODE_FONTS: [(&str, &str); 3] = [("sf-mono", "SF Mono"), ("menlo", "Menlo"), ("jbmono", "JetBrains Mono")];
 
 static IS_LIGHT: AtomicBool = AtomicBool::new(false);
 static ACCENT: AtomicU8 = AtomicU8::new(0);
 static APPLIED_ACCENT: AtomicU8 = AtomicU8::new(0);
-static CODE_SIZE: AtomicU8 = AtomicU8::new(1);
+static CODE_SIZE: AtomicU32 = AtomicU32::new(DEFAULT_CODE_SIZE.to_bits());
+static FONTS: AtomicU8 = AtomicU8::new(0);
 static CLOCK_24H: AtomicBool = AtomicBool::new(false);
 static DIFF_BLUE: AtomicBool = AtomicBool::new(false);
 
-pub const TRANSCRIPT_FONTS: [(&str, &str); 3] = [("inter", "SF Pro"), ("instrument", "Instrument"), ("newsreader", "Newsreader")];
+pub const TRANSCRIPT_FONTS: [(&str, &str); 3] = [("inter", "Same as interface"), ("instrument", "Instrument"), ("newsreader", "Newsreader")];
 pub const DEFAULT_CHAT_WIDTH: f32 = 760.0;
 pub const DEFAULT_TRANSCRIPT_SIZE: f32 = 14.0;
 pub const TRANSCRIPT_SIZES: std::ops::RangeInclusive<f32> = 11.0..=24.0;
 pub const WIDE_CHAT: f32 = 4000.0;
+pub const CHAT_WIDTHS: [(f32, &str); 4] = [(640.0, "Compact"), (DEFAULT_CHAT_WIDTH, "Comfortable"), (960.0, "Wide"), (WIDE_CHAT, "Full width")];
 
 static FONT: AtomicU8 = AtomicU8::new(0);
 static SIZE: AtomicU32 = AtomicU32::new(DEFAULT_TRANSCRIPT_SIZE.to_bits());
 static CHAT_WIDTH: AtomicU32 = AtomicU32::new(DEFAULT_CHAT_WIDTH.to_bits());
+
+pub fn reading_key() -> (u8, u8, u32) {
+    (FONTS.load(Ordering::Relaxed), FONT.load(Ordering::Relaxed), SIZE.load(Ordering::Relaxed))
+}
 
 pub fn accent_id(saved: &str) -> &'static str {
     ACCENTS.iter().find(|a| a.id == saved).unwrap_or(&ACCENTS[0]).id
@@ -232,22 +242,29 @@ pub fn is_light() -> bool {
     IS_LIGHT.load(Ordering::Relaxed)
 }
 
-pub fn code_size_id(saved: &str) -> &'static str {
-    CODE_SIZES.iter().find(|(id, _)| *id == saved).unwrap_or(&CODE_SIZES[1]).0
+pub fn code_points(saved: &str) -> f32 {
+    match saved {
+        "small" => 12.0,
+        "large" => 15.0,
+        _ => saved.parse().ok().filter(|size| CODE_SIZES.contains(size)).unwrap_or(DEFAULT_CODE_SIZE),
+    }
 }
 
 pub fn set_code_size(saved: &str) {
-    let idx = CODE_SIZES.iter().position(|(id, _)| *id == saved).unwrap_or(1);
-    CODE_SIZE.store(idx as u8, Ordering::Relaxed);
+    CODE_SIZE.store(code_points(saved).to_bits(), Ordering::Relaxed);
 }
 
 pub fn code_size(base: f32) -> f32 {
-    let delta = match CODE_SIZE.load(Ordering::Relaxed) {
-        0 => -1.5,
-        2 => 2.0,
-        _ => 0.0,
-    };
-    (base + delta).max(9.0)
+    (base + f32::from_bits(CODE_SIZE.load(Ordering::Relaxed)) - DEFAULT_CODE_SIZE).max(8.0)
+}
+
+pub fn set_fonts(ctx: &egui::Context, interface: &str, code: &str) {
+    let at = |list: &[(&str, &str)], saved: &str| list.iter().position(|(key, _)| *key == saved).unwrap_or(0);
+    let (interface, code) = (at(&INTERFACE_FONTS, interface), at(&CODE_FONTS, code));
+    let picked = (interface * CODE_FONTS.len() + code) as u8;
+    if FONTS.swap(picked, Ordering::Relaxed) != picked {
+        ctx.set_fonts(fonts(INTERFACE_FONTS[interface].0, CODE_FONTS[code].0));
+    }
 }
 
 pub fn code_mono(base: f32) -> FontId {
@@ -601,6 +618,8 @@ pub fn prose_code(size: f32) -> FontId {
 
 const MONO_PROSE: [(usize, i16); 2] = [(4, 2196), (8, 120)];
 const TEXT_PROSE: [(usize, i16); 2] = [(4, 2438), (6, -890)];
+const TTC_TEXT: [(usize, i16); 3] = [(4, 967), (6, -211), (8, 0)];
+const TTC_PROSE: [(usize, i16); 3] = [(4, 1190), (6, -435), (8, 0)];
 
 const WORLD_FONTS: [(&str, &str, f32); 2] = [
     ("hiragino", "/System/Library/Fonts/Hiragino Sans GB.ttc", 0.25),
@@ -623,14 +642,25 @@ fn mapped(path: &'static str, metrics: &'static [(usize, i16)]) -> Option<&'stat
 }
 
 fn line_metrics(font: &mut [u8], fields: &[(usize, i16)]) {
+    write_table(font, b"hhea", fields);
+}
+
+fn write_table(font: &mut [u8], name: &[u8; 4], fields: &[(usize, i16)]) {
     let read = |font: &[u8], at: usize, len: usize| font.get(at..at + len).map(|bytes| bytes.iter().fold(0usize, |n, &b| n << 8 | usize::from(b)));
-    let hhea = (0..read(font, 4, 2).unwrap_or(0))
-        .map(|table| 12 + 16 * table)
-        .find(|&record| font.get(record..record + 4) == Some(b"hhea"))
-        .and_then(|record| read(font, record + 8, 4));
-    if let Some(hhea) = hhea.filter(|&at| at + 10 <= font.len()) {
+    let faces: Vec<usize> = if font.starts_with(b"ttcf") {
+        (0..read(font, 8, 4).unwrap_or(0).min(64)).filter_map(|face| read(font, 12 + 4 * face, 4)).collect()
+    } else {
+        vec![0]
+    };
+    for face in faces {
+        let table = (0..read(font, face + 4, 2).unwrap_or(0))
+            .map(|table| face + 12 + 16 * table)
+            .find(|&record| font.get(record..record + 4) == Some(name))
+            .and_then(|record| read(font, record + 8, 4));
         for &(at, value) in fields {
-            font[hhea + at..hhea + at + 2].copy_from_slice(&value.to_be_bytes());
+            if let Some(field) = table.and_then(|table| font.get_mut(table + at..table + at + 2)) {
+                field.copy_from_slice(&value.to_be_bytes());
+            }
         }
     }
 }
@@ -640,7 +670,46 @@ pub const PULL_DRAFT: &str = "\u{f8a2}";
 
 pub const INTER: [&[u8]; 2] = [include_bytes!("../assets/fonts/Inter-Regular.ttf"), include_bytes!("../assets/fonts/Inter-Medium.ttf")];
 
+fn interface_faces(interface: &str) -> Option<[FontData; 4]> {
+    let collection = |path, indexes: [u32; 4]| {
+        let (even, tall) = (mapped(path, &TTC_TEXT)?, mapped(path, &TTC_PROSE)?);
+        Some([(even, indexes[0]), (even, indexes[1]), (even, indexes[2]), (tall, indexes[3])].map(|(bytes, index)| FontData { index, ..FontData::from_static(bytes) }))
+    };
+    let picked = match interface {
+        "inter" => {
+            static TALL: LazyLock<Vec<u8>> = LazyLock::new(|| {
+                let mut tall = INTER[0].to_vec();
+                write_table(&mut tall, b"OS/2", &TEXT_PROSE.map(|(at, value)| (at + 64, value)));
+                tall
+            });
+            Some([INTER[0], INTER[1], INTER[1], TALL.as_slice()].map(FontData::from_static))
+        }
+        "helvetica" => collection("/System/Library/Fonts/HelveticaNeue.ttc", [0, 10, 1, 0]),
+        "avenir" => collection("/System/Library/Fonts/Avenir Next.ttc", [7, 5, 2, 7]),
+        _ => None,
+    };
+    picked.or_else(|| {
+        let path = "/System/Library/Fonts/SFNS.ttf";
+        let (regular, tall) = (mapped(path, &[])?, mapped(path, &TEXT_PROSE)?);
+        Some([(regular, 460.0), (regular, 520.0), (regular, 640.0), (tall, 400.0)].map(|(bytes, weight)| {
+            let mut face = FontData::from_static(bytes);
+            face.tweak.coords = VariationCoords::new([(b"opsz", 17.0), (b"wght", weight)]);
+            face.tweak.hinting = Some(false);
+            face
+        }))
+    })
+}
+
 pub fn install(ctx: &egui::Context) {
+    FONTS.store(0, Ordering::Relaxed);
+    ctx.set_fonts(fonts(INTERFACE_FONTS[0].0, CODE_FONTS[0].0));
+    egui_extras::install_image_loaders(ctx);
+    // A thread opens at its end, and each pass there measures rows the last one could only estimate.
+    ctx.options_mut(|o| o.max_passes = std::num::NonZeroUsize::new(4).unwrap());
+    apply(ctx, ctx.system_theme() == Some(egui::Theme::Light));
+}
+
+fn fonts(interface: &str, code: &str) -> FontDefinitions {
     let mut fonts = FontDefinitions::default();
     for (name, bytes) in [
         ("inter", INTER[0]),
@@ -667,6 +736,16 @@ pub fn install(ctx: &egui::Context) {
         fonts.families.get_mut(&FontFamily::Monospace).unwrap().insert(0, "sf-mono".into());
         prose_code.insert(0, "sf-mono-prose".into());
     }
+    if code == "jbmono" {
+        for faces in [fonts.families.get_mut(&FontFamily::Monospace).unwrap(), &mut prose_code] {
+            faces.insert(0, "jbmono".into());
+        }
+    } else if code == "menlo" && let Some(data) = mapped("/System/Library/Fonts/Menlo.ttc", &[]) {
+        fonts.font_data.insert("menlo".into(), Arc::new(FontData::from_static(data)));
+        for faces in [fonts.families.get_mut(&FontFamily::Monospace).unwrap(), &mut prose_code] {
+            faces.insert(0, "menlo".into());
+        }
+    }
     fonts.families.insert(FontFamily::Name("prose-code".into()), prose_code);
     if let Some(data) = mapped("/System/Library/Fonts/Apple Symbols.ttf", &[]) {
         fonts.font_data.insert("apple-symbols".into(), Arc::new(FontData::from_static(data)));
@@ -683,19 +762,17 @@ pub fn install(ctx: &egui::Context) {
         }
     }
     fonts.families.get_mut(&FontFamily::Proportional).unwrap().push("phosphor".into());
-    let system = both("/System/Library/Fonts/SFNS.ttf", &TEXT_PROSE);
-    if let Some([regular, tall]) = system {
-        for (name, bytes, weight) in [("sf", regular, 460.0), ("sf-medium", regular, 520.0), ("sf-strong", regular, 640.0), ("sf-prose", tall, 400.0)] {
-            let mut face = FontData::from_static(bytes);
-            face.tweak.coords = VariationCoords::new([(b"opsz", 17.0), (b"wght", weight)]);
-            face.tweak.hinting = Some(false);
+    let system = interface_faces(interface);
+    let faced = system.is_some();
+    if let Some(faces) = system {
+        for (name, face) in ["ui", "ui-medium", "ui-strong", "ui-prose"].into_iter().zip(faces) {
             fonts.font_data.insert(name.into(), Arc::new(face));
         }
-        fonts.families.get_mut(&FontFamily::Proportional).unwrap().insert(0, "sf".into());
+        fonts.families.get_mut(&FontFamily::Proportional).unwrap().insert(0, "ui".into());
     }
     let mut prose_text = fonts.families[&FontFamily::Proportional].clone();
-    if system.is_some() {
-        prose_text.insert(0, "sf-prose".into());
+    if faced {
+        prose_text.insert(0, "ui-prose".into());
     }
     fonts.families.insert(FontFamily::Name("prose".into()), prose_text);
     fonts.families.insert(FontFamily::Name("reading".into()), fonts.families[&FontFamily::Proportional].clone());
@@ -710,24 +787,20 @@ pub fn install(ctx: &egui::Context) {
     }
     let mut medium = fonts.families[&FontFamily::Proportional].clone();
     medium.insert(0, "inter-medium".into());
-    if system.is_some() {
-        medium.insert(0, "sf-medium".into());
+    if faced {
+        medium.insert(0, "ui-medium".into());
     }
     let mut marks = medium.clone();
     marks.insert(0, "inter-medium".into());
     fonts.families.insert(FontFamily::Name("marks".into()), marks);
     let mut strong = medium.clone();
-    if system.is_some() {
-        strong.insert(0, "sf-strong".into());
+    if faced {
+        strong.insert(0, "ui-strong".into());
     }
     fonts.families.insert(FontFamily::Name("strong".into()), strong);
     fonts.families.insert(FontFamily::Proportional, medium.clone());
     fonts.families.insert(FontFamily::Name("medium".into()), medium);
-    ctx.set_fonts(fonts);
-    egui_extras::install_image_loaders(ctx);
-    // A thread opens at its end, and each pass there measures rows the last one could only estimate.
-    ctx.options_mut(|o| o.max_passes = std::num::NonZeroUsize::new(4).unwrap());
-    apply(ctx, ctx.system_theme() == Some(egui::Theme::Light));
+    fonts
 }
 
 /// Switch palettes when the system appearance changes; cheap to call every frame.
@@ -866,11 +939,42 @@ mod tests {
     }
 
     #[test]
+    fn every_font_on_offer_draws_and_rows_keep_their_height() {
+        use eframe::egui;
+        let rows = |interface: &str, code: &str| {
+            let ctx = egui::Context::default();
+            ctx.set_fonts(super::fonts(interface, code));
+            ctx.run_ui(Default::default(), |_| {}).textures_delta.clear();
+            ctx.fonts_mut(|fonts| {
+                [super::medium(14.0), super::strong(14.0), egui::FontId::new(14.0, egui::FontFamily::Name("prose".into())), egui::FontId::monospace(14.0), super::prose_code(14.0)].map(|font| {
+                    let mut drawn = |text: &str| fonts.layout_no_wrap(text.into(), font.clone(), egui::Color32::WHITE).rows[0].glyphs.iter().map(|g| (g.uv_rect.min, g.uv_rect.max)).collect::<Vec<_>>();
+                    let unknown = drawn("\u{10fffe}")[0];
+                    for c in "Leo0O1l—“é”".chars() {
+                        let glyph = drawn(&c.to_string())[0];
+                        assert!(glyph != unknown && glyph.0 != glyph.1, "{c} {interface} {code} {font:?}");
+                    }
+                    (fonts.row_height(&font), fonts.glyph_width(&font, 'm'))
+                })
+            })
+        };
+        let usual = rows("sf", "sf-mono");
+        for (interface, _) in super::INTERFACE_FONTS {
+            let drawn = rows(interface, "sf-mono");
+            for at in 0..3 {
+                assert!((drawn[at].0 - usual[at].0).abs() <= 1.0, "{interface}: {} {}", drawn[at].0, usual[at].0);
+            }
+        }
+        if cfg!(target_os = "macos") {
+            assert_ne!(rows("helvetica", "sf-mono")[0].1, usual[0].1);
+            assert_ne!(rows("sf", "menlo")[3], usual[3]);
+        }
+    }
+
+    #[test]
     fn accents_fall_back_keep_status_colors_and_stay_readable() {
         assert_eq!(super::accent_id("blue"), "blue");
         assert_eq!(super::accent_id("neon"), "default");
-        assert_eq!(super::code_size_id("large"), "large");
-        assert_eq!(super::code_size_id("huge"), "medium");
+        assert_eq!(["small", "medium", "large", "16", "huge", "900"].map(super::code_points), [12.0, 13.0, 15.0, 16.0, 13.0, 13.0]);
         let ratio = contrast;
         for (i, a) in super::ACCENTS.iter().enumerate() {
             assert!(ratio(a.color(false), a.on_color(false)) >= 4.5, "dark {}", a.id);

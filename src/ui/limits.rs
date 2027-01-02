@@ -339,13 +339,13 @@ impl App {
     }
 
     fn usage_tabs(&mut self, ui: &mut Ui, tab: &mut UsageTab) {
-        if choice(ui, tab, &[(UsageTab::Cost, "Cost"), (UsageTab::Tokens, "Tokens"), (UsageTab::Limits, "Limits")]) {
+        if tabs(ui, tab, &[(UsageTab::Cost, "Cost"), (UsageTab::Tokens, "Tokens"), (UsageTab::Limits, "Limits")]) {
             self.usage_window = Some(*tab);
         }
     }
 
     fn usage_range(&mut self, ui: &mut Ui) {
-        choice(ui, &mut self.spend.range, &[(Range::Day, "Past 24h"), (Range::Week, "7 days"), (Range::Month, "30 days"), (Range::Quarter, "90 days")]);
+        choice(ui, "Time range", &mut self.spend.range, &[(Range::Day, "Past 24h"), (Range::Week, "7 days"), (Range::Month, "30 days"), (Range::Quarter, "90 days")]);
     }
 
     fn usage_limits(&mut self, ui: &mut Ui) {

@@ -25,7 +25,7 @@ struct View {
     focus: bool,
 }
 
-fn catalog(st: &State) -> Vec<Model> {
+pub(super) fn catalog(st: &State) -> Vec<Model> {
     let owned = |provider, list: &[(&str, &str)]| {
         list.iter().map(|(id, name)| (provider, id.to_string(), name.to_string())).collect::<Vec<Model>>()
     };

@@ -548,14 +548,14 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Device").font(medium(13.0)).color(p().text));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        choice(ui, &mut kind, &pair_kinds());
+                        choice(ui, "Device", &mut kind, &pair_kinds());
                     });
                 });
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Access").font(medium(13.0)).color(p().text));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        choice(ui, &mut level, &levels());
+                        choice(ui, "Access", &mut level, &levels());
                     });
                 });
                 quiet(ui, level.note(), p().faint);
@@ -632,7 +632,7 @@ impl App {
             ctx.copy_text(pairing.value.clone());
             self.toast_as(Tone::Good, "Pairing link copied");
         }
-        if cancel || modal.should_close() {
+        if cancel || leaves(&modal) {
             self.close_pairing();
             return;
         }
