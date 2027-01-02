@@ -116,11 +116,8 @@ pub(crate) fn hook(core: &Arc<Core>, asked: &Value) -> Option<String> {
 }
 
 fn guards(core: &Arc<Core>, id: &str, tool: &str, input: &Value, cwd: &str, free: Option<bool>) -> Option<Verdict> {
-    let (reach, foreign, picks) = (core.reach(id), core.runs_foreign_code(id), core.picks(id));
-    let stops = |judge: &dyn Fn() -> Verdict| {
-        let judged = crate::gate::under(&picks, judge);
-        if matches!(judged, Verdict::Block(_)) || crate::gate::asks_by_rule(judged) { crate::gate::settle(judged, free) } else { Verdict::Allow }
-    };
+    let (reach, foreign, picks) = (core.reach(id), core.runs_foreign_code(id), core.picks(id).sandboxed());
+    let stops = |judge: &dyn Fn() -> Verdict| crate::gate::settle(crate::gate::under(&picks, judge), free);
     let command = input["command"].as_str().unwrap_or_default();
     let (project, closed, kind) = {
         let st = core.lock();

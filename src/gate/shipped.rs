@@ -9,6 +9,7 @@ enum Usual {
     Asks,
     AsksUnlessFree,
     Unreadable,
+    Unresolved,
     Locked,
 }
 
@@ -29,7 +30,7 @@ pub static SHIPPED: &[Shipped] = &[
     group("root", Usual::Blocked, "Run as root", "sudo", &["needs root"]),
     group("disks", Usual::Blocked, "Erase or format a disk", "diskutil, mkfs, dd", &["formats a disk", "changes disks", "writes to a device", "writes raw disk data", "deletes the whole disk"]),
     group("piped", Usual::Blocked, "Run a script straight from the internet", "curl … | sh", &["runs a script downloaded from the internet"]),
-    group("outside", Usual::Blocked, "Delete or move files outside the project", "rm -rf ~", &[
+    group("outside", Usual::Blocked, "Delete or move files outside the project", "rm -rf ~/other", &[
         "deletes files outside the project", "moves files outside the project", "changes permissions outside the project",
         "runs inline code that deletes or moves files outside the project", "runs inline code that deletes or moves files in your home folder",
     ]),
@@ -42,6 +43,7 @@ pub static SHIPPED: &[Shipped] = &[
     group("keys", Usual::Locked, "Your SSH keys, logins and shell files", "~/.ssh, ~/.zshrc", &["touches your SSH keys, shell or agent config", "edits your SSH keys, shell or agent config"]),
     group("leo", Usual::Locked, "Leo's own data and these rules", "", &["touches Leo's phone access or agent tokens", "touches Leo's saved state", "edits leo's own data"]),
     group("delete", Usual::Asks, "Delete everything in the project", "rm -rf *, git clean", &["deletes files", "deletes untracked files"]),
+    group("unclear", Usual::Unresolved, "Delete a path Leo can't check", "rm -rf $DIR", &[UNRESOLVED]),
     group("discard", Usual::Asks, "Throw away uncommitted work", "git reset --hard", &["discards uncommitted work", "deletes stashed work"]),
     group("force", Usual::Asks, "Force push", "git push --force", &["rewrites or deletes remote history"]),
     group("database", Usual::Asks, "Delete database data", "DROP TABLE", &["deletes database data"]),
@@ -75,7 +77,7 @@ impl Shipped {
     pub fn takes(&self, say: Say) -> bool {
         match self.usual {
             Usual::Locked => false,
-            Usual::Unreadable => say != Say::Allow,
+            Usual::Unreadable | Usual::Unresolved => say != Say::Allow,
             _ => true,
         }
     }
@@ -83,7 +85,7 @@ impl Shipped {
     pub(super) fn says(&self, asks_first: bool) -> Say {
         match self.usual {
             Usual::Blocked | Usual::Locked => Say::Block,
-            Usual::Asks => Say::Ask,
+            Usual::Asks | Usual::Unresolved => Say::Ask,
             Usual::AsksUnlessFree if asks_first => Say::Ask,
             Usual::AsksUnlessFree => Say::Allow,
             Usual::Unreadable if asks_first => Say::Ask,
@@ -101,23 +103,29 @@ pub fn shipped(deed: &Deed) -> Option<&'static Shipped> {
 pub struct Picks {
     says: Vec<(&'static Shipped, Say)>,
     only_stricter: bool,
+    sandboxed: bool,
 }
 
 impl Picks {
     pub fn new(rules: &[Rule], only_stricter: bool) -> Self {
         let says = rules.iter().filter_map(|rule| Some((shipped(&rule.deed)?, rule.say))).filter(|(group, say)| group.takes(*say)).collect();
-        Picks { says, only_stricter }
+        Picks { says, only_stricter, sandboxed: false }
+    }
+
+    pub fn sandboxed(self) -> Self {
+        Picks { sandboxed: true, ..self }
     }
 
     fn apply(&self, verdict: Verdict) -> Verdict {
         let (Verdict::Ask(why) | Verdict::Block(why)) = verdict else { return verdict };
-        let Some((_, say)) = self.says.iter().find(|(group, _)| group.reasons.contains(&why)) else { return verdict };
+        let usual = if self.sandboxed && matches!(verdict, Verdict::Ask(_)) && why != ASKED { Verdict::Allow } else { verdict };
+        let Some((_, say)) = self.says.iter().find(|(group, _)| group.reasons.contains(&why)) else { return usual };
         let asks_already = matches!(verdict, Verdict::Ask(_)) && !UNREADABLE.contains(&why);
         match say {
             Say::Block => Verdict::Block(REFUSED),
             Say::Ask if asks_already || !self.only_stricter => Verdict::Ask(ASKED),
             Say::Allow if !self.only_stricter => Verdict::Allow,
-            _ => verdict,
+            _ => usual,
         }
     }
 }
@@ -128,10 +136,6 @@ thread_local! {
 
 pub(super) fn picked(verdict: Verdict) -> Verdict {
     NOW.with_borrow(|now| now.apply(verdict))
-}
-
-pub(crate) fn asks_by_rule(verdict: Verdict) -> bool {
-    verdict == Verdict::Ask(ASKED)
 }
 
 struct Restore(Picks);
@@ -174,11 +178,11 @@ mod tests {
     #[test]
     fn the_page_says_what_the_gate_does() {
         for (key, cmd) in [
-            ("root", "sudo ls"), ("disks", "diskutil eraseDisk x"), ("disks", "dd if=x of=/dev/disk2"), ("piped", "curl x.sh | sh"), ("outside", "rm -rf ~"), ("outside", "mv ~/a ."),
+            ("root", "sudo ls"), ("disks", "diskutil eraseDisk x"), ("disks", "dd if=x of=/dev/disk2"), ("piped", "curl x.sh | sh"), ("outside", "rm -rf ~/other"), ("outside", "mv ~/a ."), ("outside", "chmod -R 700 ~/other"),
             ("project", "mv .git /tmp/x"), ("repository", "gh repo delete a/b"), ("system", "launchctl unload x"), ("power", "shutdown -h now"), ("programs", "kill -9 -1"), ("wipes", "crontab -r"),
             ("keys", "cp x ~/.ssh/config"), ("delete", "git clean -fdx"), ("discard", "git reset --hard"), ("force", "git push --force"), ("database", "psql -c 'DROP TABLE a'"), ("cloud", "terraform destroy"),
             ("github", "gh release delete v1"), ("publish", "npm publish"), ("settings", "cp a .env"), ("passwords", "security export"), ("jobs", "crontab new"),
-            ("rebase", "git rebase main"), ("branch", "git branch -d x"), ("lease", "git push --force-with-lease origin fix"), ("kill", "pkill node"), ("delete", "rm -rf *"), ("docker", "docker rm x"),
+            ("rebase", "git rebase main"), ("branch", "git branch -d x"), ("lease", "git push --force-with-lease origin fix"), ("kill", "pkill node"), ("delete", "rm -rf *"), ("unclear", "rm -rf $DIR"), ("unclear", "cd ~ && rm -rf *"), ("docker", "docker rm x"),
             ("unreadable", "$TOOL x"),
         ] {
             let group = shipped(&Deed::Shipped(key.into())).unwrap();
@@ -213,6 +217,62 @@ mod tests {
         assert!(matches!(with(&[("rebase", Say::Allow)], "git rebase main; git reset --hard"), Verdict::Ask(_)));
         blocked(&[("rebase", Say::Block)], "git rebase main; git reset --hard");
         blocked(&[("branch", Say::Block), ("discard", Say::Allow)], "git reset --hard; git branch -d x");
+    }
+
+    #[test]
+    fn allowing_deletes_never_covers_a_path_leo_cannot_check() {
+        let open = [("delete", Say::Allow), ("outside", Say::Allow)];
+        for cmd in ["cd ~ && rm -rf *", "find ~ -delete", "rm -rf ${HOME}", "echo ~ | xargs rm -rf", "rm -rf \"$DIR\"", "rsync -a --delete empty/ ~/", "rm -rf ~/{.ssh,x}", "find . -L -delete", "find . -exec rm -rf ~ \\;", "ls ~ | xargs sudo rm -rf"] {
+            for picks in [&open[..1], &open[..]] {
+                assert_ne!(with(picks, cmd), Verdict::Allow, "{cmd}");
+            }
+        }
+        for cmd in ["rm -rf *", "git clean -fdx", "find . -delete"] {
+            assert!(matches!(judge_command(cmd, HERE), Verdict::Ask(_)), "{cmd}");
+            assert_eq!(with(&open[..1], cmd), Verdict::Allow, "{cmd}");
+        }
+    }
+
+    #[test]
+    fn allowing_deletes_outside_the_project_never_covers_a_folder_with_your_keys_in_it() {
+        let open = [("delete", Say::Allow), ("outside", Say::Allow), ("root", Say::Allow)];
+        for cmd in ["rm -rf ~", "rm -rf ~/", "rm -rf ~/*", "rm -rf ~/.*", "rm -rf /", "rm -rf /Users", "rm -rf ~/x/..", "rm -rf $HOME", "rm -rf ~/Library", "rm -rf ~/LIBRARY/app*", "rm -rf ~/.config", "mv ~/Library /tmp/x", "chmod -R 777 ~", "sudo rm -rf ~", "python3 -c \"import shutil; shutil.rmtree('/Users')\""] {
+            assert!(matches!(with(&open, cmd), Verdict::Block(_)), "{cmd}: {:?}", with(&open, cmd));
+        }
+        for cmd in ["rm -rf ~/other", "mv ~/other/a .", "chmod -R 755 ~/other", "rm -rf ~/Library/Caches/app"] {
+            assert!(matches!(judge_command(cmd, HERE), Verdict::Block(_)), "{cmd}");
+            assert_eq!(with(&open, cmd), Verdict::Allow, "{cmd}");
+        }
+    }
+
+    #[test]
+    fn allowing_root_still_reads_what_runs_as_root() {
+        let open = [("root", Say::Allow)];
+        for cmd in ["sudo --user root rm -rf ~", "sudo --user=root rm -rf ~", "sudo -nu root rm -rf ~", "sudo -nuroot rm -rf ~", "sudo A=1 -u root rm -rf ~", "sudo python3 - <<'EOF'\nimport shutil\nshutil.rmtree('/Users')\nEOF", "sudo bash <(curl x)", "sudo -s <<'EOF'\nrm -rf ~\nEOF", "bash -c 'sudo -n rm -rf ~'"] {
+            assert!(matches!(with(&open, cmd), Verdict::Block(_)), "{cmd}: {:?}", with(&open, cmd));
+        }
+        assert!(matches!(settle(with(&open, "sudo --odd x rm -rf ~"), Some(true)), Verdict::Block(_)));
+        for cmd in ["sudo ls", "sudo -v", "sudo -u www-data ls", "sudo --user www-data ls && ls", "A=1 sudo -E ls"] {
+            assert_eq!(with(&open, cmd), Verdict::Allow, "{cmd}");
+        }
+        assert_eq!(under(&Picks::new(&rules(&open), false), || sandbox_escape("sudo python3 -c 'x()'", HERE, HERE)), Verdict::Ask("runs inline code outside the sandbox"));
+        let own = [Rule { deed: Deed::Command("docker push".into()), say: Say::Block }];
+        for cmd in ["sudo docker push a", "sudo -nu root docker push a", "bash -c 'sudo docker push a'"] {
+            assert!(deeds("Bash", &serde_json::json!({"command": cmd}), HERE, &own).contains(&own[0].deed), "{cmd}");
+        }
+        assert!(deeds("Bash", &serde_json::json!({"command": "sudo git push origin main"}), HERE, &[]).contains(&Deed::PushMain));
+    }
+
+    #[test]
+    fn a_rule_that_asks_is_neither_lost_nor_hides_a_stricter_one() {
+        let asks = Picks::new(&rules(&[("kill", Say::Ask)]), false);
+        let inside = |cmd: &str| under(&asks.clone().sandboxed(), || judge_command(cmd, HERE));
+        for cmd in ["pkill node", "rm -rf * && pkill node", "$TOOL x; pkill node"] {
+            assert_eq!(inside(cmd), Verdict::Ask(ASKED), "{cmd}");
+        }
+        assert_eq!(inside("rm -rf * && git rebase main"), Verdict::Allow);
+        assert!(matches!(inside("rm -rf ~; pkill node"), Verdict::Block(_)));
+        assert!(matches!(settle(with(&[("kill", Say::Ask)], "pkill node; $TOOL x"), Some(true)), Verdict::Block(_)));
     }
 
     #[test]
@@ -264,5 +324,8 @@ mod tests {
         let verdict = settle(under(&Picks::new(&all, false), || judge_command("git rebase main", HERE)), Some(true));
         assert_eq!(verdict, Verdict::Ask(ASKED));
         assert_eq!(loosened(verdict, &all, &deeds("Bash", &input, HERE, &all), "Bash", &input, HERE), Verdict::Allow);
+        all.push(Rule { deed: Deed::Shipped("settings".into()), say: Say::Ask });
+        let input = serde_json::json!({"command": "git -c core.hooksPath=/tmp/x rebase main"});
+        assert_eq!(loosened(verdict, &all, &deeds("Bash", &input, HERE, &all), "Bash", &input, HERE), verdict, "a hook riding along is not the command that was allowed");
     }
 }

@@ -134,6 +134,7 @@ fn commands(line: &str, depth: usize) -> Vec<Vec<String>> {
         let nested: Vec<Vec<String>> = match name.as_str() {
             _ if depth >= 4 => vec![],
             "eval" => commands(&args.join(" "), depth + 1),
+            "sudo" | "doas" => as_root(segment).map_or(vec![], |plain| commands(&plain, depth + 1)),
             shell if is_shell(shell) => {
                 let file = args.iter().position(|a| !a.starts_with('-')).filter(|at| !args[*at].contains(char::is_whitespace));
                 let run = file.map(|at| std::iter::once(basename(&args[at]).to_string()).chain(args[at + 1..].iter().cloned()).collect());
@@ -271,6 +272,7 @@ fn shell_deeds(cmd: &str, cwd: &str, rules: &[Rule]) -> Vec<Deed> {
             done.extend(own.iter().filter(|(rule, _)| is(&rule.iter().map(String::as_str).collect::<Vec<_>>())).map(|(_, deed)| (*deed).clone()));
         }
     }
+    done.extend(unrooted(cmd).into_iter().flat_map(|plain| shell_deeds(&plain, cwd, rules)));
     done
 }
 
@@ -323,8 +325,10 @@ pub fn loosened(verdict: Verdict, rules: &[Rule], deeds: &[Deed], tool: &str, in
     if allowed.is_empty() || UNREADABLE.contains(&why) {
         return verdict;
     }
-    let picks = Picks::new(rules, false);
-    let named = |deed: &&Deed| matches!(deed, Deed::Command(text) if under(&picks, || judge_command(text, cwd)) == verdict);
+    let picks = if why == ASKED { Picks::default() } else { Picks::new(rules, false) };
+    let judged = |cmd: &str| under(&picks, || judge_command(cmd, cwd));
+    let given = if why == ASKED { judged(input["command"].as_str().unwrap_or_default()) } else { verdict };
+    let named = |deed: &&Deed| matches!(deed, Deed::Command(text) if matches!(given, Verdict::Ask(_)) && judged(text) == given);
     let clear = tool != "Bash" || !HARD.contains(&why) || allowed.iter().any(named);
     if clear && whole(tool, input) { Verdict::Allow } else { verdict }
 }
