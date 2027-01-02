@@ -74,16 +74,41 @@ mod imp {
         }
     );
 
-    pub fn dress_popout(pinned: bool, x: f64, y: f64) {
+    const POPOUT_CORNER: f64 = 16.0;
+
+    fn outline(window: &NSWindow, ink: [u8; 3]) {
+        use objc2::runtime::AnyObject;
+        #[repr(C)]
+        struct CgColor([u8; 0]);
+        unsafe impl objc2::RefEncode for CgColor {
+            const ENCODING_REF: objc2::Encoding = objc2::Encoding::Pointer(&objc2::Encoding::Struct("CGColor", &[]));
+        }
+        let Some(view) = window.contentView() else { return };
+        unsafe {
+            let layer: Option<Retained<AnyObject>> = objc2::msg_send_id![&view, layer];
+            let Some(layer) = layer else { return };
+            let [r, g, b] = ink.map(|part| f64::from(part) / 255.0);
+            let colors = objc2::class!(NSColor);
+            let edge: Retained<AnyObject> = objc2::msg_send_id![colors, colorWithSRGBRed: r, green: g, blue: b, alpha: 1.0f64];
+            let edge: *const CgColor = objc2::msg_send![&edge, CGColor];
+            let _: () = objc2::msg_send![&layer, setBorderColor: edge];
+            let _: () = objc2::msg_send![&layer, setBorderWidth: 1.0f64];
+            let _: () = objc2::msg_send![&layer, setCornerRadius: POPOUT_CORNER];
+            let _: () = objc2::msg_send![&layer, setMasksToBounds: true];
+            if window.isOpaque() {
+                let clear: Retained<AnyObject> = objc2::msg_send_id![colors, clearColor];
+                let _: () = objc2::msg_send![window, setBackgroundColor: &*clear];
+                window.setOpaque(false);
+                window.invalidateShadow();
+            }
+        }
+    }
+
+    pub fn dress_popout(pinned: bool, x: f64, y: f64, edge: [u8; 3]) {
         use objc2_app_kit::{NSWindowButton, NSWindowCollectionBehavior as B, NSWindowStyleMask};
         let Some(main) = main_window() else { return };
         let Some(window) = leos_windows().into_iter().find(|window| *window != main) else { return };
-        for button in [NSWindowButton::NSWindowMiniaturizeButton, NSWindowButton::NSWindowZoomButton] {
-            if let Some(button) = window.standardWindowButton(button) {
-                button.setHidden(true);
-            }
-        }
-        place_lights(&window, x, y);
+        outline(&window, edge);
         unsafe { window.setHidesOnDeactivate(false) };
         let mut style = window.styleMask();
         style.set(NSWindowStyleMask::NonactivatingPanel, pinned && window.isKindOfClass(PopoutPanel::class()));
@@ -92,6 +117,12 @@ mod imp {
             window.setStyleMask(style);
             window.makeFirstResponder(typing_in.as_deref());
         }
+        for button in [NSWindowButton::NSWindowMiniaturizeButton, NSWindowButton::NSWindowZoomButton] {
+            if let Some(button) = window.standardWindowButton(button) {
+                button.setHidden(true);
+            }
+        }
+        place_lights(&window, x, y);
         let wanted = if pinned { B::CanJoinAllSpaces | B::FullScreenAuxiliary } else { B::Default };
         unsafe {
             if window.collectionBehavior() != wanted {
@@ -1024,7 +1055,7 @@ mod imp {
     }
     pub fn minimize() {}
     pub fn ready_for_popout() {}
-    pub fn dress_popout(_: bool, _: f64, _: f64) {}
+    pub fn dress_popout(_: bool, _: f64, _: f64, _: [u8; 3]) {}
     pub fn app_icon(_path: &str) -> Option<Vec<u8>> {
         None
     }

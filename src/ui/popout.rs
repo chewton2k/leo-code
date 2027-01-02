@@ -53,6 +53,7 @@ pub(super) struct Popout {
     card: Arc<Mutex<Card>>,
     at: Option<egui::Pos2>,
     moved_to: Option<(f32, f32)>,
+    size: egui::Vec2,
     focused: bool,
     visible: bool,
     acted: bool,
@@ -63,13 +64,14 @@ pub(super) struct Popout {
 
 impl Popout {
     fn follow(&mut self, info: &ViewportInfo, zoom: f32) -> bool {
-        let before = (self.focused, self.visible);
+        let before = (self.focused, self.visible, self.size);
+        self.size = info.inner_rect.map_or(self.size, |inner| inner.size());
         self.focused = info.focused.unwrap_or(false);
         self.visible = info.visible() != Some(false);
         if let Some(outer) = info.outer_rect.filter(|_| self.visible) {
             self.moved_to = Some((outer.min.x * zoom, outer.min.y * zoom));
         }
-        before != (self.focused, self.visible)
+        before != (self.focused, self.visible, self.size)
     }
 }
 
@@ -180,6 +182,7 @@ impl App {
             card: Arc::default(),
             at: spot(saved, &crate::mac::screens(), SIZE * zoom).map(|(x, y)| egui::pos2(x / zoom, y / zoom)),
             moved_to: None,
+            size: SIZE,
             focused: false,
             visible: true,
             acted: false,
@@ -320,8 +323,8 @@ impl App {
             }
             return;
         }
-        let zoom = f64::from(ctx.zoom_factor());
-        crate::mac::dress_popout(pinned, 16.0 * zoom, f64::from(HEAD) * zoom - 14.0);
+        let (zoom, edge) = (f64::from(ctx.zoom_factor()), p().edge());
+        crate::mac::dress_popout(pinned, 16.0 * zoom, f64::from(HEAD) * zoom - 14.0, [edge.r(), edge.g(), edge.b()]);
         let revision = self.core.revision();
         if popout.revision != revision {
             popout.revision = revision;
@@ -508,7 +511,7 @@ fn draw(ui: &mut Ui, core: &Arc<Core>, id: &str, card: &mut Card) {
     let Some(seen) = seen else { return };
     let asked = card.asks.len();
     let margin = Margin { left: 16, right: 16, top: 0, bottom: 16 };
-    egui::CentralPanel::default().frame(Frame::new().fill(p().page).inner_margin(margin)).show(ui, |ui| {
+    egui::CentralPanel::default().frame(Frame::new().fill(p().ground).inner_margin(margin)).show(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
         crate::theme::read_regular(ui);
         ui.style_mut().text_styles.insert(egui::TextStyle::Body, crate::theme::reading(TEXT));
@@ -624,7 +627,7 @@ fn reply_box(ui: &mut Ui, id: &str, seen: &Seen, card: &mut Card) {
     }
     composer::handle_chip_keys(ui, edit_id, &mut card.draft, &mut card.pastes, composing);
     ui.add_space(12.0);
-    Frame::new().fill(p().raised).corner_radius(10).inner_margin(Margin { left: 12, right: 6, top: 6, bottom: 6 }).show(ui, |ui| {
+    Frame::new().stroke(Stroke::new(1.0, p().edge())).corner_radius(10).inner_margin(Margin { left: 12, right: 6, top: 6, bottom: 6 }).show(ui, |ui| {
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             let width = (ui.available_width() - 34.0).max(40.0);
@@ -632,6 +635,7 @@ fn reply_box(ui: &mut Ui, id: &str, seen: &Seen, card: &mut Card) {
                 ui.set_width(width);
                 let Card { draft, pastes, .. } = &mut *card;
                 let pastes = &*pastes;
+                let air = ((28.0 - ui.fonts_mut(|f| f.row_height(&writing(13.0)))) / 2.0).round() as i8;
                 let mut layouter = |ui: &Ui, text: &dyn egui::TextBuffer, width: f32| {
                     let mut job = composer::draft_layout(text.as_str(), pastes, &HashSet::new(), false, p().text, width);
                     job.keep_trailing_whitespace = true;
@@ -645,7 +649,7 @@ fn reply_box(ui: &mut Ui, id: &str, seen: &Seen, card: &mut Card) {
                         .font(writing(13.0))
                         .layouter(&mut layouter)
                         .desired_rows(1)
-                        .margin(Margin::symmetric(0, 4))
+                        .margin(Margin::symmetric(0, air))
                         .frame(Frame::NONE)
                         .desired_width(f32::INFINITY);
                     ui.add(edit);

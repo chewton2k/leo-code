@@ -5,7 +5,7 @@ Leo checks commands and edits submitted to its safety gate. **Command approvals*
 - **Ask first:** every one waits for you.
 - **Run freely:** the ones that could lose work or reach your secrets (deleting files, throwing away uncommitted work, rewriting remote history, publishing, editing agent settings) still wait for you in a thread you started. In a worker or a scheduled run, where nobody is watching, they are refused and the agent is told why. Commands Leo cannot read are refused too. The rest run.
 
-Settings → Rules lists everything below. You can change each rule for every project or for one, and the arrow beside it puts Leo's choice back. Two stay blocked whatever you pick: your SSH keys, logins and shell files, and Leo's own data. Captains' jobs, pull request fixes and forks ask or refuse more than this table says; there your changes can only make a rule stricter.
+Settings → Rules lists everything below. You can change each rule for every project or for one, and the arrow beside it puts Leo's choice back. Two stay blocked whatever you pick: your SSH keys, logins and shell files, and Leo's own data. Codex reads files inside its own sandbox, which hides your sign-in files but not shell files such as `~/.zshrc`. Captains' jobs, pull request fixes and forks ask or refuse more than this table says; there your changes can only make a rule stricter.
 
 | Verdict | What happens | Examples |
 | --- | --- | --- |

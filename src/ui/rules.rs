@@ -98,8 +98,10 @@ fn wanted(text: &str, say: Say, rules: &[Rule]) -> Result<String, &'static str> 
     if text.contains([';', '|', '&', '<', '>', '`', '$', '(', '\n']) {
         return Err("Add one command at a time");
     }
-    if say == Say::Allow && matches!(gate::under(&gate::Picks::new(rules, false), || gate::judge_command(&text, "/")), Verdict::Block(_)) {
-        return Err("This is under Blocked. Move that rule first");
+    let blocked = |rules: &[Rule]| matches!(gate::under(&gate::Picks::new(rules, false), || gate::judge_command(&text, "/")), Verdict::Block(_));
+    if say == Say::Allow && blocked(rules) {
+        let open: Vec<Rule> = gate::SHIPPED.iter().filter(|group| group.takes(Say::Allow)).map(|group| Rule { deed: group.deed(), say: Say::Allow }).collect();
+        return Err(if blocked(&open) { "Leo always blocks this one" } else { "This is under Blocked. Move that rule first" });
     }
     Ok(text)
 }
@@ -223,7 +225,7 @@ impl App {
             let shipped = gate::shipped(&line.deed);
             if shipped.is_some_and(gate::Shipped::locked) {
                 ui.add_space(8.0);
-                ui.label(ico(icon::LOCK_SIMPLE).size(14.0).color(p().faint)).on_hover_text("Always blocked. The sandbox keeps agents out of this too");
+                ui.label(ico(icon::LOCK_SIMPLE).size(14.0).color(p().faint)).on_hover_text("Always blocked. This one can't be changed");
             } else {
                 drop_list(ui, &format!("Move {name}"), (ico(glyph).size(14.0).color(ink), RichText::new(place(line.say)).size(13.0).color(p().text)), |ui| {
                     for (say, place, _) in PLACES.into_iter().filter(|(say, ..)| shipped.is_none_or(|group| group.takes(*say))) {
@@ -405,12 +407,37 @@ mod tests {
     }
 
     #[test]
+    fn a_shipped_rule_goes_back_to_what_leo_ships() {
+        let dir = crate::core::tests::TestDir::new();
+        let (core, id) = crate::core::tests::thread(&dir);
+        let project = core.lock().thread(&id).unwrap().project.clone();
+        let mut app = App::new(core.clone(), core.store.lock().unwrap(), Default::default());
+        let [root, rebase] = ["root", "rebase"].map(|key| Deed::Shipped(key.into()));
+        let says = |deed: &Deed| gate::said(&core.lock().rules(&project), deed);
+        app.place_rule(&root, Some(Say::Ask));
+        assert_eq!(says(&root), Some(Say::Ask));
+        app.place_rule(&root, Some(Say::Block));
+        assert!(core.lock().settings.rules.is_empty(), "a rule put back where it starts is not kept");
+        for say in [Say::Ask, Say::Allow] {
+            app.place_rule(&rebase, Some(say));
+            assert_eq!(says(&rebase), Some(say), "a pick holds whichever way command approvals are set later");
+        }
+        app.rules.project = project.clone();
+        app.place_rule(&rebase, Some(Say::Block));
+        assert_eq!(says(&rebase), Some(Say::Block));
+        app.place_rule(&rebase, None);
+        assert_eq!(says(&rebase), Some(Say::Allow), "a project goes back to the rule for all projects");
+    }
+
+    #[test]
     fn a_typed_command_is_tidied_or_refused_with_a_reason() {
         assert_eq!(wanted("  $ docker   push ", Say::Ask, &[]), Ok("docker push".into()));
         for (text, say) in [("", Say::Ask), ("a && b", Say::Block), ("sudo rm", Say::Allow), ("x $(y)", Say::Ask)] {
             assert!(wanted(text, say, &[]).is_err(), "{text}");
         }
         assert!(wanted("sudo", Say::Block, &[]).is_ok());
+        assert_eq!(wanted("sudo ls", Say::Allow, &[]), Err("This is under Blocked. Move that rule first"));
+        assert_eq!(wanted("cp x ~/.ssh/config", Say::Allow, &[]), Err("Leo always blocks this one"));
         let root = Rule { deed: Deed::Shipped("root".into()), say: Say::Allow };
         assert!(wanted("sudo ls", Say::Allow, std::slice::from_ref(&root)).is_ok() && wanted("sudo rm -rf ~", Say::Allow, &[root]).is_err());
     }
