@@ -355,6 +355,26 @@ impl App {
         }
     }
 
+    pub(super) fn opened_pull_row(&mut self, ui: &mut Ui, item: &Item, url: &str) {
+        let (opened, title) = item.text.split_once(" · ").unwrap_or((item.text.as_str(), ""));
+        let mut open = false;
+        ui.spacing_mut().item_spacing.y = 0.0;
+        hairline(ui);
+        flat_row(
+            ui,
+            |ui| open = !self.in_side_chat && link(ui, "Open"),
+            |ui| {
+                row_mark(ui, icon::GIT_PULL_REQUEST, p().good);
+                ui.add(egui::Label::new(RichText::new(opened).color(p().text)).selectable(false));
+                ui.add(egui::Label::new(RichText::new(title).size(13.0).color(p().muted)).truncate().selectable(false));
+            },
+        );
+        hairline(ui);
+        if open {
+            self.open_pull(url.to_string());
+        }
+    }
+
     pub(super) fn changed_card(&mut self, ui: &mut Ui, t: &Thread) {
         let Some(changed) = t.harness.changed.filter(|c| c.turn == t.turn && !t.busy() && !self.in_side_chat) else { return };
         card(p().raised).shadow(lift()).show(ui, |ui| {

@@ -2257,6 +2257,7 @@ impl Detail {
                     severity: issue.severity,
                     title,
                     suggestion,
+                    kept: None,
                 };
                 (i, finding, status)
             })

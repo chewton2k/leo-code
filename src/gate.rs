@@ -2074,6 +2074,7 @@ fn wants_merge(text: &str) -> Option<bool> {
                     "it" | "them" | "this" | "that" | "both" | "all" | "everything" => ends(1) || pull(next(1)) || pull(next(2)),
                     "the" | "my" | "your" | "these" | "those" | "open" => (1..4).any(|n| pull(next(n))),
                     "when" | "once" => true,
+                    "for" if word.starts_with("auto") => (1..4).any(|n| pull(next(n))),
                     "" => before.iter().any(|w| pull(w)) || at == 0 || matches!(before[at - 1], "and" | "then" | "please" | "to" | "can"),
                     _ => to_main(0),
                 };

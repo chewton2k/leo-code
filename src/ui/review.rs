@@ -828,6 +828,7 @@ mod tests {
             severity: Severity::High,
             title: "Late bug".into(),
             suggestion: None,
+            kept: None,
         };
         let items = vec![CommentItem {
             id: 0,

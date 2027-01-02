@@ -2205,13 +2205,22 @@ pub fn create_pr(cwd: &str, title: &str, body: &str, base: Option<&str>, hooks: 
         return Err(format!("This folder is on {}. A pull request needs its own branch.", base.unwrap_or_default()));
     }
     push_head(cwd, hooks)?;
-    open_pr(cwd, title, body, base)
+    open_pr(cwd, title, body, base, false)
 }
 
-pub fn open_pr(cwd: &str, title: &str, body: &str, base: Option<&str>) -> Result<String, String> {
+pub fn open_pr(cwd: &str, title: &str, body: &str, base: Option<&str>, draft: bool) -> Result<String, String> {
     let mut args = vec!["pr".to_string(), "create".into(), format!("--title={title}"), format!("--body={body}")];
     args.extend(base.map(|b| format!("--base={b}")));
+    args.extend(draft.then(|| "--draft".to_string()));
     gh(cwd, &args.iter().map(String::as_str).collect::<Vec<_>>(), ACTION_TIMEOUT)
+}
+
+pub fn pull_url(said: &str) -> Option<&str> {
+    said.lines().map(str::trim).rfind(|line| line.starts_with("https://") && line.contains("/pull/"))
+}
+
+pub fn dirty(cwd: &str) -> bool {
+    git_timed(cwd, &["status", "--porcelain"], READ_TIMEOUT).is_ok_and(|out| !out.trim().is_empty())
 }
 
 pub fn default_branch(cwd: &str) -> Option<String> {

@@ -7515,7 +7515,19 @@ function entry(item) {
     row.append(icon("compact"), el("span", "", item.text));
     return row;
   }
+  const opened = item.kind === "notice" && /^Opened #(\d+) · (.*)$/.exec(item.text);
+  if (opened && /^https:\/\/[^/]+\/[^/]+\/[^/]+\/pull\/\d+$/.test(item.detail)) return openedPull(Number(opened[1]), opened[2]);
   return el("div", item.kind, item.text + pictures);
+}
+
+function openedPull(number, title) {
+  const row = el("div", "work-row");
+  const head = el("div", "work-head");
+  const words = el("span", "work-words");
+  words.append(el("b", "", "Opened #" + number), el("span", "work-note", title));
+  head.append(icon("pr", "work-mark good"), words, button("Open", "work-link", () => go(prHash(current, number))));
+  row.append(head);
+  return row;
 }
 
 const ATTACHMENT_REF_RE = /@"([^"\n]*\/attachments\/[^"\n]*)"|@([^\s"]*\/attachments\/\S+)|"([^"\n]*\/attachments\/[^"\n]*)"/g;

@@ -2245,6 +2245,7 @@ impl App {
                     compacted_row(ui, &item.text, ink);
                 }
                 Kind::Notice if failure == Some(item.id.as_str()) => {}
+                Kind::Notice if let Some(url) = item.opened_pull() => self.opened_pull_row(ui, item, url),
                 Kind::Notice if checks::goal_row(ui, &item.text, goal) => {}
                 Kind::Notice => {
                     let ink = arrive(ui, item, p().muted, old);

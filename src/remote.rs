@@ -8950,7 +8950,7 @@ mod tests {
                 note: "Condition is inverted.".into(),
                 severity: crate::core::Severity::High,
                 title: "Inverted check".into(),
-                suggestion: Some("if !ok { return; }".into()),
+                suggestion: Some("if !ok { return; }".into()), kept: None,
             }],
         };
         let mut item = Item::new(Kind::Review { by: Provider::Codex, state: Reviewed::Found(1) }, "Review the changes");

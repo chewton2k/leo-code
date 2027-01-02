@@ -128,6 +128,11 @@ impl ReviewData {
 }
 
 impl Item {
+    pub(crate) fn opened_pull(&self) -> Option<&str> {
+        let opened = self.kind == Kind::Notice && self.text.starts_with(super::OPENED) && crate::github::on_github(&self.detail) && self.detail.contains("/pull/");
+        opened.then_some(self.detail.as_str())
+    }
+
     pub(crate) fn findings(&self) -> Vec<Finding> {
         self.review().comments
     }
@@ -241,6 +246,10 @@ impl Core {
 
     #[allow(clippy::too_many_arguments)]
     pub(super) fn read_only_reply(self: &Arc<Self>, by: Provider, settings: &Settings, walls: &[PathBuf], cwd: &str, prompt: String, wanted: &dyn Fn() -> bool, attended: bool) -> Result<String, String> {
+        #[cfg(test)]
+        if let Some(replies) = self.replies.lock().unwrap().as_mut() {
+            return if replies.is_empty() { Err("no reply was prepared".into()) } else { replies.remove(0) };
+        }
         let _using = self.use_program(by);
         if by == Provider::Copilot {
             let once = crate::copilot::Once { folder: Some(cwd), walls, model: &settings.copilot.model, effort: &settings.copilot.effort, small: false, attended, limit: REVIEW_LIMIT };
@@ -647,7 +656,7 @@ fn review_data(reply: &str, files: &[FileChange]) -> Option<ReviewData> {
     let anchor = |file: &FileChange, idx: usize, note: String, severity: Severity, title: String, suggestion: Option<String>| {
         let (old, new) = file.nums[idx];
         let text = file.lines[idx].get(1..).unwrap_or("").trim().to_owned();
-        Finding { path: file.path.clone(), line: if new > 0 { new } else { old }, new_side: new > 0, text, note, severity, title, suggestion }
+        Finding { path: file.path.clone(), line: if new > 0 { new } else { old }, new_side: new > 0, text, note, severity, title, suggestion, kept: None }
     };
     let numbered = |f: &FileChange| (0..f.lines.len().min(f.nums.len())).filter(|&i| f.nums[i] != (0, 0)).collect::<Vec<_>>();
     let comments: Vec<Finding> = raw_comments

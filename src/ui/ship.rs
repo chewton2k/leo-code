@@ -272,11 +272,7 @@ fn carry_out(core: &Core, (by, project, issue): (Option<Provider>, &str, Option<
         .or_else(|| crate::git::last_subject(cwd).map(|title| (title, String::new())))
         .ok_or("This branch has no commits yet")?;
     progress.say("Opening the pull request…");
-    crate::git::open_pr(cwd, &title, &crate::draft::closing(body, issue, cwd), crate::git::base_branch(cwd).as_deref())
-}
-
-fn pull_url(said: &str) -> Option<&str> {
-    said.lines().map(str::trim).rfind(|line| line.starts_with("https://") && line.contains("/pull/"))
+    crate::git::open_pr(cwd, &title, &crate::draft::closing(body, issue, cwd), crate::git::base_branch(cwd).as_deref(), false)
 }
 
 impl App {
@@ -469,7 +465,7 @@ impl App {
         let shipped = self.shipped.as_ref().filter(|done| done.owner == owner);
         let (glyph, text, url) = match (shipped, open) {
             (_, Some(pr)) => (icon::GIT_PULL_REQUEST, format!("#{} {}", pr.number, pr.title), Some(pr.url.clone())),
-            (Some(Shipped { made, .. }), None) => (icon::GIT_PULL_REQUEST, said(Way::Pull, made), pull_url(made).map(String::from)),
+            (Some(Shipped { made, .. }), None) => (icon::GIT_PULL_REQUEST, said(Way::Pull, made), crate::git::pull_url(made).map(String::from)),
             _ => return false,
         };
         let mut show = false;
@@ -495,7 +491,7 @@ fn said(way: Way, made: &str) -> String {
     match way {
         Way::Commit => "Committed on this Mac".into(),
         Way::Push => format!("Pushed to {made}"),
-        Way::Pull => match pull_url(made).and_then(|url| url.rsplit('/').next()) {
+        Way::Pull => match crate::git::pull_url(made).and_then(|url| url.rsplit('/').next()) {
             Some(number) => format!("Opened #{number}"),
             None => "Opened the pull request".into(),
         },

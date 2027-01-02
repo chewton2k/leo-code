@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+mod agent_pulls;
 pub(crate) mod checks;
 mod tally;
 pub(crate) mod folders;
@@ -93,6 +94,7 @@ fn cache_share(prev: Option<u64>, input: u64, cached: u64) -> (Option<u64>, Opti
 pub(crate) const STEER_DETAIL: &str = "steer";
 /// Marks a user item leo wrote itself (a nudge, goal iteration or check), drawn as a muted row.
 pub(crate) const AUTO_DETAIL: &str = "auto";
+pub(crate) const OPENED: &str = "Opened #";
 pub(crate) const CHECK_FIX: &str = "[leo] Found while checking your change.";
 const UNHEARD_DETAIL: &str = "unheard";
 pub(crate) const LOST_SESSION: &str = "so the next send starts fresh";
@@ -745,6 +747,8 @@ pub struct Core {
     steer_notes: Mutex<Vec<(String, String)>>,
     suggestions: Mutex<suggest::Suggestions>,
     reviews: Mutex<HashSet<String>>,
+    #[cfg(test)]
+    pub(crate) replies: Mutex<Option<Vec<Result<String, String>>>>,
     checking: Mutex<HashMap<String, checks::Live>>,
     testing: Mutex<usize>,
     reading: Mutex<usize>,
@@ -898,6 +902,8 @@ impl Core {
             steer_notes: Mutex::default(),
             suggestions: Mutex::default(),
             reviews: Mutex::default(),
+            #[cfg(test)]
+            replies: Mutex::default(),
             checking: Mutex::default(),
             testing: Mutex::default(),
             reading: Mutex::default(),
@@ -5000,7 +5006,7 @@ pub fn spawn(
             _ => String::new(),
         }
     };
-    let exe = crate::env::resolve(program, &over).map_or_else(|| program.into(), |p| p.into_os_string());
+    let exe = crate::env::program(program, &over).into_os_string();
     let mut cmd = Command::new(exe);
     cmd.args(args)
         .current_dir(cwd)
