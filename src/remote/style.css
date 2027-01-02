@@ -6690,6 +6690,11 @@ main.sub {
   text-overflow: ellipsis;
 }
 
+#changes-bar-text {
+  flex: 1;
+  min-width: 0;
+}
+
 #changes-bar-alt {
   background: var(--tint);
   color: var(--text);

@@ -645,7 +645,7 @@ impl Detail {
                     start_fix(ctx, app, pull, &pull.pr);
                 }
             }
-            Some(PullAct::Merge) if pull.pr.can_merge() => self.confirm_merge = Some((pull.pr.number, pull.pr.head.clone())),
+            Some(PullAct::Merge) if pull.pr.mergeable() => self.confirm_merge = Some((pull.pr.number, pull.pr.head.clone())),
             Some(PullAct::Merge) => app.toast_as(Tone::Warn, format!("#{} cannot merge yet", pull.pr.number)),
             _ => {}
         }
@@ -668,14 +668,19 @@ impl Detail {
         }
         let merge = || Press::new("Merge", Do::Merge);
         let ready = pr.can_merge();
-        let may_merge = ready && (pull.standing.can_write || pull.standing.viewer.is_empty());
+        let may_write = pull.standing.can_write || pull.standing.viewer.is_empty();
+        let may_merge = ready && may_write;
+        let anyway = (!ready && may_write && pr.mergeable()).then(|| merge().quiet().tip("Merges before the checks have passed. Leo asks first."));
         if let Some(given) = reviewing(pull) {
             let author = github::one_line(&pull.author, 24);
             let change = || Press::new("Request changes", Do::Verdict(false)).quiet().held(posting).tip("Sends what you wrote in the comment box");
             let approve = || Press::new("Approve", Do::Verdict(true)).held(posting).tip("Approves on GitHub, with your comment if you wrote one");
             return match given {
                 "APPROVED" if may_merge => Step::say(Lead::Icon(icon::CHECK_CIRCLE, p().good), "Ready to merge").with(change()).with(merge()),
-                "APPROVED" => Step::say(Lead::Icon(icon::CHECK_CIRCLE, p().good), "You approved this").with(change()),
+                "APPROVED" => {
+                    let step = Step::say(Lead::Icon(icon::CHECK_CIRCLE, p().good), "You approved this").with(change());
+                    anyway.into_iter().fold(step, Step::with)
+                }
                 "CHANGES_REQUESTED" => Step::say(Lead::Icon(icon::WARNING_CIRCLE, p().warn), "You asked for changes").with(approve()),
                 _ => {
                     let words = if given == "REQUESTED" { format!("{author} wants your review") } else { format!("{author} wants to merge this") };
@@ -698,13 +703,14 @@ impl Detail {
             return if may_merge { step.with(merge()) } else { step };
         }
         if pr.count(CheckState::Failed) > 0 || !pr.draft && !comments.is_empty() {
-            return Step::press(Press::new("Fix all", Do::Fix(pr.checks.clone(), comments)).held(fixes.held()).tip("An agent fixes the tests and answers the comments. You push the result."));
+            let fix = Press::new("Fix all", Do::Fix(pr.checks.clone(), comments)).held(fixes.held()).tip("An agent fixes the tests and answers the comments. You push the result.");
+            return anyway.into_iter().fold(Step::default(), Step::with).with(fix);
         }
         if pr.conflicting {
             return Step::press(Press::new("Resolve conflicts", Do::Resolve).held(resolve_block(pull, fixes)));
         }
         if pr.count(CheckState::Pending) > 0 {
-            return Step::say(Lead::Spin(p().orange), "Tests running");
+            return anyway.into_iter().fold(Step::say(Lead::Spin(p().orange), "Tests running"), Step::with);
         }
         if pr.draft {
             return if pull.standing.can_edit { Step::press(Press::new("Mark as ready", Do::Edit(PullEdit::Draft(false))).held(posting)) } else { Step::default() };

@@ -7954,9 +7954,12 @@ function prAction(data) {
       text: fixing ? `${data.provider || "Agent"} is fixing it` : `${failed} ${failed === 1 ? "check" : "checks"} failed`,
       label: fixing ? "Fixing\u2026" : "Fix failing checks",
       run: fixing ? null : () => runPrFix(openPr),
+      merge: openPr.mergeable && !fixing && !data.walled ? () => openMergeSheet(openPr, data) : null,
     };
   }
-  if (openPr.checks.some((c) => c.state === "pending")) return { text: "Checks running", label: "Merge" };
+  if (openPr.checks.some((c) => c.state === "pending")) {
+    return { text: "Checks running", label: "Merge", run: openPr.mergeable && !data.walled ? () => openMergeSheet(openPr, data) : null };
+  }
   if (openPr.draft) return { text: "Draft pull request", label: "Merge" };
   if (openPr.conflicting) return { text: "Merge conflicts", label: "Merge" };
   if (data.walled) return { text: "Walled thread", label: "Merge" };
@@ -7985,7 +7988,7 @@ function syncChangesBar(data) {
   const step = gitStep(data);
   let action = prAction(data);
   if (action?.run && action.label !== "Fix failing checks" && !may("approve")) {
-    action = { text: action.label === "Merge" ? "Merge on your Mac" : "Create it on your Mac", label: action.label };
+    action = { text: action.label === "Create PR" ? "Create it on your Mac" : data.pr?.unfinished ? action.text : "Merge on your Mac", label: action.label };
   }
   if (!step && data.toCommit > 0 && data.gitBlocked && data.pr?.state !== "OPEN" && !data.walled) {
     action = { text: "Commit once it stops", label: "Commit" };
@@ -8026,6 +8029,12 @@ function syncChangesBar(data) {
     changesBarBtn.textContent = action.label;
     changesBarBtn.disabled = !action.run;
     changesBarBtn.onclick = action.run || null;
+    if (action.merge && may("approve")) {
+      changesBarBtn.textContent = "Fix";
+      changesBarAlt.hidden = false;
+      changesBarAlt.textContent = "Merge";
+      changesBarAlt.onclick = action.merge;
+    }
   }
   showChangesBar();
 }
@@ -10535,9 +10544,9 @@ function openMergeSheet(pr, data) {
   const total = pr.checks.length;
   const checkNote = total ? `${allPassed(total)}.` : "No checks reported.";
   const target = pr.base ? `${pr.title || "This pull request"} goes into ${pr.base}.` : `${pr.title || "This pull request"} goes into its base branch.`;
-  const ask = el("p", "sheet-ask", `${target} ${checkNote}`);
-  const syncWarn = localSyncWarning(data);
-  const warnEl = syncWarn ? el("p", "sheet-warn", syncWarn) : null;
+  const ask = el("p", "sheet-ask", pr.unfinished ? target : `${target} ${checkNote}`);
+  const told = pr.unfinished ? pr.checks.filter((c) => c.state === "failed").map((c) => c.name) : undefined;
+  const warnings = [pr.unfinished && `${pr.unfinished}.`, localSyncWarning(data)].filter(Boolean).map((text) => el("p", "sheet-warn", text));
 
   const card = el("div", "group flat");
   const sw = button("", "row setting", () => {
@@ -10568,7 +10577,7 @@ function openMergeSheet(pr, data) {
     try {
       const res = await apiAction(
         `/api/threads/${thread}/pr/merge`,
-        { number: pr.number, head: pr.head, base: pr.base, confirm: true, settle },
+        { number: pr.number, head: pr.head, base: pr.base, confirm: true, settle, told },
         125000,
       );
       actionInFlight.delete(busyKey);
@@ -10598,8 +10607,7 @@ function openMergeSheet(pr, data) {
   });
   mergeBtn.disabled = busy;
   actions.append(cancel, mergeBtn);
-  const nodes = warnEl ? [ask, warnEl, card, actions] : [ask, card, actions];
-  sheetToken = openActionSheet(`${pr.mergeAs || "Merge"} #${pr.number}?`, nodes);
+  sheetToken = openActionSheet(`${pr.mergeAs || "Merge"} #${pr.number}?`, [ask, ...warnings, card, actions]);
 }
 
 async function runPrFix(pr) {
@@ -11897,7 +11905,7 @@ function pullWatchControls(data) {
     list.append(row);
   }
   const merge = button("Merge", "primary pull-merge", () => openMergeSheet(pull, { ...data, pr: pull }));
-  merge.disabled = !may("approve") || !watch.canMerge || !pull.canMerge;
+  merge.disabled = !may("approve") || !watch.canMerge || !(pull.canMerge || pull.mergeable);
   list.append(merge);
   return list;
 }

@@ -1288,7 +1288,7 @@ impl Detail {
                         app.toast_as(Tone::Good, "Copied the link");
                     }
                     let Some(pull) = pull.as_ref().filter(|p| p.pr.state == "OPEN") else { return };
-                    if self.merge_job.is_none() && pull.pr.can_merge() && pull.standing.can_write && reviewing(pull).is_some_and(|given| given != "APPROVED") && menu_item(ui, icon::GIT_MERGE, "Merge", "", p().text).clicked() {
+                    if self.merge_job.is_none() && pull.pr.mergeable() && pull.standing.can_write && reviewing(pull).is_some_and(|given| given != "APPROVED") && menu_item(ui, icon::GIT_MERGE, "Merge", "", p().text).clicked() {
                         menu = Some(Menu::Merge);
                     }
                     if pull.standing.can_write {
@@ -1381,6 +1381,9 @@ impl Detail {
             } else {
                 let short = &head[..head.len().min(7)];
                 ui.add(egui::Label::new(RichText::new(format!("{} #{number} into {} at {short}?", method.action(), github::one_line(&pull.pr.base, 40))).font(medium(15.0)).color(p().text)).wrap());
+                if let Some(unfinished) = super::details::checks_warning(&pull.pr) {
+                    ui.add(egui::Label::new(unfinished).wrap());
+                }
                 if let Some(warning) = warning {
                     ui.add(egui::Label::new(RichText::new(warning).color(p().warn)).wrap());
                 }
@@ -2732,27 +2735,30 @@ mod tests {
     #[test]
     fn pull_states_have_words_and_matching_colors() {
         let mut pr = pull().pr;
-        let check = |pr: &Pr, color, text| assert_eq!((status(pr).1, status(pr).2), (color, text));
-        check(&pr, p().good, "Open");
+        let check = |pr: &Pr, color: fn(&crate::theme::Palette) -> Color32, text| {
+            let (_, shown, said) = status(pr);
+            assert!(said == text && [true, false].iter().any(|light| shown == color(crate::theme::palette(*light))), "{said} {shown:?}");
+        };
+        check(&pr, |p| p.good, "Open");
         pr.clear = true;
-        check(&pr, p().good, "Ready to merge");
+        check(&pr, |p| p.good, "Ready to merge");
         pr.draft = true;
-        check(&pr, p().faint, "Draft");
+        check(&pr, |p| p.faint, "Draft");
         pr.draft = false;
         pr.changes_requested = true;
-        check(&pr, p().warn, "Changes requested");
+        check(&pr, |p| p.warn, "Changes requested");
         pr.conflicting = true;
-        check(&pr, p().warn, "Conflicts");
+        check(&pr, |p| p.warn, "Conflicts");
         pr.conflicting = false;
         pr.changes_requested = false;
         pr.checks.push(crate::git::Check { state: CheckState::Pending, name: "CI".into(), link: String::new() });
-        check(&pr, p().warn, "Checks running");
+        check(&pr, |p| p.warn, "Checks running");
         pr.checks[0].state = CheckState::Failed;
-        check(&pr, p().bad, "Checks failed");
+        check(&pr, |p| p.bad, "Checks failed");
         pr.state = "MERGED".into();
-        check(&pr, p().merged, "Merged");
+        check(&pr, |p| p.merged, "Merged");
         pr.state = "CLOSED".into();
-        check(&pr, p().bad, "Closed");
+        check(&pr, |p| p.bad, "Closed");
     }
 
     #[test]
@@ -3570,6 +3576,16 @@ mod tests {
         ready.pr.comments.clear();
         (ready.review_needed, ready.pr.clear) = (false, true);
         has(&look(&mut app, &ready), &["3 fixes ready", "Merge", "Push"], &["Fix all"]);
+
+        let mut early = info.clone();
+        early.pr.head = "fed".into();
+        early.pr.comments.clear();
+        (early.review_needed, early.pr.unstable) = (false, true);
+        has(&look(&mut app, &early), &["Fix all", "Merge"], &["Ready to merge"]);
+        early.pr.checks[0].state = CheckState::Pending;
+        has(&look(&mut app, &early), &["Tests running", "Merge"], &["Ready to merge"]);
+        early.standing.can_write = false;
+        has(&look(&mut app, &early), &["Tests running"], &["Merge"]);
 
         info.pr.head = "def".into();
         info.pr.checks[0].state = CheckState::Pending;

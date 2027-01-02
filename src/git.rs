@@ -2335,6 +2335,7 @@ pub struct Pr {
     pub conflicting: bool,
     /// GitHub has worked out that it merges cleanly and nothing it requires is missing.
     pub clear: bool,
+    pub unstable: bool,
     pub changes_requested: bool,
     pub checks: Vec<Check>,
     pub comments: Vec<crate::github::Comment>,
@@ -2355,8 +2356,23 @@ impl Pr {
     }
 
     pub fn can_merge(&self) -> bool {
-        self.state == "OPEN" && !self.draft && !self.conflicting && self.clear && !self.changes_requested && !self.head.is_empty()
-            && self.checks.iter().all(|c| c.state == CheckState::Passed)
+        self.clear && self.mergeable() && self.unfinished().is_none()
+    }
+
+    pub fn mergeable(&self) -> bool {
+        self.state == "OPEN" && !self.draft && !self.conflicting && (self.clear || self.unstable && self.unfinished().is_some()) && !self.changes_requested && !self.head.is_empty()
+    }
+
+    pub fn unfinished(&self) -> Option<String> {
+        let (failed, pending) = (self.count(CheckState::Failed), self.count(CheckState::Pending));
+        let checks = |n: usize| format!("{n} check{}", if n == 1 { "" } else { "s" });
+        let are = if pending == 1 { "is" } else { "are" };
+        match (failed, pending) {
+            (0, 0) => None,
+            (0, _) => Some(format!("{} {are} still running", checks(pending))),
+            (_, 0) => Some(format!("{} failed", checks(failed))),
+            _ => Some(format!("{} failed and {pending} {are} still running", checks(failed))),
+        }
     }
 }
 
@@ -2391,6 +2407,7 @@ pub fn parse_pr(json: &str) -> Result<Pr, String> {
         draft: v["isDraft"].as_bool().unwrap_or(false),
         conflicting: v["mergeable"].as_str() == Some("CONFLICTING"),
         clear: v["mergeable"].as_str() == Some("MERGEABLE") && matches!(v["mergeStateStatus"].as_str(), Some("CLEAN" | "HAS_HOOKS")),
+        unstable: v["mergeable"].as_str() == Some("MERGEABLE") && v["mergeStateStatus"].as_str() == Some("UNSTABLE"),
         changes_requested: review == "CHANGES_REQUESTED",
         checks,
         comments: vec![],
@@ -3273,6 +3290,28 @@ mod pr_tests {
         }
         assert!(!of(r#","mergeStateStatus":"CLEAN""#, r#","reviewDecision":"CHANGES_REQUESTED""#).can_merge());
         assert!(!Pr { head: String::new(), ..of(r#","mergeStateStatus":"CLEAN""#, "") }.can_merge());
+    }
+
+    #[test]
+    fn unfinished_checks_are_named_and_leave_the_merge_to_the_person() {
+        let of = |status: &str, checks: &str, more: &str| parse_pr(&format!(r#"{{"number":2,"state":"OPEN","headRefOid":"abc","mergeable":"MERGEABLE","mergeStateStatus":"{status}"{more},"statusCheckRollup":[{checks}]}}"#)).unwrap();
+        let (failed, running, passed) = (r#"{"name":"a","conclusion":"FAILURE"}"#, r#"{"name":"b","status":"IN_PROGRESS"}"#, r#"{"name":"c","conclusion":"SUCCESS"}"#);
+        for (checks, said) in [
+            (failed.to_string(), "1 check failed"),
+            (format!("{running},{passed}"), "1 check is still running"),
+            (format!("{running},{running}"), "2 checks are still running"),
+            (format!("{failed},{failed},{running}"), "2 checks failed and 1 is still running"),
+        ] {
+            let pr = of("UNSTABLE", &checks, "");
+            assert_eq!(pr.unfinished().as_deref(), Some(said));
+            assert!(pr.mergeable() && !pr.can_merge(), "{said}");
+            assert!(!of("BLOCKED", &checks, "").mergeable(), "GitHub refuses a required check that has not passed");
+            assert!(!of("UNSTABLE", &checks, r#","isDraft":true"#).mergeable());
+            assert!(!of("UNSTABLE", &checks, r#","reviewDecision":"CHANGES_REQUESTED""#).mergeable());
+        }
+        assert!(!of("UNSTABLE", passed, "").mergeable(), "nothing could be named to the person");
+        let done = of("CLEAN", passed, "");
+        assert!(done.unfinished().is_none() && done.mergeable() && done.can_merge());
     }
 
     #[test]
