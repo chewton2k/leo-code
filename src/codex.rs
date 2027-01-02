@@ -1899,7 +1899,10 @@ fn apply(core: &Arc<Core>, srv: &Server, id: &str, number: u64, ev: Ev) {
             let free = core.runs_free(id);
             let foreign = shell_asked && foreign;
             let verdict = asked.iter().fold(crate::gate::settle(verdict, free), |verdict, cmd| verdict.max(crate::gate::foreign_guard(foreign, free, cmd, &project)));
-            let verdict = verdict.max(core.lock().thread(id).map_or(Verdict::Allow, |t| crate::gate::publish_guard(t, "Bash", &asked.join("\n")))).max(contained);
+            let verdict = verdict.max(core.lock().thread(id).map_or(Verdict::Allow, |t| {
+                let commands = asked.join("\n");
+                crate::gate::publish_guard(t, "Bash", &commands).max(crate::gate::merge_guard(t, free, "Bash", &commands))
+            })).max(contained);
             if verdict == Verdict::Allow {
                 core.log_event("approval", id, json!({"how": "auto", "rule": auto_rule}));
                 answer(srv, &request, !stopping);
@@ -1946,7 +1949,7 @@ fn apply(core: &Arc<Core>, srv: &Server, id: &str, number: u64, ev: Ev) {
             let (verdict, stopping) = {
                 let st = core.lock();
                 let t = st.thread(id);
-                let verdict = t.map_or(crate::gate::Verdict::Allow, |t| crate::gate::settle(crate::gate::judge_for(t, &name, &Value::Null, ""), free).max(crate::gate::publish_guard(t, &name, "")).max(crate::gate::fix_guard(t, &name, &Value::Null, "")));
+                let verdict = t.map_or(crate::gate::Verdict::Allow, |t| crate::gate::settle(crate::gate::judge_for(t, &name, &Value::Null, ""), free).max(crate::gate::publish_guard(t, &name, "")).max(crate::gate::merge_guard(t, free, &name, "")).max(crate::gate::fix_guard(t, &name, &Value::Null, "")));
                 (verdict, t.is_none_or(|t| t.status == Status::Stopping))
             };
             match verdict {

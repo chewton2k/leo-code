@@ -5309,11 +5309,13 @@ fn act(core: &Arc<Core>, remote: &Remote, id: &str, action: &[&str], body: &Valu
             core.ensure_loaded(id);
             match body["action"].as_str() {
                 Some("cancel") => core.cancel_check(id),
-                Some("again" | "fix") if !provider_on => return Err(409),
-                Some("again") if core.rerun_check(id, item) => {}
-                Some("fix") if core.fix_check(id, item) => {}
-                Some("again" | "fix") => return Err(409),
-                _ => return Err(400),
+                Some("fix") if provider_on && core.fix_check(id, item) => {}
+                Some("fix") => return Err(409),
+                _ => match serde_json::from_value::<crate::state::Look>(body["action"].clone()) {
+                    Ok(look) if provider_on && core.rerun_check(id, item, look) => {}
+                    Ok(_) => return Err(409),
+                    Err(_) => return Err(400),
+                },
             }
             "check"
         }

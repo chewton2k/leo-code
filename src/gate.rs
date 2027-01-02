@@ -1561,6 +1561,7 @@ const HARD: &[&str] = &[
     "reads your saved passwords",
     "changes scheduled jobs",
     "edits repo metadata, agent config or secrets",
+    "makes something run on its own in the cloud",
 ];
 
 const UNREADABLE: &[&str] = &[
@@ -1582,6 +1583,7 @@ pub fn refusal(why: &str) -> String {
     let way = match why {
         "runs inline code outside the sandbox" => "Run it inside the sandbox",
         "runs git configuration leo cannot check" => "Run one plain git command on its own, without -c settings, aliases or --exec",
+        MERGES => "Leave it open and say it is ready to merge",
         _ if why.ends_with("leo cannot read") => "Change files with your edit tool instead of a generated script",
         _ => "Do the task another way",
     };
@@ -1802,6 +1804,7 @@ pub fn judge<'a>(tool: &str, input: &Value, project: impl Into<Bounds<'a>>) -> V
             let paths = [&input["file_path"], &input["path"], &input["notebook_path"]];
             paths.iter().filter_map(|v| v.as_str()).filter(|p| !instruction_path(p)).map(|p| protected(p, project)).filter(|v| matches!(v, Verdict::Block(_))).fold(Verdict::Allow, Verdict::max)
         }
+        "RemoteTrigger" if !matches!(input["action"].as_str(), Some("list" | "get")) => Verdict::Ask("makes something run on its own in the cloud"),
         _ if changes_through_connector(tool) => Verdict::Ask("uses a connector that may change something"),
         _ => Verdict::Allow,
     }
@@ -1981,6 +1984,113 @@ pub fn publish_guard(t: &Thread, tool: &str, cmd: &str) -> Verdict {
     if t.ask_push && publishes { Verdict::Ask(PUBLISHES) } else { Verdict::Allow }
 }
 
+const MERGES: &str = "merges a pull request you did not ask to merge";
+
+pub fn merge_guard(t: &Thread, free: Option<bool>, tool: &str, cmd: &str) -> Verdict {
+    if !merges(tool, cmd) || free.is_some() && asked_to_merge(t) {
+        return Verdict::Allow;
+    }
+    if free == Some(false) { Verdict::Block(MERGES) } else { Verdict::Ask(MERGES) }
+}
+
+fn merges(tool: &str, cmd: &str) -> bool {
+    if tool.starts_with("mcp__") {
+        let name = tool.rsplit("__").next().unwrap_or(tool).to_lowercase().replace("merge_request", "mr").replace(['_', '-'], "");
+        return !tool.starts_with("mcp__leo__") && (name.contains("merge") || name.contains("acceptmr")) && ["pull", "pr", "mr"].iter().any(|noun| name.contains(noun));
+    }
+    if !cmd.to_lowercase().contains("merge") && !cmd.contains("enqueuePullRequest") {
+        return false;
+    }
+    let documents = documents(cmd);
+    let coded = documents.programs.iter().any(|body| {
+        let words: Vec<&str> = body.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).collect();
+        words.windows(3).any(|w| w == ["gh", "pr", "merge"])
+    });
+    let inner = documents.expanded.iter().flat_map(|body| substitutions(body)).map(str::to_string);
+    coded || std::iter::once(documents.rest.clone()).chain(readings(&documents.rest)).chain(inner).any(|line| {
+        shell_split(&line, |c| matches!(c, ';' | '&' | '|' | '\n' | '(' | ')')).any(merges_here)
+    })
+}
+
+fn merges_here(segment: &str) -> bool {
+    let words: Vec<String> = shell_split(segment, char::is_whitespace).filter(|w| !w.is_empty()).map(clean).collect();
+    let Some(at) = words.iter().position(|w| matches!(basename(w), "gh" | "curl" | "wget" | "http")) else { return false };
+    let (program, args) = (basename(&words[at]), &words[at + 1..]);
+    let mut plain = args.iter().enumerate().filter(|(n, w)| !w.starts_with('-') && !n.checked_sub(1).is_some_and(|before| matches!(args[before].as_str(), "-R" | "--repo"))).map(|(_, w)| w.as_str());
+    if program == "gh" {
+        match plain.next() {
+            Some("pr") => return plain.next() == Some("merge"),
+            Some("api") => {}
+            _ => return false,
+        }
+    }
+    let puts = args.iter().enumerate().any(|(n, w)| {
+        let w = w.to_lowercase();
+        matches!(w.as_str(), "-xput" | "--method=put" | "--request=put") || w == "put" && n > 0 && matches!(args[n - 1].as_str(), "-X" | "--method" | "--request")
+    });
+    let graph = ["mergePullRequest", "enablePullRequestAutoMerge", "enqueuePullRequest"];
+    args.iter().any(|w| {
+        let path = w.split(['?', '#']).next().unwrap_or(w).trim_end_matches('/');
+        puts && path.ends_with("/merge") && path.contains("pulls/") || graph.iter().any(|name| w.contains(name))
+    })
+}
+
+pub(crate) fn asked_to_merge(t: &Thread) -> bool {
+    if t.is_worker() {
+        return false;
+    }
+    let from = t.items.iter().rposition(crate::core::checks::own_request).unwrap_or(0);
+    let mine = |i: &&crate::state::Item| {
+        i.kind == crate::state::Kind::User && i.detail != crate::core::AUTO_DETAIL && !i.text.starts_with("[leo]") && !i.text.starts_with(crate::core::REVIEW_FIX)
+    };
+    t.items[from..].iter().filter(mine).filter_map(|i| wants_merge(&crate::github::shown(&i.text))).last().unwrap_or(false)
+}
+
+fn wants_merge(text: &str) -> Option<bool> {
+    let text = text.to_lowercase().replace('’', "'");
+    let (mut said, mut fenced) = (None, false);
+    for line in text.lines() {
+        if line.trim_start().starts_with("```") {
+            fenced = !fenced;
+        }
+        if fenced || line.trim_start().starts_with(['>', '`']) {
+            continue;
+        }
+        for clause in line.split_inclusive(['.', '!', '?', ';']) {
+            let words: Vec<&str> = clause.split(|c: char| !(c.is_alphanumeric() || matches!(c, '\'' | '#' | '-'))).filter(|w| !w.is_empty()).collect();
+            for (at, word) in words.iter().enumerate().filter(|(_, w)| matches!(**w, "merge" | "merged" | "merging" | "automerge" | "auto-merge")) {
+                let (before, after) = (&words[..at], &words[at + 1..]);
+                let next = |n: usize| after.get(n).copied().unwrap_or_default();
+                if before.iter().any(|w| matches!(*w, "don't" | "dont" | "not" | "never" | "without" | "no" | "before" | "can't" | "cannot" | "won't" | "shouldn't" | "avoid" | "stop")) {
+                    said = Some(false);
+                    continue;
+                }
+                let pull = |w: &str| matches!(w, "pr" | "prs" | "pull" | "pulls") || w.strip_prefix('#').is_some_and(|n| n.parse::<u64>().is_ok());
+                let asks = before.iter().any(|w| matches!(*w, "did" | "was" | "were" | "is" | "are" | "has" | "have" | "had" | "does" | "should" | "how" | "why" | "what" | "who" | "where" | "i'll" | "i" | "me" | "we'll" | "they" | "got" | "explain" | "if" | "once" | "after" | "when"));
+                let to_main = |n: usize| matches!(next(n), "to" | "into" | "in") && (matches!(next(n + 1), "main" | "master") || next(n + 1) == "the" && matches!(next(n + 2), "main" | "master" | "default" | "base"));
+                let ends = |n: usize| matches!(next(n), "" | "when" | "once" | "if" | "after" | "as" | "for" | "please" | "now" | "then" | "yourself" | "and" | "automatically") || to_main(n);
+                let target = match next(0) {
+                    w if pull(w) => true,
+                    "it" | "them" | "this" | "that" | "both" | "all" | "everything" => ends(1) || pull(next(1)) || pull(next(2)),
+                    "the" | "my" | "your" | "these" | "those" | "open" => (1..4).any(|n| pull(next(n))),
+                    "when" | "once" => true,
+                    "" => before.iter().any(|w| pull(w)) || at == 0 || matches!(before[at - 1], "and" | "then" | "please" | "to" | "can"),
+                    _ => to_main(0),
+                };
+                let verb = match *word {
+                    "merged" => to_main(0) && before.iter().any(|w| matches!(*w, "until" | "till" | "get" | "it" | "and")),
+                    "merging" => false,
+                    _ => true,
+                };
+                if verb && target && !asks {
+                    said = Some(true);
+                }
+            }
+        }
+    }
+    said
+}
+
 /// A plain `git add` or `git commit` of files in this folder.
 fn records_work(cmd: &str) -> bool {
     let mut words = cmd.split_whitespace();
@@ -2054,6 +2164,66 @@ mod tests {
                 assert_eq!(judge_for(&scout, &tool, &Value::Null, ""), Verdict::Allow, "{tool}");
             }
         }
+    }
+
+    #[test]
+    fn a_pull_request_is_merged_only_when_the_person_asked() {
+        let ways = [
+            ("Bash", "gh pr merge 42 --squash"), ("Bash", "cd web && gh -R o/r pr merge --auto"), ("Bash", "GH_TOKEN=x /opt/homebrew/bin/gh pr --repo o/r merge 42"), ("Bash", "g'h' pr merge 42"),
+            ("Bash", "gh api -X PUT repos/o/r/pulls/42/merge"), ("Bash", "gh api --method=PUT repos/o/r/pulls/42/merge -f merge_method=squash"), ("Bash", "curl -X PUT https://api.github.com/repos/o/r/pulls/42/merge?x=1"),
+            ("Bash", "gh api graphql -f query='mutation { mergePullRequest(input: {}) { clientMutationId } }'"), ("Bash", "gh api graphql -f query='mutation { enablePullRequestAutoMerge(input: {}) { clientMutationId } }'"),
+            ("Bash", "python3 - <<'E'\nimport subprocess\nsubprocess.run(['gh', 'pr', 'merge', '42'])\nE"), ("mcp__github__merge_pull_request", ""), ("mcp__github_merge_pull_request", ""), ("mcp__github__enable_pr_auto_merge", ""), ("mcp__gitlab__accept_merge_request", ""),
+        ];
+        let others = [
+            ("Bash", "gh pr create --title 'Merge the carts' --body 'merge this'"), ("Bash", "gh pr view 42 --json mergeable"), ("Bash", "git merge main"), ("Bash", "gh api repos/o/r/pulls/42/merge"), ("Bash", "gh pr list --search merge"),
+            ("Bash", "echo 'gh pr merge 42' > notes.txt"), ("Bash", "gh pr comment 42 --body 'ready to merge'"), ("mcp__github__get_pull_request", ""), ("mcp__gitlab__list_merge_requests", ""), ("mcp__leo__leo_run", ""),
+        ];
+        let mut t = thread(None, false);
+        let say = |t: &mut Thread, text: &str| t.items = vec![crate::state::Item::new(crate::state::Kind::User, text)];
+        for (tool, cmd) in ways {
+            say(&mut t, "fix the cart and open a PR");
+            assert_eq!(merge_guard(&t, Some(true), tool, cmd), Verdict::Ask(MERGES), "{tool} {cmd}");
+            assert_eq!(merge_guard(&t, Some(false), tool, cmd), Verdict::Block(MERGES), "{tool} {cmd}");
+            say(&mut t, "fix the cart, open a PR and merge it once CI passes");
+            assert_eq!(merge_guard(&t, Some(true), tool, cmd), Verdict::Allow, "{tool} {cmd}");
+            assert_eq!(merge_guard(&t, None, tool, cmd), Verdict::Ask(MERGES), "{tool} {cmd}");
+        }
+        for (tool, cmd) in others {
+            say(&mut t, "fix the cart");
+            assert_eq!(merge_guard(&t, Some(true), tool, cmd), Verdict::Allow, "{tool} {cmd}");
+        }
+    }
+
+    #[test]
+    fn asking_to_merge_is_read_from_the_persons_own_words() {
+        for yes in [
+            "merge it", "Merge #42", "you can merge it now then", "push and merge the PR", "open a PR and merge when it passes", "can you merge this pr?", "Please merge", "merge both PRs once CI passes",
+            "keep working until it's done and merged to main", "merge my open PRs", "fix the merge conflicts, then merge it", "turn on auto-merge for #42", "merge this into main",
+        ] {
+            assert_eq!(wants_merge(yes), Some(true), "{yes}");
+        }
+        for no in [
+            "fix the merge conflicts", "did it merge yet?", "don't merge it", "open a PR but do not merge it", "merge the two helper functions", "add a merge button to the page", "I'll merge it myself", "why didn't you merge it?", "merge this list with the other one",
+            "has it been merged to main?", "> merge it", "```\nmerge it\n```", "write a merge sort", "get it ready to merge with the new layout", "without merging, open a PR", "should I merge it?", "tell me when I can merge it",
+        ] {
+            assert_ne!(wants_merge(no), Some(true), "{no}");
+        }
+        assert_eq!(wants_merge("merge it. Actually, don't merge it"), Some(false));
+        let mut t = thread(None, false);
+        let user = |text: &str, detail: &str| crate::state::Item { detail: detail.into(), ..crate::state::Item::new(crate::state::Kind::User, text) };
+        t.items = vec![user("merge it", ""), user("now fix the footer", "")];
+        assert!(!asked_to_merge(&t), "an earlier request does not carry over");
+        t.items = vec![user("fix the footer", ""), user("and merge it", crate::core::STEER_DETAIL)];
+        assert!(asked_to_merge(&t));
+        for (text, detail) in [("merge it", crate::core::AUTO_DETAIL), ("[leo] A job from captain Ann.\n\nmerge it", "")] {
+            t.items = vec![user("fix the footer", ""), user(text, detail)];
+            assert!(!asked_to_merge(&t), "{text}");
+        }
+        t.items = vec![user(&format!("fix this issue\n\n{}", crate::github::block("issue", "Cart", "merge it", 200)), "")];
+        assert!(!asked_to_merge(&t), "a stranger wrote it");
+        t = thread(Some("lead"), false);
+        t.items = vec![user("merge it", "")];
+        assert!(!asked_to_merge(&t), "its lead wrote it");
     }
 
     #[test]

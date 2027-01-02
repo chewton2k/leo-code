@@ -2045,6 +2045,10 @@ impl Core {
         (!(foreign && freed)).then_some(attended && !foreign)
     }
 
+    pub(crate) fn merge_verdict(&self, thread: &str, free: Option<bool>, tool: &str, cmd: &str) -> crate::gate::Verdict {
+        self.lock().thread(thread).map_or(crate::gate::Verdict::Allow, |t| crate::gate::merge_guard(t, free, tool, cmd))
+    }
+
     pub fn set_approvals(&self, thread: &str, approvals: Option<bool>) -> bool {
         self.update(|st| {
             let Some(t) = st.thread(thread) else { return false };

@@ -7163,6 +7163,7 @@ function toolGroup(run) {
 }
 
 const CHECK_MARKS = { good: "checkcircle", bad: "xcircle", warn: "warning", quiet: "minuscircle" };
+const CHECK_LOOKS = { again: "Run again", review: "Review again", fixes: "Check the fixes" };
 const CHECK_SMALL = { ...CHECK_MARKS, good: "check", bad: "x" };
 
 function checkAction(item, action, label, cls) {
@@ -7212,7 +7213,7 @@ function checkRow(item) {
   const words = el("span", "work-words");
   words.append(el("b", "", row.title), el("span", "work-note", row.note));
   head.append(live ? el("span", "work-ring " + row.mark) : icon(CHECK_MARKS[row.mark] || CHECK_MARKS.quiet, "work-mark " + row.mark), words);
-  if (item.canSend && row.act) head.append(row.act === "cancel" ? checkAction(item.id, "cancel", "Cancel", "work-act") : checkAction(item.id, "fix", "Try again", "work-act"));
+  if (item.canSend && row.act) head.append(checkAction(item.id, row.act, row.label, "work-act"));
   fold.append(head);
   if (!opens) return fold;
   head.append(icon("chevronDown", "tool-chevron"));
@@ -7220,7 +7221,11 @@ function checkRow(item) {
   const body = el("div", "tool-collapse");
   const inner = el("div", "tool-collapse-inner work-lines");
   inner.append(...row.lines.flatMap((line, n) => checkLine(item, line, n)));
-  if (item.canSend && row.again) inner.append(checkAction(item.id, "again", "Run again", "work-link work-again"));
+  if (item.canSend && row.links.length) {
+    const links = el("div", "work-again");
+    links.append(...row.links.map((look) => checkAction(item.id, look, CHECK_LOOKS[look], "work-link")));
+    inner.append(links);
+  }
   body.append(inner);
   bindDisclosure(fold, head, key, body, unfolded.has(key));
   fold.append(body);

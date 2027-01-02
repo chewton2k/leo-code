@@ -1,5 +1,6 @@
 use super::*;
 use crate::core::checks::{Act, Line, Mark, Row};
+use crate::state::Look;
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Tone {
@@ -163,7 +164,7 @@ pub(super) enum Press {
     Row,
     Output(usize),
     Act(Act),
-    Again,
+    Look(Look),
     Review,
 }
 
@@ -261,11 +262,7 @@ pub(super) fn show(ui: &mut Ui, id: egui::Id, row: &Row, open: bool, shown: impl
                     disclosure_caret(ui, caret, openness, p().faint, 13.0);
                 }
                 if let Some(act) = row.act {
-                    let label = match act {
-                        Act::Cancel => "Cancel",
-                        Act::Fix => "Try again",
-                    };
-                    if ui.add(secondary_button(label)).clicked() {
+                    if ui.add(secondary_button(&row.label)).clicked() {
                         pressed = Some(Press::Act(act));
                     }
                 }
@@ -298,11 +295,14 @@ pub(super) fn show(ui: &mut Ui, id: egui::Id, row: &Row, open: bool, shown: impl
                         ui.add_space(6.0);
                     }
                 }
-                if row.again {
+                if !row.links.is_empty() {
                     ui.add_space(4.0);
                     ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-                        if link(ui, "Run again") {
-                            pressed = Some(Press::Again);
+                        ui.spacing_mut().item_spacing.x = 16.0;
+                        for &look in row.links.iter().rev() {
+                            if link(ui, look.label()) {
+                                pressed = Some(Press::Look(look));
+                            }
                         }
                     });
                 }
@@ -334,15 +334,17 @@ impl App {
     pub(super) fn check_card(&mut self, ui: &mut Ui, t: &Thread, item: &Item) {
         let mut row = crate::core::checks::row(t, item, self.core.checking(&item.id));
         if self.in_side_chat {
-            (row.act, row.again) = (None, false);
+            (row.act, row.links) = (None, vec![]);
         }
         match self.check_row(ui, "check", &item.id, &row) {
             Some(Press::Act(Act::Cancel)) => self.core.cancel_check(&t.id),
             Some(Press::Act(Act::Fix)) => {
                 self.core.fix_check(&t.id, &item.id);
             }
-            Some(Press::Again) => {
-                self.core.rerun_check(&t.id, &item.id);
+            Some(Press::Look(look)) => {
+                if !self.core.rerun_check(&t.id, &item.id, look) {
+                    self.toast_as(super::toast::Tone::Warn, if look == Look::Again { "That check can't run right now" } else { "No other agent is free to review. Check Settings > Agents" });
+                }
             }
             Some(Press::Review) => {
                 if let Some(review) = crate::core::checks::review_of(&t.items, &item.id) {

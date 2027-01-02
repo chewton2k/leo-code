@@ -58,6 +58,8 @@ pub struct Finding {
     pub title: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub suggestion: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept: Option<String>,
 }
 
 pub(crate) const REVIEW_FIX: &str = "Fix this review finding";
@@ -193,7 +195,7 @@ impl Core {
             self.notice(thread, "Review skipped. Choose a reviewer from a verified different model family.");
             return;
         }
-        let Some((id, (cwd, walls, settings))) = self.open_review(thread, by, root, &files) else { return };
+        let Some((id, (cwd, walls, settings))) = self.open_review(thread, by, root, &files, None) else { return };
         let (core, thread) = (self.clone(), thread.to_string());
         std::thread::spawn(move || {
             let outcome = core.read_only_reply(by, &settings, &walls, &cwd, prompt(&files, "", &[]), &|| true, attended)
@@ -202,8 +204,9 @@ impl Core {
         });
     }
 
-    pub(super) fn read_change(self: &Arc<Self>, thread: &str, by: Provider, files: &[FileChange], request: &str, raised: &[String], wanted: &dyn Fn() -> bool) {
-        let Some((id, (cwd, walls, settings))) = self.open_review(thread, by, String::new(), files) else { return };
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn read_change(self: &Arc<Self>, thread: &str, check: &str, by: Provider, files: &[FileChange], request: &str, raised: &[String], wanted: &dyn Fn() -> bool) {
+        let Some((id, (cwd, walls, settings))) = self.open_review(thread, by, String::new(), files, Some(check)) else { return };
         let outcome = self.read_only_reply(by, &settings, &walls, &cwd, prompt(files, request, raised), wanted, false)
             .and_then(|reply| review_data(&reply, files).ok_or_else(|| "it did not answer with a list of comments".into()));
         if wanted() {
@@ -215,7 +218,7 @@ impl Core {
     }
 
     #[allow(clippy::type_complexity)]
-    fn open_review(&self, thread: &str, by: Provider, root: String, files: &[FileChange]) -> Option<(String, (String, Vec<PathBuf>, Settings))> {
+    fn open_review(&self, thread: &str, by: Provider, root: String, files: &[FileChange], check: Option<&str>) -> Option<(String, (String, Vec<PathBuf>, Settings))> {
         let mut item = Item::new(Kind::Review { by, state: Reviewed::Running }, REVIEW_TITLE);
         let pending = ReviewData {
             files: files.iter().map(|f| ReviewFile { path: f.path.clone(), added: f.added, removed: f.removed, ..Default::default() }).collect(),
@@ -229,7 +232,8 @@ impl Core {
             let run = (cwd, st.walls(t, self.store.dir()), st.settings.clone());
             self.reviews.lock().unwrap().insert(id.clone());
             let t = st.thread_mut(thread)?;
-            t.items.push(item);
+            let at = check.and_then(|check| t.items.iter().position(|i| i.id == check)).map_or(t.items.len(), |at| at + 1);
+            t.items.insert(at, item);
             self.save_thread(t);
             Some((id, run))
         })

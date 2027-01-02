@@ -1324,7 +1324,7 @@ fn permission(core: &Arc<Core>, id: &str, p: &Arc<AgyProc>, request: &Value, cal
         p.refuse(request, format!("{file} was just edited by {other}. Read it again and use edit_file, so both changes are kept."));
         return;
     }
-    let verdict = judged(&who, name, &shared, &fields, &cwd, crate::gate::Bounds::new(&cwd, &core.reach(id).open).closed(core.runs_foreign_code(id)), free);
+    let verdict = judged(&who, name, &shared, &fields, &cwd, crate::gate::Bounds::new(&cwd, &core.reach(id).open).closed(core.runs_foreign_code(id)), free).max(core.merge_verdict(id, free, &shared, fields["command"].as_str().unwrap_or_default()));
     let command = fields["command"].as_str().filter(|cmd| !cmd.trim().is_empty());
     let unsandboxed = fields["dangerouslyDisableSandbox"] == true;
     let known = command.map(|cmd| ShellCommand { provider: Provider::Agy, command: cmd.into(), cwd: cwd.clone(), outside_sandbox: unsandboxed });

@@ -248,7 +248,27 @@ pub struct Tries {
     pub sent: u32,
     pub tree: String,
     pub stopped: String,
-    pub raised: Vec<String>,
+    pub answered: bool,
+    pub asked: bool,
+    pub look: Option<Look>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Look {
+    Again,
+    Review,
+    Fixes,
+}
+
+impl Look {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Look::Again => "Run again",
+            Look::Review => "Review again",
+            Look::Fixes => "Check the fixes",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Hash, Serialize, Deserialize)]
