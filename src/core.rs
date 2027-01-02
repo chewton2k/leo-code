@@ -2062,7 +2062,7 @@ impl Core {
             let fixed = foreign || t.walled || t.fixing() || t.scout || t.ask_push;
             let merges: Vec<_> = inputs.iter().map(|input| {
                 let cmd = if tool == "Bash" { input["command"].as_str().unwrap_or_default().to_string() } else { input.to_string() };
-                merge_rule(t, &rules, !fixed && !t.is_worker(), free, tool, &cmd)
+                merge_rule(t, &rules, !fixed && checks::own_work(&st, t), free, tool, &cmd)
             }).collect();
             (rules, merges, fixed)
         };

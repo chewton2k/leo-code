@@ -485,7 +485,7 @@ fn joined<'a>(words: impl Iterator<Item = &'a str>) -> String {
 fn names_a_secret(name: &str) -> bool {
     let name = name.to_lowercase();
     name.split(|c: char| !c.is_ascii_alphanumeric()).any(|word| {
-        matches!(word, "auth" | "authorization" | "bearer" | "pass" | "pat" | "sig" | "signature" | "jwt") || ["key", "token", "secret", "password", "passwd", "credential", "credentials"].iter().any(|end| word.ends_with(end))
+        matches!(word, "auth" | "cookie" | "authorization" | "bearer" | "pass" | "pat" | "sig" | "signature" | "jwt") || ["key", "token", "secret", "password", "passwd", "credential", "credentials"].iter().any(|end| word.ends_with(end))
     })
 }
 
@@ -501,15 +501,22 @@ fn open_address(url: &str) -> String {
     format!("{}{}{}{kept}{}{}", &place[..host], &place[user..], if kept.is_empty() { "" } else { "?" }, if mark.is_some() { "#" } else { "" }, mark.unwrap_or_default())
 }
 
+fn hides_a_secret(script: &str) -> bool {
+    script.contains(char::is_whitespace) && shlex::split(script).is_none_or(|words| open_command(script) != joined(words.iter().map(String::as_str)))
+}
+
 fn open_command(command: &str) -> String {
     let mut out: Vec<String> = vec![];
     let mut words = shlex::split(command).unwrap_or_default().into_iter().peekable();
     while let Some(word) = words.next() {
         let (name, value) = word.split_once('=').map_or((word.as_str(), None), |(name, value)| (name, Some(value)));
         let flag = word.starts_with('-');
-        if word.contains("://") {
+        let header = word.split_once(':').is_some_and(|(name, value)| names_a_secret(name) && !value.trim().is_empty());
+        if header || hides_a_secret(&word) {
+            out.pop_if(|before| before.starts_with('-'));
+        } else if word.contains("://") {
             out.push(open_address(&word));
-        } else if word.split_once(':').is_some_and(|(name, value)| names_a_secret(name) && !value.trim().is_empty()) || crate::memory::looks_secret(&word) && value.is_none() {
+        } else if crate::memory::looks_secret(&word) && value.is_none() {
             out.pop_if(|before| before.starts_with('-'));
         } else if names_a_secret(name) && flag {
             if value.is_none() {
@@ -807,12 +814,12 @@ mod tests {
         }
         for (at, left) in [
             ("npx tool --api-key hush --all", "npx tool --all"), ("npx tool --token=hush", "npx tool"), ("npx mcp-remote https://a.b/mcp?key=hush", "npx mcp-remote https://a.b/mcp"),
-            ("npx mcp-remote https://a.b --header 'Authorization: Bearer hush'", "npx mcp-remote https://a.b"), ("docker run -e API_TOKEN=hush image", "docker run -e API_TOKEN image"), ("db-mcp postgres://me:hush@db/app", "db-mcp postgres://db/app"), ("x --url=https://a.b/?sig=hush", "x --url=https://a.b/"),
+            ("npx mcp-remote https://a.b --header 'Authorization: Bearer hush'", "npx mcp-remote https://a.b"), ("npx mcp-remote https://a.b --header 'Cookie: session=hush'", "npx mcp-remote https://a.b"), ("sh -c 'tool --api-key hush'", "sh"), ("sh -c 'KEY=hush tool https://a.b'", "sh"), ("docker run -e API_TOKEN=hush image", "docker run -e API_TOKEN image"), ("db-mcp postgres://me:hush@db/app", "db-mcp postgres://db/app"), ("x --url=https://a.b/?sig=hush", "x --url=https://a.b/"),
         ] {
             assert_eq!(drafted(at, true), (left.into(), true), "{at}");
             assert!(!shown(at, true).contains("hush"));
         }
-        for (at, runs) in [("https://a.b/mcp?team=2#top", false), ("npx -y 'the browser' --author me", true), ("docker run -e API_TOKEN image", true)] {
+        for (at, runs) in [("https://a.b/mcp?team=2#top", false), ("npx -y 'the browser' --author me", true), ("sh -c 'cd /a && npx tool'", true), ("docker run -e API_TOKEN image", true)] {
             assert_eq!(drafted(at, runs), (at.into(), false), "{at}");
         }
     }

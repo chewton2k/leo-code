@@ -432,10 +432,10 @@ fn open_up(config: &mut Value, home: &Path, web: bool) {
     for cache in crate::claude::PACKAGE_CACHES {
         leo["filesystem"][cache] = json!("write");
     }
+    for path in crate::state::login_files(home) {
+        leo["filesystem"][path.to_string_lossy().as_ref()] = json!("none");
+    }
     if web {
-        for path in crate::state::login_files(home) {
-            leo["filesystem"][path.to_string_lossy().as_ref()] = json!("none");
-        }
         leo["network"] = json!({"enabled": true, "mode": "limited", "allow_local_binding": true, "domains": {"*": "allow"}});
         config["features"]["network_proxy"] = json!(true);
     }
@@ -3238,7 +3238,9 @@ mod tests {
         assert_eq!(open["permissions"]["leo"]["network"], json!({"enabled": true, "mode": "limited", "allow_local_binding": true, "domains": {"*": "allow"}}));
         assert_eq!(open["features"]["network_proxy"], true);
         for secret in crate::state::SECRETS {
-            assert_eq!(open["permissions"]["leo"]["filesystem"][format!("/home/{secret}")], "none");
+            for config in [&open, &closed] {
+                assert_eq!(config["permissions"]["leo"]["filesystem"][format!("/home/{secret}")], "none");
+            }
         }
         assert!(closed["permissions"]["leo"].get("network").is_none() && closed.get("features").is_none(), "without the limit, the web stays closed");
         assert_eq!(closed["permissions"]["leo"]["filesystem"]["~/.npm/_cacache"], "write");

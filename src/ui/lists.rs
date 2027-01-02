@@ -499,7 +499,7 @@ impl App {
             }
         };
         let (mut refresh, mut beside) = (false, true);
-        let (find, hint) = (egui::Id::new(("list-search", pull)), if pull { "Search pull requests" } else { "Search issues" });
+        let (find, asks) = (egui::Id::new(("list-search", pull)), if pull { "Search pull requests" } else { "Search issues" });
         ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), filters::HEIGHT), Layout::right_to_left(Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             let hint = if idle { "Refresh" } else { "Refreshing" };
@@ -524,7 +524,7 @@ impl App {
             let ink_of = |name: &str| labels.get(name).map_or(p().muted, |rgb| label_color(*rgb));
             let mut pieces = match page.labels.first() {
                 Some(first) if roomy => vec![Piece::Chip(first.clone(), ink_of(first))],
-                Some(first) => vec![Piece::Icon(icon::TAG, ink_of(first))],
+                Some(first) => vec![Piece::Tag(first.clone(), ink_of(first))],
                 None => worded(vec![plain(icon::TAG)], "Label"),
             };
             more(&mut pieces, page.labels.len());
@@ -621,12 +621,12 @@ impl App {
             });
             beside = ui.available_width() >= SEARCH;
             if beside {
-                search_bar(ui, find, &mut page.query, hint);
+                search_bar(ui, find, &mut page.query, asks);
             }
         });
         if !beside {
             ui.add_space(8.0);
-            search_bar(ui, find, &mut page.query, hint);
+            search_bar(ui, find, &mut page.query, asks);
         }
         self.lists.pages[usize::from(pull)] = page;
         if refresh {

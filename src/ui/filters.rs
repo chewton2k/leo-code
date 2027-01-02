@@ -14,6 +14,7 @@ pub(super) enum Piece {
     Project(Box<Project>),
     Faces(Vec<(String, Option<String>)>),
     Chip(String, Color32),
+    Tag(String, Color32),
 }
 
 fn laid(ui: &Ui, words: &str, font: egui::FontId, ink: Color32, width: f32) -> Arc<egui::Galley> {
@@ -37,7 +38,7 @@ impl Piece {
     fn said(&self) -> Option<String> {
         match self {
             Piece::Icon(..) => None,
-            Piece::Words(words) | Piece::Chip(words, _) => Some(words.clone()),
+            Piece::Words(words) | Piece::Chip(words, _) | Piece::Tag(words, _) => Some(words.clone()),
             Piece::Project(project) => Some(project.name.clone()),
             Piece::Faces(faces) => Some(faces.iter().map(|(login, _)| login.as_str()).collect::<Vec<_>>().join(", ")),
         }
@@ -45,7 +46,7 @@ impl Piece {
 
     fn width(&self, ui: &Ui) -> f32 {
         match self {
-            Piece::Icon(..) => ICON,
+            Piece::Icon(..) | Piece::Tag(..) => ICON,
             Piece::Words(words) => laid(ui, words, medium(13.0), p().text, 150.0).size().x,
             Piece::Project(_) => 16.0,
             Piece::Faces(faces) => 16.0 + 11.0 * faces.len().saturating_sub(1) as f32,
@@ -57,6 +58,7 @@ impl Piece {
         let square = |x: f32| egui::Rect::from_min_size(egui::pos2(x, y - 8.0), egui::Vec2::splat(16.0));
         match self {
             Piece::Icon(glyph, ink) => centered_icon(ui, egui::pos2(left + ICON / 2.0, y), glyph, ICON, *ink),
+            Piece::Tag(_, ink) => centered_icon(ui, egui::pos2(left + ICON / 2.0, y), icon::TAG, ICON, *ink),
             Piece::Words(words) => {
                 let galley = laid(ui, words, medium(13.0), p().text, 150.0);
                 ui.painter().galley(egui::pos2(left, y - galley.size().y / 2.0), galley, p().text);

@@ -63,7 +63,7 @@ pub(crate) fn ask_leo(file: &Path, input: &Value) -> Option<String> {
         let mut reply = String::new();
         stream.read_to_string(&mut reply).ok()?;
         let (head, body) = reply.split_once("\r\n\r\n")?;
-        head.starts_with("HTTP/1.1 200").then(|| serde_json::from_str::<Value>(body).ok()).flatten().filter(|reply| reply.get("deny").is_some())
+        head.starts_with("HTTP/1.1 200").then(|| serde_json::from_str::<Value>(body).ok()).flatten().filter(|reply| matches!(reply.get("deny"), Some(Value::Null | Value::String(_))))
     };
     match asked() {
         Some(reply) => reply["deny"].as_str().map(str::to_string),
