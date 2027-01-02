@@ -745,6 +745,8 @@ pub struct Core {
     steer_notes: Mutex<Vec<(String, String)>>,
     suggestions: Mutex<suggest::Suggestions>,
     reviews: Mutex<HashSet<String>>,
+    #[cfg(test)]
+    pub(crate) replies: Mutex<Option<Vec<Result<String, String>>>>,
     checking: Mutex<HashMap<String, checks::Live>>,
     testing: Mutex<usize>,
     reading: Mutex<usize>,
@@ -898,6 +900,8 @@ impl Core {
             steer_notes: Mutex::default(),
             suggestions: Mutex::default(),
             reviews: Mutex::default(),
+            #[cfg(test)]
+            replies: Mutex::default(),
             checking: Mutex::default(),
             testing: Mutex::default(),
             reading: Mutex::default(),

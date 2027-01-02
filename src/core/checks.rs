@@ -1005,6 +1005,7 @@ mod tests {
             assert!(Command::new("git").args(["init", "-q"]).current_dir(&repo).status().unwrap().success());
             std::fs::write(repo.join("a.js"), "let start = 1").unwrap();
             let (core, id) = crate::core::tests::thread(&dir);
+            *core.replies.lock().unwrap() = Some(vec![]);
             core.edit(&id, |t| t.cwd = Some(repo.to_str().unwrap().into()));
             let project = core.lock().thread(&id).unwrap().project.clone();
             core.set_project_checks(&project, Checks { command: command.into(), review: ReviewBy::Off, ..Default::default() });
