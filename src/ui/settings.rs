@@ -6,19 +6,21 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-const SETTINGS_TABS: [(&str, &str, &str, &str); 9] = [
-    (icon::SLIDERS_HORIZONTAL, "General", "tab-general", "model effort new threads reply style plan auto continue sending send enter queue steer separate copy worktree folder latest main pull request merge squash rebase template commit message writing rules tickets linear jira tracker api key token"),
+const SETTINGS_TABS: [(&str, &str, &str, &str); 11] = [
+    (icon::SLIDERS_HORIZONTAL, "General", "tab-general", "model effort new threads reply style plan auto continue sending send enter queue steer separate copy worktree folder latest main pull request merge squash rebase template commit message writing rules"),
     (icon::PLUG, "Providers", "tab-providers", "claude codex antigravity sign in out cli path model effort priority limit auto-switch overload backup model wait"),
-    (icon::TREE_STRUCTURE, "Agents", "tab-agents", "workers notify notifications sound volume alert file phone quiet finished approval fails awake idle usage cache context approvals permissions profiles storage build files memory computer routing advanced lead recent runs tools mcp server web address secret copies"),
+    (icon::TREE_STRUCTURE, "Agents", "tab-agents", "workers notify notifications sound volume alert file phone quiet finished approval fails awake idle usage cache context approvals permissions profiles storage build files memory computer routing advanced lead recent runs copies"),
     (icon::KEYBOARD, "Shortcuts", "tab-shortcuts", "keyboard keybindings keys every app anywhere message picture window screen"),
     (icon::INFO, "About", "tab-about", "version update data folder diagnostics"),
     (icon::PALETTE, "Appearance", "tab-appearance", "theme dark light system background sky bamboo mountain lake planet lighthouse deep sea none strength subtle bright accent color blue green violet amber rose compact sidebar settle finished threads rows comfortable tools activity folded open hidden chats last message end where code terminal text size plan usage clock time 12 24 hour reduce motion zoom scale transcript font size chat width reading swipe back trackpad"),
     (icon::FOLDERS, "Projects", "tab-projects", "folder repository setup command add clone remove project model effort approvals permissions worktree local branch prefix override clean-up"),
     (icon::DEVICES, "Environments", "tab-environments", "tailscale remote access mac phone tablet device pair pairing link connect built-in sign in remove level look send approve"),
     (icon::CALENDAR_BLANK, "Scheduled tasks", "tab-schedules", "schedules recurring automation cron repeat daily weekly hourly interval once later missed"),
+    (icon::SHIELD_CHECK, "Rules", "tab-rules", "permissions blocked block ask allow allowed needs my ok commands push main merge open pull request deploy install packages app actions safety hard"),
+    (icon::PLUGS_CONNECTED, "Connectors", "tab-connectors", "tickets linear jira tracker api key token tools mcp server web address secret apps figma notion sentry"),
 ];
 
-const SETTINGS_NAV: [(&str, &[usize]); 5] = [("", &[0, 5]), ("Agents", &[1, 2, SCHEDULES_TAB]), ("Connections", &[ENVIRONMENTS_TAB]), ("Code", &[6]), ("Leo Code", &[3, 4])];
+const SETTINGS_NAV: [(&str, &[usize]); 5] = [("", &[0, 5]), ("Agents", &[1, 2, RULES_TAB, SCHEDULES_TAB]), ("Connections", &[CONNECTORS_TAB, ENVIRONMENTS_TAB]), ("Code", &[6]), ("Leo Code", &[3, 4])];
 
 const AGENTS_TAB: usize = 2;
 pub(super) const ENVIRONMENTS_TAB: usize = 7;
@@ -26,6 +28,8 @@ pub(super) const SHORTCUTS_TAB: usize = 3;
 const ABOUT_TAB: usize = 4;
 const PROJECTS_TAB: usize = 6;
 pub(super) const SCHEDULES_TAB: usize = 8;
+const RULES_TAB: usize = 9;
+const CONNECTORS_TAB: usize = 10;
 const RENAMED: &str = "renamed-profile";
 const SELECTED_PROJECT: &str = "settings-project";
 const SETUP_DRAFT: &str = "settings-project-setup";
@@ -2309,7 +2313,7 @@ impl App {
                     let plural = if count == 1 { "override" } else { "overrides" };
                     ui.label(RichText::new(format!("Reset {count} {plural} for {}?", project.name)).font(medium(14.0)).color(p().text));
                     ui.add_space(4.0);
-                    quiet(ui, "Model, approval mode, worktree mode, where copies start, branch prefix and writing rules go back to the global defaults. Commands stay.", p().muted);
+                    quiet(ui, "Model, approval mode, worktree mode, where copies start, branch prefix, writing rules and agent rules go back to the global defaults. Commands stay.", p().muted);
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
                         let go = ui.button(RichText::new("Reset").color(p().danger));
@@ -2384,6 +2388,12 @@ impl App {
         ctx.data_mut(|d| d.insert_temp(egui::Id::new(SELECTED_PROJECT), project.to_string()));
         self.settings_search.clear();
         self.settings_tab = PROJECTS_TAB;
+        self.show_settings = true;
+    }
+
+    pub(super) fn open_connectors(&mut self) {
+        self.settings_search.clear();
+        self.settings_tab = CONNECTORS_TAB;
         self.show_settings = true;
     }
 
@@ -3261,7 +3271,6 @@ impl App {
                         next.write_rules = text;
                     }
                 });
-                self.tickets_section(ui);
                 if next != saved {
                     let current = self.core.lock().settings.clone();
                     self.core.save_settings(crate::state::Settings {
@@ -3283,13 +3292,17 @@ impl App {
                         }
                         1 => self.providers_page(ui),
                         SCHEDULES_TAB => self.schedules_page(ui),
+                        RULES_TAB => self.rules_page(ui),
+                        CONNECTORS_TAB => {
+                            self.tickets_section(ui);
+                            self.tools_section(ui);
+                        }
                         AGENTS_TAB => {
                 let mut next = self.core.lock().settings.clone();
                 section(ui, "Permissions", |ui| {
                     choice_setting(ui, true, "Command approvals", "Run freely still asks before a command that could lose work or reach your secrets.", &mut next.autonomous, &DEFAULTS.autonomous, &[(false, "Ask first"), (true, "Run freely")]);
                     switch_setting(ui, false, "Let agents use this Mac", "Screenshots, clicks, and typing via leo_run. Needs Screen Recording & Accessibility permissions.", &mut next.computer_use, DEFAULTS.computer_use);
                 });
-                self.tools_section(ui);
                 self.notification_settings(ui, &mut next);
                 section(ui, "Workers", |ui| {
                     switch_setting(ui, true, "Keep Mac awake", "Only while an agent works, so long runs aren't interrupted", &mut next.keep_awake, DEFAULTS.keep_awake);

@@ -88,6 +88,7 @@ pub(crate) use thread::{JOB_CARD, even_pace_left, job_fix_prompt, job_helpers, j
 mod tickets;
 mod toast;
 mod updates;
+mod rules;
 mod tools;
 mod usage;
 mod visit;
@@ -231,6 +232,7 @@ pub struct App {
     issues: Option<issues::Issues>,
     tickets: tickets::Tickets,
     tools: tools::Tools,
+    rules: rules::Rules,
     /// Project -> the issue or pull request its next thread starts from.
     picked: HashMap<String, crate::github::Picked>,
     links: HashMap<String, issues::Link>,
@@ -545,6 +547,7 @@ impl App {
             issues: None,
             tickets: Default::default(),
             tools: Default::default(),
+            rules: Default::default(),
             picked: HashMap::new(),
             links: HashMap::new(),
             cloning: None,

@@ -2052,9 +2052,24 @@ impl Core {
         (!(foreign && freed)).then_some(attended && !foreign)
     }
 
-    pub(crate) fn merge_verdict(&self, thread: &str, free: Option<bool>, tool: &str, input: &Value) -> crate::gate::Verdict {
-        let cmd = if tool.starts_with("mcp__") { input.to_string() } else { input["command"].as_str().unwrap_or_default().to_string() };
-        self.lock().thread(thread).map_or(crate::gate::Verdict::Allow, |t| crate::gate::merge_guard(t, free, tool, &cmd))
+    pub(crate) fn decide(&self, thread: &str, verdict: crate::gate::Verdict, free: Option<bool>, tool: &str, inputs: &[Value], cwd: &str) -> crate::gate::Verdict {
+        use crate::gate::{Verdict, deeds, loosened, merge_rule, ruled};
+        let (rules, merges, fixed) = {
+            let st = self.lock();
+            let Some(t) = st.thread(thread) else { return verdict };
+            let rules = st.rules(&t.project);
+            let merges: Vec<_> = inputs.iter().map(|input| {
+                let cmd = if tool == "Bash" { input["command"].as_str().unwrap_or_default().to_string() } else { input.to_string() };
+                merge_rule(t, &rules, free, tool, &cmd)
+            }).collect();
+            (rules, merges, t.walled || t.fixing() || t.scout || t.ask_push)
+        };
+        let done: Vec<_> = inputs.iter().zip(&merges).map(|(input, (merge, _))| deeds(tool, input, cwd, &rules).into_iter().chain(merge.clone()).collect::<Vec<_>>()).collect();
+        let lifts = matches!(verdict, Verdict::Ask(_)) && !inputs.is_empty() && !fixed && !self.runs_foreign_code(thread)
+            && inputs.iter().zip(&done).all(|(input, done)| loosened(verdict, &rules, done, tool, input, cwd) == Verdict::Allow);
+        let verdict = if lifts { Verdict::Allow } else { verdict };
+        let verdict = merges.into_iter().fold(verdict, |verdict, (_, merge)| verdict.max(merge));
+        inputs.iter().zip(&done).fold(verdict, |verdict, (input, done)| verdict.max(ruled(&rules, done, tool, input, free)))
     }
 
     pub fn set_approvals(&self, thread: &str, approvals: Option<bool>) -> bool {

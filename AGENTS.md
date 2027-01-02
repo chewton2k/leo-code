@@ -49,11 +49,13 @@ Native desktop app (Rust, eframe/egui 0.35, wgpu) that runs and orchestrates Cla
 | `src/compact.rs` | built-in Bash output compaction and the hidden hook modes that run it |
 | `src/claude.rs` | `claude -p` stream-json adapter, one process per active thread, idle reap, `--resume` |
 | `src/codex.rs` | one shared `codex app-server` (JSON-RPC stdio) for all Codex threads |
+| `src/codex/held.rs` | the check Codex's own hook asks leo for, so rules also reach commands inside its sandbox |
 | `src/agy.rs` | Antigravity through `agy acp` (JSON-RPC stdio), one process per active thread; a hook makes every tool ask leo's gate, and leo runs a confined thread's commands itself |
 | `src/copilot.rs` | GitHub Copilot through `copilot-sdk`, one `copilot --server --stdio` per turn; its pre-tool hook is the gate |
 | `src/mcp.rs` | loopback MCP endpoint with one Code Mode tool `leo_run` (QuickJS sandbox), tier routing, delegation limits |
 | `src/memory.rs` | bounded per-project memory, per-lead swarm blackboard, each captain's note log and summary tree, secret filter, outcome-based routing trajectories |
 | `src/gate.rs` | the gate on every agent action: Block (agent told why), Ask (person decides) or Allow; whether a message asked to merge |
+| `src/gate/rules.rs` | the person's own rules: what a command or app action does (push, merge, install, deploy…), and whether it asks, is blocked or runs |
 | `src/gate/merge.rs` | which pull request a person's message asked to merge, and holding a merge to that one |
 | `src/viewed.rs` | the files a person ticked as viewed: a key made from a file's diff, and the saved ticks |
 | `src/git_log.rs` | the Git history tab's data: commits, refs, each commit's state, and the lane layout |
@@ -109,8 +111,9 @@ Native desktop app (Rust, eframe/egui 0.35, wgpu) that runs and orchestrates Cla
 | `src/ui/compare.rs` | "Try two": the pair's comparison page and keeping one attempt |
 | `src/ui/import.rs` | ⌘O picker: new project, local folder, clone and its progress, and making one project from chosen repos |
 | `src/ui/issues.rs` | starting a thread from a GitHub issue or pull request, or a Linear or Jira ticket: the picker, the pick above the message, and a pasted link |
-| `src/ui/tools.rs` | the Tools section in Settings: the shared tools, their form, and what each agent already has |
-| `src/ui/tickets.rs` | the Tickets section in Settings: connecting Linear and Jira |
+| `src/ui/rules.rs` | the Rules tab in Settings: what needs an OK, is blocked or allowed, everywhere or for one project |
+| `src/ui/tools.rs` | the Connectors tab's tools: the shared ones, their form, and what each agent already has |
+| `src/ui/tickets.rs` | the Connectors tab's tickets: connecting Linear and Jira |
 | `src/ui/lists.rs` | the Pull requests and Issues pages: their shared list, search, filters, groups and 60-second refresh |
 | `src/ui/filters.rs` | the outlined filter buttons and searchable menus shared by the lists: icons, project logos, faces and label bubbles |
 | `src/ui/captains.rs` | captains: standing threads with a role; sidebar rows, the create form and the edit page |

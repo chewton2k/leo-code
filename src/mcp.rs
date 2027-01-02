@@ -57,6 +57,8 @@ struct Reports {
     fix: bool,
 }
 
+const HOOK: &str = "codex-hook";
+
 pub struct Endpoint {
     pub port: u16,
     tokens: Mutex<HashMap<String, String>>,
@@ -104,6 +106,12 @@ impl Endpoint {
     pub fn agy_server(&self, thread: &str) -> (String, Value) {
         let bearer = self.fresh_headers(thread)["Authorization"].clone();
         (self.token_for(thread), json!({"type": "http", "name": "leo", "url": self.url(), "headers": [{"name": "Authorization", "value": bearer}]}))
+    }
+
+    pub fn hook_file(&self) -> Option<std::path::PathBuf> {
+        let path = self.dir.join("codex-hook.json");
+        let asks = json!({"port": self.port, "token": self.token_for(HOOK)});
+        write_private(&self.dir, &path, &asks).ok().map(|()| path)
     }
 
     pub fn forget(&self, token: &str) {
@@ -208,6 +216,11 @@ fn serve(core: Weak<Core>, thread: String, mut req: tiny_http::Request) {
         let _ = req.respond(Response::empty(400));
         return;
     };
+    if thread == HOOK {
+        let deny = crate::codex::held::hook(&core, &msg);
+        let _ = req.respond(Response::from_string(json!({"deny": deny}).to_string()));
+        return;
+    }
     match handle(&core, &thread, &msg) {
         None => {
             let _ = req.respond(Response::empty(202));

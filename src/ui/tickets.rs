@@ -55,9 +55,7 @@ fn field(ui: &mut Ui, label: &str, hint: &str, value: &mut String, secret: bool,
 
 impl App {
     pub(super) fn open_tickets(&mut self) {
-        self.settings_search.clear();
-        self.settings_tab = 0;
-        self.show_settings = true;
+        self.open_connectors();
         self.tickets.reveal = true;
     }
 
@@ -108,7 +106,11 @@ impl App {
             source == Source::ALL[0],
             |ui| {
                 ui.spacing_mut().item_spacing.x = 12.0;
-                ui.add(tracker_logo(source, 24.0));
+                ui.add(tracker_logo(source, 20.0));
+                if tracker.is_none() {
+                    label_with_note(ui, source.name(), if source == Source::Jira { "Jira Cloud only" } else { "" });
+                    return;
+                }
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 1.0;
                     label_with_note(ui, source.name(), if source == Source::Jira { "Jira Cloud only" } else { "" });

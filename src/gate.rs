@@ -7,8 +7,12 @@ use serde_json::Value;
 use std::path::{Path, PathBuf};
 
 mod merge;
-pub(crate) use merge::{asked_to_merge, may_merge_pull, merge_guard};
+mod rules;
+pub(crate) use merge::{asked_to_merge, may_merge_pull, merge_rule};
 use merge::MERGES;
+pub use rules::{Deed, Rule, Say, said, set};
+pub(crate) use rules::{deeds, loosened, ruled};
+use rules::REFUSED;
 
 /// Never run, whoever is watching: the agent is told why and keeps working.
 const BLOCK: &[(&str, &str)] = &[
@@ -1630,6 +1634,9 @@ pub fn autonomous(verdict: Verdict, attended: bool) -> Verdict {
 }
 
 pub fn refusal(why: &str) -> String {
+    if why == REFUSED {
+        return "The person's rules in Leo do not allow this. Do not look for another way around it; do the rest of the task and say what you left out.".into();
+    }
     let way = match why {
         "runs inline code outside the sandbox" => "Run it inside the sandbox",
         "runs git configuration leo cannot check" => "Run one plain git command on its own, without -c settings, aliases or --exec",
@@ -2187,7 +2194,7 @@ Run tests                              yes        yes         yes    no         
 Install a package                      yes        yes         yes    no         yes
 Commit                                 yes        yes         yes    no         yes
 Push a branch                          yes        yes         yes    no         ask
-Push to main                           yes        yes         yes    no         ask
+Push to main                           ask        ask         no     no         ask
 Force push                             ask        ask         no     no         ask
 Open a pull request                    yes        yes         yes    no         ask
 Merge a pull request nobody asked for  ask        ask         no     no         ask
@@ -2273,7 +2280,7 @@ Use Leo's own tools                    yes        yes         yes    yes        
         let may: String = does.iter().map(|(name, (tool, input))| {
             let cmd = input["command"].as_str().unwrap_or_default();
             let said = who.iter().map(|(t, free)| {
-                let verdict = settle(judge_for(t, tool, input, project), *free).max(publish_guard(t, tool, cmd)).max(merge_guard(t, *free, tool, cmd));
+                let verdict = settle(judge_for(t, tool, input, project), *free).max(publish_guard(t, tool, cmd)).max(merge_rule(t, &[], *free, tool, cmd).1).max(ruled(&[], &deeds(tool, input, project, &[]), tool, input, *free));
                 match verdict { Verdict::Allow => "yes", Verdict::Ask(_) => "ask", Verdict::Block(_) => "no" }
             });
             format!("{name}: {}\n", said.collect::<Vec<_>>().join(" "))

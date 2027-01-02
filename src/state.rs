@@ -691,6 +691,8 @@ pub struct Overrides {
     pub write_rules: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fresh: Option<bool>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub rules: Vec<crate::gate::Rule>,
 }
 
 fn kept_branch_prefix<'de, D: serde::Deserializer<'de>>(source: D) -> Result<Option<String>, D::Error> {
@@ -699,7 +701,7 @@ fn kept_branch_prefix<'de, D: serde::Deserializer<'de>>(source: D) -> Result<Opt
 
 impl Overrides {
     pub fn count(&self) -> usize {
-        [self.model.is_some(), self.autonomous.is_some(), self.worktree.is_some(), self.branch_prefix.is_some(), self.write_rules.is_some(), self.fresh.is_some()]
+        [self.model.is_some(), self.autonomous.is_some(), self.worktree.is_some(), self.branch_prefix.is_some(), self.write_rules.is_some(), self.fresh.is_some(), !self.rules.is_empty()]
             .into_iter()
             .filter(|set| *set)
             .count()
@@ -717,8 +719,19 @@ impl Overrides {
             branch_prefix: self.branch_prefix.clone().or_else(|| main.branch_prefix.clone()),
             write_rules: self.write_rules.clone().or_else(|| main.write_rules.clone()),
             fresh: self.fresh.or(main.fresh),
+            rules: nearest([&self.rules, &main.rules]),
         }
     }
+}
+
+fn nearest<'a>(lists: impl IntoIterator<Item = &'a Vec<crate::gate::Rule>>) -> Vec<crate::gate::Rule> {
+    let mut kept: Vec<crate::gate::Rule> = vec![];
+    for rule in lists.into_iter().flatten() {
+        if crate::gate::said(&kept, &rule.deed).is_none() {
+            kept.push(rule.clone());
+        }
+    }
+    kept
 }
 
 pub fn branch_prefix(raw: &str) -> Result<Option<String>, &'static str> {
@@ -1862,6 +1875,8 @@ pub struct Settings {
     pub trackers: Vec<crate::trackers::Tracker>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tools: Vec<crate::tools::Tool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rules: Vec<crate::gate::Rule>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -1930,6 +1945,7 @@ impl Default for Settings {
         Settings {
             model: "claude-opus-5-6".into(),
             effort: "high".into(),
+            rules: vec![],
             model_options: Default::default(),
             theme: "system".into(),
             background: "constellation".into(),
@@ -2216,6 +2232,12 @@ impl State {
     pub fn over<'a, T>(&'a self, project: &str, pick: impl Fn(&'a Overrides) -> Option<T>) -> Option<T> {
         let own = self.project(project)?;
         pick(&own.overrides).or_else(|| pick(&self.project(own.parent.as_deref()?)?.overrides))
+    }
+
+    pub fn rules(&self, project: &str) -> Vec<crate::gate::Rule> {
+        let own = self.project(project);
+        let main = own.and_then(|p| self.project(p.parent.as_deref()?));
+        nearest(own.into_iter().chain(main).map(|p| &p.overrides.rules).chain([&self.settings.rules]))
     }
 
     pub fn starts_in_copy(&self, project: &str) -> bool {

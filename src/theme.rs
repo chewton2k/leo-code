@@ -3,6 +3,7 @@
 
 use eframe::egui::{self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Shadow, Stroke, TextStyle};
 use eframe::egui::epaint::text::VariationCoords;
+use egui_phosphor::regular as icon;
 use std::sync::{Arc, LazyLock};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 
@@ -547,6 +548,43 @@ pub fn tracker_logo(source: crate::trackers::Source, size: f32) -> egui::Image<'
         crate::trackers::Source::Jira => egui::Image::new(egui::include_image!("../assets/jira.svg")),
     };
     img.fit_to_exact_size(egui::vec2(size, size)).alt_text(source.name())
+}
+
+const TOOL_LOGOS: [(&str, egui::ImageSource<'static>, bool); 9] = [
+    ("linear", egui::include_image!("../assets/linear.svg"), true),
+    ("atlassian", egui::include_image!("../assets/jira.svg"), false),
+    ("figma", egui::include_image!("../assets/tools/figma.svg"), false),
+    ("sentry", egui::include_image!("../assets/tools/sentry.svg"), true),
+    ("notion", egui::include_image!("../assets/tools/notion.svg"), true),
+    ("context7", egui::include_image!("../assets/tools/context7.svg"), false),
+    ("supabase", egui::include_image!("../assets/tools/supabase.svg"), false),
+    ("postgres", egui::include_image!("../assets/tools/postgresql.svg"), false),
+    ("googledrive", egui::include_image!("../assets/tools/googledrive.svg"), false),
+];
+
+const TOOL_GLYPHS: [(&str, &str); 9] = [
+    ("github", icon::GITHUB_LOGO),
+    ("gitlab", icon::GITLAB_LOGO_SIMPLE),
+    ("slack", icon::SLACK_LOGO),
+    ("stripe", icon::STRIPE_LOGO),
+    ("discord", icon::DISCORD_LOGO),
+    ("telegram", icon::TELEGRAM_LOGO),
+    ("gmail", icon::ENVELOPE_SIMPLE),
+    ("browser", icon::BROWSER),
+    ("playwright", icon::BROWSER),
+];
+
+pub fn tool_logo(ui: &mut egui::Ui, name: &str, at: &str, size: f32) -> egui::Response {
+    let known: String = format!("{name} {at}").chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_lowercase();
+    if let Some((_, image, tinted)) = TOOL_LOGOS.iter().find(|(word, ..)| known.contains(word)) {
+        let image = egui::Image::new(image.clone()).fit_to_exact_size(egui::Vec2::splat(size));
+        return ui.add(if *tinted { image.tint(p().text) } else { image });
+    }
+    let plain = if at.starts_with("http") { icon::GLOBE } else { icon::TERMINAL_WINDOW };
+    let (glyph, ink) = TOOL_GLYPHS.iter().find(|(word, _)| known.contains(word)).map_or((plain, p().muted), |(_, glyph)| (*glyph, p().text));
+    let (rect, response) = ui.allocate_exact_size(egui::Vec2::splat(size), egui::Sense::hover());
+    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, glyph, icon_font(size), ink);
+    response
 }
 
 pub fn icon_font(size: f32) -> FontId {

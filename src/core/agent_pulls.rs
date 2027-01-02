@@ -1,10 +1,12 @@
 use super::*;
+use crate::gate::{Deed, Say, said};
 use crate::git::{CheckState, Pr};
 
 const TITLE_CAP: usize = 256;
 const BODY_CAP: usize = 60_000;
 const COMMENTS_READ: usize = 20;
 const COMMENT_CHARS: usize = 2000;
+const NOT_ALLOWED: &str = "the person's rules do not allow this; say so in your reply and go on with the rest";
 const ASKS_FIRST: &str = "this thread asks before it publishes, so use git and gh: the person then approves each step";
 
 impl Core {
@@ -17,9 +19,18 @@ impl Core {
         Some(thread_dir(&st, t)).filter(|dir| !dir.is_empty()).ok_or_else(|| "this thread has no folder".into())
     }
 
-    fn may_publish(&self, thread: &str) -> Result<(), String> {
+    fn rule(&self, thread: &str, deed: &Deed) -> Option<Say> {
+        let st = self.lock();
+        st.thread(thread).and_then(|t| said(&st.rules(&t.project), deed))
+    }
+
+    fn may_publish(&self, thread: &str, deeds: &[Deed]) -> Result<(), String> {
+        let says: Vec<_> = deeds.iter().filter_map(|deed| self.rule(thread, deed)).collect();
+        if says.contains(&Say::Block) {
+            return Err(NOT_ALLOWED.into());
+        }
         let asks = self.runs_free(thread).is_none() || self.lock().thread(thread).is_none_or(|t| t.ask_push);
-        if asks { Err(ASKS_FIRST.into()) } else { Ok(()) }
+        if asks || says.contains(&Say::Ask) { Err(ASKS_FIRST.into()) } else { Ok(()) }
     }
 
     pub(crate) fn agent_pull(&self, thread: &str, number: Option<u64>) -> Result<Value, String> {
@@ -32,7 +43,7 @@ impl Core {
 
     pub(crate) fn agent_opens_pull(&self, thread: &str, title: &str, body: &str, base: Option<&str>, draft: bool) -> Result<Value, String> {
         let dir = self.pull_folder(thread)?;
-        self.may_publish(thread)?;
+        self.may_publish(thread, &[Deed::Push, Deed::OpenPull])?;
         let title = crate::remote::masked(&[], title.trim());
         if title.is_empty() || title.chars().count() > TITLE_CAP || title.chars().any(char::is_control) {
             return Err(format!("title must be one line of 1 to {TITLE_CAP} characters"));
@@ -78,8 +89,13 @@ impl Core {
             }
             return Ok(json!({"on": false}));
         }
-        self.may_publish(thread)?;
-        if !self.lock().thread(thread).is_some_and(crate::gate::asked_to_merge) {
+        let free = self.rule(thread, &Deed::Merge).filter(|say| *say != Say::Ask);
+        if free == Some(Say::Block) {
+            return Err(NOT_ALLOWED.into());
+        }
+        self.may_publish(thread, &[])?;
+        let free = free.is_some();
+        if !free && !self.lock().thread(thread).is_some_and(crate::gate::asked_to_merge) {
             return Err("the person did not ask to merge in this request; say it is ready and let them decide".into());
         }
         let pr = crate::git::pr_status(&dir, number)?.filter(|pr| pr.state == "OPEN").ok_or("there is no open pull request for this branch")?;
@@ -87,7 +103,7 @@ impl Core {
             return Err("this pull request comes from a fork, so the person merges it".into());
         }
         let allowed = |own| self.lock().thread(thread).is_some_and(|t| crate::gate::may_merge_pull(t, pr.number, own));
-        if !allowed(number.is_none()) && !(number.is_some() && crate::git::pr_status(&dir, None).ok().flatten().is_some_and(|own| own.number == pr.number) && allowed(true)) {
+        if !free && !allowed(number.is_none()) && !(number.is_some() && crate::git::pr_status(&dir, None).ok().flatten().is_some_and(|own| own.number == pr.number) && allowed(true)) {
             return Err(format!("the person did not ask to merge #{}; ask them which pull request they mean", pr.number));
         }
         if watch.made.is_some() || watch.fixing.is_some() {

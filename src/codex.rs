@@ -16,6 +16,11 @@ static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
 const INTERRUPT_TIMEOUT: Duration = Duration::from_secs(10);
 const COMPACT_TIMEOUT: Duration = Duration::from_secs(300);
 
+pub(crate) mod held;
+
+const HOOKED: &str = "^(Bash|mcp__.*)$";
+const HOOK_SECONDS: u64 = 3600;
+
 #[derive(Default)]
 struct ActiveTurn {
     leo_id: String,
@@ -60,6 +65,7 @@ pub struct Server {
     /// Codex thread id -> waiter for the end of a `thread/compact/start`.
     compacting: Mutex<HashMap<String, mpsc::Sender<Result<(), String>>>>,
     /// Leo thread id -> its background terminals, as of the last turn end or refresh.
+    held: Mutex<held::Held>,
     shells: Mutex<HashMap<String, Vec<crate::claude::BgTask>>>,
 }
 
@@ -143,26 +149,29 @@ fn trusted_shell_hook(list: &Value, command: &str) -> Option<Value> {
             && h["source"] == "sessionFlags"
             && h["eventName"] == "preToolUse"
             && h["handlerType"] == "command"
-            && h["matcher"] == "^Bash$"
+            && h["matcher"] == HOOKED
             && h["command"] == command
-            && h["timeoutSec"] == 10
+            && h["timeoutSec"] == HOOK_SECONDS
             && h["async"] == false
             && h["enabled"] == true)?;
     let hash = hook["currentHash"].as_str()?;
     Some(json!({
-        "PreToolUse": [{"matcher": "^Bash$", "hooks": [{"type": "command", "command": command, "timeout": 10}]}],
+        "PreToolUse": [{"matcher": HOOKED, "hooks": [{"type": "command", "command": command, "timeout": HOOK_SECONDS}]}],
         "state": { (KEY): {"trusted_hash": hash} },
     }))
 }
 
 fn start_server(core: &Arc<Core>) -> Result<Arc<Server>, String> {
     let home = std::env::var("HOME").unwrap_or_else(|_| "/".into());
-    let hook = crate::compact::hook_command_for("codex");
+    let hook = crate::compact::hook_command_for("codex").map(|command| match core.mcp.get().and_then(crate::mcp::Endpoint::hook_file) {
+        Some(file) => format!("{command} {}", crate::compact::quote(&file.to_string_lossy())),
+        None => command,
+    });
     // Codex otherwise offers its question tool only in plan mode.
     let mut args = vec!["app-server".into(), "-c".into(), "features.default_mode_request_user_input=true".into()];
     if let Some(command) = &hook {
         args.extend(["-c".into(), format!(
-            r#"hooks.PreToolUse=[{{matcher="^Bash$",hooks=[{{type="command",command={},timeout=10}}]}}]"#,
+            r#"hooks.PreToolUse=[{{matcher="{HOOKED}",hooks=[{{type="command",command={},timeout={HOOK_SECONDS}}}]}}]"#,
             json!(command),
         )]);
     }
@@ -189,6 +198,7 @@ fn start_server(core: &Arc<Core>) -> Result<Arc<Server>, String> {
         last_used: Mutex::new(std::time::Instant::now()),
         compacting: Mutex::new(HashMap::new()),
         shells: Mutex::new(HashMap::new()),
+        held: Default::default(),
     });
     let (core2, srv) = (core.clone(), server.clone());
     std::thread::spawn(move || {
@@ -901,6 +911,9 @@ fn interrupt_turn(srv: &Arc<Server>, id: &str, number: u64, requested: bool) {
 const TOOL_CALL: &str = "tool:";
 
 pub fn answer(srv: &Server, request: &str, allow: bool) -> bool {
+    if request.starts_with(held::PREFIX) {
+        return srv.let_go(request, allow);
+    }
     let (id, field) = request.strip_prefix(TOOL_CALL).map_or((request, "decision"), |id| (id, "action"));
     let Ok(id) = serde_json::from_str::<Value>(id) else { return false };
     let verdict = if allow { "accept" } else { "decline" };
@@ -1841,6 +1854,7 @@ fn apply(core: &Arc<Core>, srv: &Server, id: &str, number: u64, ev: Ev) {
             }
             let fixing = core.lock().thread(id).filter(|t| t.fixing()).map(Thread::summary);
             let mut contained = Verdict::Allow;
+            let mut at = project.clone();
             let mut asked = Vec::new();
             let mut shell = None;
             let mut change = None;
@@ -1849,6 +1863,7 @@ fn apply(core: &Arc<Core>, srv: &Server, id: &str, number: u64, ev: Ev) {
                 ApprovalKind::Command { cwd, actions, typed, escalates } => {
                     let cwd = cwd.as_deref().filter(|cwd| !cwd.is_empty());
                     let base = Path::new(&project).join(cwd.unwrap_or(""));
+                    at = base.to_string_lossy().into_owned();
                     // Codex asks only to leave its sandbox, so git here would run the repo's hooks unsandboxed.
                     let walled = core.lock().thread(id).is_some_and(|t| t.walled);
                     let escape = |cmd: &str| {
@@ -1899,10 +1914,9 @@ fn apply(core: &Arc<Core>, srv: &Server, id: &str, number: u64, ev: Ev) {
             let free = core.runs_free(id);
             let foreign = shell_asked && foreign;
             let verdict = asked.iter().fold(crate::gate::settle(verdict, free), |verdict, cmd| verdict.max(crate::gate::foreign_guard(foreign, free, cmd, &project)));
-            let verdict = verdict.max(core.lock().thread(id).map_or(Verdict::Allow, |t| {
-                let commands = asked.join("\n");
-                crate::gate::publish_guard(t, "Bash", &commands).max(crate::gate::merge_guard(t, free, "Bash", &commands))
-            })).max(contained);
+            let inputs: Vec<Value> = asked.iter().filter(|cmd| !cmd.trim().is_empty()).map(|cmd| json!({"command": cmd})).collect();
+            let verdict = core.decide(id, verdict, free, "Bash", &inputs, &at);
+            let verdict = verdict.max(core.lock().thread(id).map_or(Verdict::Allow, |t| crate::gate::publish_guard(t, "Bash", &asked.join("\n")))).max(contained);
             if verdict == Verdict::Allow {
                 core.log_event("approval", id, json!({"how": "auto", "rule": auto_rule}));
                 answer(srv, &request, !stopping);
@@ -1915,9 +1929,8 @@ fn apply(core: &Arc<Core>, srv: &Server, id: &str, number: u64, ev: Ev) {
                 explain_block(core, id, number, why);
                 return;
             }
-            if let Some(cmd) = &shell
-                && core.lock().thread(id).is_some_and(|t| t.active_turn(number) && t.status != Status::Stopping && t.command_allowed(cmd))
-            {
+            let told = !foreign && inputs.iter().any(|input| srv.cleared(id, number, "Bash", input)) && core.lock().thread(id).is_some_and(Thread::can_remember_command);
+            if told && !stopping || shell.as_ref().is_some_and(|cmd| core.lock().thread(id).is_some_and(|t| t.active_turn(number) && t.status != Status::Stopping && t.command_allowed(cmd))) {
                 core.log_event("approval", id, json!({"how": "auto", "rule": "allowed here"}));
                 answer(srv, &request, true);
                 return;
@@ -1946,11 +1959,17 @@ fn apply(core: &Arc<Core>, srv: &Server, id: &str, number: u64, ev: Ev) {
         }
         Ev::ToolCall { request, name, detail } => {
             let free = core.runs_free(id);
-            let (verdict, stopping) = {
+            let input: Value = detail.split_once('\n').and_then(|(_, input)| serde_json::from_str(input).ok()).unwrap_or_default();
+            let (settled, guards, stopping, cwd) = {
                 let st = core.lock();
                 let t = st.thread(id);
-                let verdict = t.map_or(crate::gate::Verdict::Allow, |t| crate::gate::settle(crate::gate::judge_for(t, &name, &Value::Null, ""), free).max(crate::gate::publish_guard(t, &name, "")).max(crate::gate::merge_guard(t, free, &name, detail.split_once('\n').map_or("", |(_, input)| input))).max(crate::gate::fix_guard(t, &name, &Value::Null, "")));
-                (verdict, t.is_none_or(|t| t.status == Status::Stopping))
+                let settled = t.map_or(crate::gate::Verdict::Allow, |t| crate::gate::settle(crate::gate::judge_for(t, &name, &Value::Null, ""), free));
+                let guards = t.map_or(crate::gate::Verdict::Allow, |t| crate::gate::publish_guard(t, &name, "").max(crate::gate::fix_guard(t, &name, &Value::Null, "")));
+                (settled, guards, t.is_none_or(|t| t.status == Status::Stopping), t.map(|t| thread_dir(&st, t)).unwrap_or_default())
+            };
+            let verdict = match core.decide(id, settled, free, &name, std::slice::from_ref(&input), &cwd).max(guards) {
+                crate::gate::Verdict::Ask(_) if srv.cleared(id, number, &name, &input) && core.lock().thread(id).is_some_and(Thread::can_remember_command) => crate::gate::Verdict::Allow,
+                verdict => verdict,
             };
             match verdict {
                 crate::gate::Verdict::Allow => {
@@ -2085,7 +2104,7 @@ mod tests {
         let key = "/<session-flags>/config.toml:pre_tool_use:0:0";
         let mut hook = json!({
             "key": key, "source": "sessionFlags", "eventName": "preToolUse", "handlerType": "command",
-            "command": command, "matcher": "^Bash$", "timeoutSec": 10, "async": false, "enabled": true,
+            "command": command, "matcher": HOOKED, "timeoutSec": HOOK_SECONDS, "async": false, "enabled": true,
             "currentHash": "sha256:leo",
         });
         let list = |hook: &Value| json!({"data": [{"hooks": [hook]}]});
@@ -2113,7 +2132,7 @@ mod tests {
         assert!(parse_shells(&json!({})).is_empty());
     }
 
-    fn fake_server() -> (Arc<Server>, PipeReader) {
+    pub(super) fn fake_server() -> (Arc<Server>, PipeReader) {
         let (reader, writer) = std::io::pipe().unwrap();
         let srv = Arc::new(Server {
             stdin: Mutex::new(ChildStdin::from(std::os::fd::OwnedFd::from(writer))),
@@ -2134,11 +2153,12 @@ mod tests {
             last_used: Mutex::new(std::time::Instant::now()),
             compacting: Mutex::new(HashMap::new()),
             shells: Mutex::new(HashMap::new()),
+            held: Default::default(),
         });
         (srv, reader)
     }
 
-    fn active(srv: &Server, session: &str, id: &str, number: u64, request: u64) {
+    pub(super) fn active(srv: &Server, session: &str, id: &str, number: u64, request: u64) {
         srv.turns.lock().unwrap().insert(session.into(), ActiveTurn { leo_id: id.into(), number, request, ..ActiveTurn::default() });
     }
 

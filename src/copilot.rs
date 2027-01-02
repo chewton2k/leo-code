@@ -951,7 +951,8 @@ impl Host {
         let free = self.core.runs_free(&self.id);
         let known = (tool == "Bash" && !human)
             .then(|| ShellCommand { provider: Provider::Copilot, command: cmd.into(), cwd: cwd.clone(), outside_sandbox: false });
-        let why = match gate::settle(verdict, free).max(gate::publish_guard(&t, tool, cmd)).max(self.core.merge_verdict(&self.id, free, tool, &input)).max(gate::fix_guard(&t, tool, &input, &cwd)) {
+        let verdict = self.core.decide(&self.id, gate::settle(verdict, free), free, tool, std::slice::from_ref(&input), &cwd);
+        let why = match verdict.max(gate::publish_guard(&t, tool, cmd)).max(gate::fix_guard(&t, tool, &input, &cwd)) {
             Verdict::Block(why) => {
                 self.core
                     .edit_turn(&self.id, self.turn, |t| t.items.push(Item::new(Kind::Notice, format!("Copilot blocked {tool}: {why}"))));
