@@ -288,22 +288,16 @@ impl App {
         let sections = agent_sections(&self.core.lock(), &self.seen_turn);
         let board = self.core.lock().settings.agents_board;
         let mut next_board = board;
-        let header_pad = if board { 20.0 } else { 0.0 };
-        let draw_header = |ui: &mut Ui, next_board: &mut bool| {
+        Frame::new().inner_margin(Margin::symmetric(20, 0)).show(ui, |ui| {
             ui.set_height(52.0);
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                 ui.add_space(sidebar::under_toggle(ui));
                 ui.label(RichText::new("Agents").font(medium(14.0)).color(p().text));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    icon_segmented(ui, next_board, &[(false, icon::LIST_BULLETS), (true, icon::KANBAN)], &["List", "Board"]);
+                    icon_segmented(ui, &mut next_board, &[(false, icon::LIST_BULLETS), (true, icon::KANBAN)], &["List", "Board"]);
                 });
             });
-        };
-        if board {
-            Frame::new().inner_margin(Margin::symmetric(header_pad as i8, 0)).show(ui, |ui| draw_header(ui, &mut next_board));
-        } else {
-            column(ui, |ui| draw_header(ui, &mut next_board));
-        }
+        });
         if next_board != board {
             let mut settings = self.core.lock().settings.clone();
             settings.agents_board = next_board;
@@ -766,6 +760,34 @@ mod tests {
             }, |ui| app.agents_page(ui));
             assert_eq!(app.core.lock().settings.agents_board, board);
         }
+    }
+
+    #[test]
+    fn the_agents_title_and_toggle_stay_put_between_list_and_board() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+        let project = app.core.open_project(&dir.0.to_string_lossy());
+        app.core.new_thread(&project, Provider::Codex, "default", None);
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let mut header = |board: bool| {
+            let mut s = app.core.lock().settings.clone();
+            s.agents_board = board;
+            app.core.save_settings(s);
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 800.0))), ..Default::default() };
+            let out = ctx.run_ui(input, |ui| app.agents_page(ui));
+            let place = |wanted: &str| {
+                out.shapes.iter().find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text() == wanted => Some(t.visual_bounding_rect()),
+                    _ => None,
+                })
+            };
+            [place("Agents"), place(icon::LIST_BULLETS), place(icon::KANBAN)].map(|at| at.expect("drawn"))
+        };
+        header(false);
+        assert_eq!(header(false), header(true));
     }
 
     #[test]
