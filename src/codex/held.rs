@@ -213,7 +213,12 @@ mod tests {
         std::thread::spawn(move || {
             use std::io::{Read, Write};
             let (mut stream, _) = listener.accept().unwrap();
-            let _ = stream.read(&mut [0; 4096]);
+            let (mut asked, mut part) = (vec![], [0; 4096]);
+            while !asked.ends_with(b"}}") {
+                let read = stream.read(&mut part).unwrap();
+                assert!(read > 0);
+                asked.extend(&part[..read]);
+            }
             stream.write_all(reply.as_bytes()).unwrap();
         });
         file
