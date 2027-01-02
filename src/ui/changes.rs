@@ -3380,7 +3380,8 @@ impl App {
         let drafter = self.drafter();
         let writing = self.draft_job.as_ref().is_some_and(|(of, pull, _)| *of == owner && !*pull);
         let mut draft = self.draft_failure(ui, owner);
-        Frame::new().stroke(Stroke::new(1.0, p().edge())).corner_radius(8).inner_margin(Margin { left: 12, right: 4, top: 2, bottom: 2 }).show(ui, |ui| {
+        let edge = if ui.memory(|m| m.has_focus(owner.with("commit-edit"))) { p().text } else { p().edge() };
+        Frame::new().stroke(Stroke::new(1.0, edge)).corner_radius(8).inner_margin(Margin { left: 12, right: 4, top: 2, bottom: 2 }).show(ui, |ui| {
             ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 28.0), Layout::right_to_left(Align::Center), |ui| {
                 let enabled = !nothing && self.draft_job.is_none() && self.git_job.is_none() && drafter.is_some();
                 let button = ui.add_enabled_ui(enabled, |ui| toggle_button(ui, icon::LIGHTNING, "Draft commit message from the diff", "", false)).inner
