@@ -2,7 +2,6 @@ use super::details::{line, name, small};
 use super::*;
 use crate::git::{BranchRow, CheckState, Pr};
 
-const PART_ROW: f32 = 28.0;
 const BRANCHES_SHOWN: usize = 60;
 const PRS_FOLDED: usize = 2;
 const PRS_OPEN: usize = 20;
@@ -26,19 +25,19 @@ pub(super) enum Part {
     SideChats,
 }
 
-const PARTS: [(Part, &str, &str, bool); 12] = [
-    (Part::Folder, "folder", "Folder and IDE", true),
-    (Part::Terminal, "terminal", "Terminal and scripts", true),
-    (Part::Branch, "branch", "Branch and pull requests", true),
-    (Part::Changes, "changes", "Changes and code", true),
-    (Part::Agent, "agent", "Agent and context", true),
-    (Part::Cost, "cost", "Tokens and cost", true),
-    (Part::Task, "task", "This task", true),
-    (Part::Machine, "machine", "CPU, memory, disk", true),
-    (Part::Limits, "limits", "Usage limits", false),
-    (Part::Servers, "servers", "Local servers", false),
-    (Part::Schedules, "schedules", "Scheduled tasks", false),
-    (Part::SideChats, "side-chats", "Side chats", false),
+const PARTS: [(Part, &str, &str, bool, &str); 12] = [
+    (Part::Folder, "folder", "Folder and IDE", true, icon::FOLDER),
+    (Part::Terminal, "terminal", "Terminal and scripts", true, icon::TERMINAL_WINDOW),
+    (Part::Branch, "branch", "Branch and pull requests", true, icon::GIT_BRANCH),
+    (Part::Changes, "changes", "Changes and code", true, icon::GIT_DIFF),
+    (Part::Agent, "agent", "Agent and context", true, icon::ROBOT),
+    (Part::Cost, "cost", "Tokens and cost", true, icon::COINS),
+    (Part::Task, "task", "This task", true, icon::LIST_CHECKS),
+    (Part::Machine, "machine", "CPU, memory, disk", true, icon::CPU),
+    (Part::Limits, "limits", "Usage limits", false, icon::GAUGE),
+    (Part::Servers, "servers", "Local servers", false, icon::GLOBE),
+    (Part::Schedules, "schedules", "Scheduled tasks", false, icon::CALENDAR_BLANK),
+    (Part::SideChats, "side-chats", "Side chats", false, icon::CHATS),
 ];
 
 fn listed(part: Part) -> (&'static str, bool) {
@@ -130,22 +129,13 @@ impl App {
     }
 
     fn parts_menu(&mut self, ui: &mut Ui) {
-        menu_rows(ui);
-        ui.set_width(220.0);
-        ui.spacing_mut().item_spacing.y = 1.0;
+        menu_list(ui);
+        ui.set_width(236.0);
         menu_heading(ui, "Show in overview");
         let toggled = self.core.lock().settings.overview_toggled.clone();
         let mut next = None;
-        for (part, key, label, _) in PARTS {
-            let on = shown_with(&toggled, part);
-            let row = row_of(ui, PART_ROW, label, false, 0.0, |ui| {
-                let (mark, _) = ui.allocate_exact_size(egui::Vec2::splat(14.0), Sense::hover());
-                if on {
-                    ui.painter().text(mark.center(), egui::Align2::CENTER_CENTER, icon::CHECK, icon_font(13.0), p().text);
-                }
-                name(ui, label);
-            });
-            if row.clicked() {
+        for (part, key, label, _, glyph) in PARTS {
+            if menu_choice(ui, Some(ico(glyph).size(15.0).color(p().muted).into()), label, "", shown_with(&toggled, part)).clicked() {
                 let mut keys = toggled.clone();
                 match keys.iter().position(|k| k == key) {
                     Some(at) => drop(keys.remove(at)),
@@ -155,7 +145,7 @@ impl App {
             }
         }
         ui.separator();
-        if row_of(ui, PART_ROW, "Reset to default", false, 0.0, |ui| name(ui, "Reset to default")).clicked() {
+        if menu_item(ui, icon::ARROW_COUNTER_CLOCKWISE, "Reset to default", "", p().text).clicked() {
             next = Some(vec![]);
         }
         if let Some(keys) = next {
@@ -195,16 +185,14 @@ impl App {
 
     fn branch_menu(&mut self, ui: &mut Ui) {
         menu_rows(ui);
-        ui.spacing_mut().item_spacing.y = 1.0;
         let Some(dir) = self.side.dir.clone() else { return };
         if let Some(rows) = self.side.branches.job.as_ref().and_then(details::take) {
             (self.side.branches.rows, self.side.branches.job) = (Some(rows), None);
         }
-        let field = ui.add(text_field(egui::TextEdit::singleline(&mut self.side.branches.query)).hint_text("Search branches…").desired_width(f32::INFINITY));
+        let field = menu_search(ui, &mut self.side.branches.query, "Find or create a branch");
         if std::mem::take(&mut self.side.branches.focus) {
             field.request_focus();
         }
-        ui.add_space(4.0);
         let busy = self.folder_busy(&dir) || self.side.branches.switching.is_some();
         if busy {
             menu_heading(ui, "An agent is working here. Switch when it is done.");
@@ -217,23 +205,23 @@ impl App {
         let wanted = query.to_lowercase();
         let found: Vec<&BranchRow> = rows.iter().filter(|r| r.name.to_lowercase().contains(&wanted)).collect();
         let (mut pick, mut copy) = (None, None);
-        egui::ScrollArea::vertical().id_salt("branches").max_height(260.0).auto_shrink([false, true]).show(ui, |ui| {
+        menu_scroll(ui, |ui| {
             for row in found.iter().take(BRANCHES_SHOWN) {
                 let tag = match () {
-                    () if row.current => "current",
                     () if row.default => "default",
-                    () if row.elsewhere => "worktree",
+                    () if row.elsewhere => "in a copy",
                     () if row.remote => "remote",
                     () => "",
                 };
                 ui.add_enabled_ui(row.current || !busy && !row.elsewhere, |ui| {
                     let ink = if ui.is_enabled() { p().text } else { p().faint };
-                    let response = row_of(ui, PART_ROW, &row.name, row.current, 0.0, |ui| {
+                    let response = menu_row(ui, &row.name, row.current, |ui| {
+                        ui.label(ico(icon::GIT_BRANCH).size(15.0).color(p().muted));
                         labelled(ui, RichText::new(&row.name).font(mono(12.0)).color(ink), |ui| {
                             ui.label(small(tag).color(p().faint));
                         });
                     });
-                    let response = response.on_disabled_hover_text(if row.elsewhere { "Checked out in another worktree" } else { "An agent is working here" });
+                    let response = response.on_disabled_hover_text(if row.elsewhere { "Open in another copy of this project" } else { "An agent is working here" });
                     if response.clicked() {
                         if row.current {
                             copy = Some(row.name.clone());
@@ -248,17 +236,13 @@ impl App {
         if found.len() < total || found.len() > BRANCHES_SHOWN {
             menu_heading(ui, &format!("Showing {} of {total}", found.len().min(BRANCHES_SHOWN)));
         }
-        ui.separator();
-        if query.is_empty() || rows.iter().any(|r| r.name == query) {
-            menu_heading(ui, "Type a new name to create a branch");
-        } else {
+        if !query.is_empty() && !rows.iter().any(|r| r.name == query) {
+            if !found.is_empty() {
+                ui.separator();
+            }
             let label = format!("Create “{query}”");
             ui.add_enabled_ui(!busy, |ui| {
-                let row = row_of(ui, PART_ROW, &label, false, 0.0, |ui| {
-                    ui.label(ico(icon::PLUS).color(p().muted));
-                    name(ui, &label);
-                });
-                if row.clicked() {
+                if menu_item(ui, icon::PLUS, &label, "", p().text).clicked() {
                     pick = Some((query.clone(), true));
                 }
             });
@@ -337,10 +321,9 @@ impl App {
         let number = url.rsplit('/').next().unwrap_or_default();
         match &brief.pr {
             Some(pr) => {
-                let (glyph, color) = match pr.state.as_str() {
-                    "MERGED" => (icon::GIT_MERGE, p().merged),
-                    "CLOSED" => (icon::GIT_PULL_REQUEST, p().bad),
-                    _ => (icon::GIT_PULL_REQUEST, p().muted),
+                let (glyph, color) = match pull_mark(&pr.state, pr.draft) {
+                    (glyph, _) if pr.state == "OPEN" => (glyph, p().muted),
+                    mark => mark,
                 };
                 (format!("#{number} {}", pr.title), glyph, color, summary(pr))
             }

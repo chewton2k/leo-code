@@ -210,7 +210,6 @@ impl App {
         let mut act = None;
         let popup = egui::Popup::menu(&button)
             .id(id)
-            .frame(Frame::popup(ui.style()).inner_margin(8))
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .show(|ui| {
                 ui.set_width(WIDTH.min(ui.ctx().content_rect().width() - 48.0));

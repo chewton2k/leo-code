@@ -160,7 +160,7 @@ impl App {
             opening.to.thread.clone()
         });
         if let Some(owner) = opening.or_else(|| self.draft_key().map(str::to_owned)) {
-            composer::add_image(&owner, path);
+            composer::paste_file(owner, path);
         }
         self.focus_composer = true;
         if self.question_waits() {

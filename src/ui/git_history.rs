@@ -280,8 +280,8 @@ fn chips_of(graph: &Graph, i: usize) -> Vec<Chip> {
     let named = info.number.filter(|_| info.status == Status::Main || own.is_some());
     if let Some(number) = named {
         let (glyph, color, text, tip) = match own.map(|p| (p.state.as_str(), p.draft)) {
-            Some(("OPEN", draft)) => (icon::GIT_PULL_REQUEST, if draft { p().faint } else { p().good }, format!("#{number}"), if draft { "Draft pull request" } else { "Open pull request" }),
-            Some(("CLOSED", _)) => (icon::GIT_PULL_REQUEST, p().bad, format!("#{number} closed"), "Pull request closed without merging"),
+            Some(("OPEN", draft)) => (pull_mark("OPEN", draft).0, pull_mark("OPEN", draft).1, format!("#{number}"), if draft { "Draft pull request" } else { "Open pull request" }),
+            Some(("CLOSED", _)) => (crate::theme::PULL_CLOSED, p().bad, format!("#{number} closed"), "Pull request closed without merging"),
             _ => (icon::GIT_MERGE, p().merged, format!("#{number}"), "Merged pull request"),
         };
         chips.insert(chips.len().min(1), Chip { glyph, text, color, border: color, filled: false, tip: tip.into() });
@@ -570,41 +570,26 @@ impl GitHistory {
         let before = (self.only_default, self.fold);
         let default = graph.log.refs.default.as_ref();
         ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), TOOLBAR_HEIGHT), Layout::right_to_left(Align::Center), |ui| {
-            let filter = toggle_button(ui, icon::FUNNEL_SIMPLE, "Git history filters and legend", "", self.fold);
+            let filter = toggle_button(ui, icon::FUNNEL_SIMPLE, "Git history filters and legend", "", self.fold || self.only_default);
             hot.insert("git-history-filter", filter.rect);
             egui::Popup::menu(&filter).show(|ui| {
                 menu_list(ui);
                 if let Some(default) = default {
+                    for (value, label) in [(false, "All branches"), (true, format!("{} only", default.name).as_str())] {
+                        if menu_choice(ui, Some(ico(icon::GIT_BRANCH).size(15.0).color(p().muted).into()), label, "", self.only_default == value).clicked() {
+                            self.only_default = value;
+                        }
+                    }
+                    ui.separator();
                     let row = menu_switch(ui, "Fold merged", &mut self.fold);
                     hot.insert("git-history-fold", row.inner.1);
                     row.response.on_hover_text(format!("Show only {} and work that is not merged yet", default.name));
                     ui.separator();
                 }
                 if let Some((_, _, view)) = &self.view {
-                    egui::Frame::new().inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| self.legend(ui, graph, view, p().raised));
+                    egui::Frame::new().inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| self.legend(ui, graph, view, p().page));
                 }
             });
-            if let Some(default) = default {
-                let only = format!("{} only", default.name);
-                let name = if self.only_default { only.as_str() } else { "All branches" };
-                let scope = ui.scope(|ui| {
-                    let widgets = &mut ui.visuals_mut().widgets;
-                    widgets.inactive.weak_bg_fill = egui::Color32::TRANSPARENT;
-                    widgets.inactive.bg_stroke = egui::Stroke::NONE;
-                    egui::ComboBox::from_id_salt("git-history-branch")
-                        .width(112.0)
-                        .truncate()
-                        .selected_text(RichText::new(name).color(p().muted))
-                        .show_ui(ui, |ui| {
-                            menu_list(ui);
-                            for (value, label) in [(false, "All branches"), (true, only.as_str())] {
-                                menu_pick(ui, &mut self.only_default, value, label);
-                            }
-                        })
-                })
-                .inner;
-                hot.insert("git-history-scope", scope.response.on_hover_text(name).rect);
-            }
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                 let at = ui.cursor().min;
                 hot.insert("git-history-search", egui::Rect::from_min_size(at, egui::vec2(ui.available_width(), 36.0)));
@@ -1628,13 +1613,11 @@ mod tests {
         });
         out.textures_delta.clear();
         let search = p.app.hot["git-history-search"];
-        let scope = p.app.hot["git-history-scope"];
         let filter = p.app.hot["git-history-filter"];
-        for (name, rect) in [("search", search), ("scope", scope), ("filter", filter)] {
+        for (name, rect) in [("search", search), ("filter", filter)] {
             assert!(screen.contains_rect(rect), "{name} clipped: {rect:?}");
         }
-        assert!((search.center().y - scope.center().y).abs() < 2.0);
-        assert!((scope.center().y - filter.center().y).abs() < 2.0);
-        assert!(search.right() <= scope.left() && scope.right() <= filter.left());
+        assert!((search.center().y - filter.center().y).abs() < 2.0);
+        assert!(search.right() <= filter.left());
     }
 }

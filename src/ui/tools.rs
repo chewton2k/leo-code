@@ -1,11 +1,13 @@
 use super::settings::{quiet, tip_icon_button};
 use super::*;
-use crate::tools::{self, Draft, Fault, Tool};
+use crate::tools::{self, Draft, Fault, Own, Tool};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 const LABEL: f32 = 130.0;
 
-type Own = Vec<(String, Vec<Provider>)>;
+const ROW: f32 = 46.0;
+const ADDRESS: f32 = 290.0;
+const CONTROLS: f32 = 172.0;
 
 struct Form {
     draft: Draft,
@@ -29,10 +31,10 @@ pub(super) struct Tools {
     form: Option<Form>,
     removing: Option<String>,
     leaving: Option<(Tool, Job<Result<(), String>>)>,
-    own: Own,
-    reading: Option<Job<Own>>,
-    read: bool,
-    fold: bool,
+    own: Vec<Own>,
+    reading: Option<Job<Vec<Own>>>,
+    pub(super) read: bool,
+    only: Option<Provider>,
 }
 
 fn done<T>(job: &Job<T>) -> Option<T> {
@@ -76,6 +78,7 @@ fn field(ui: &mut Ui, label: &str, hint: &str, value: &mut String, focus: bool) 
         }
         if focus {
             response.request_focus();
+            response.scroll_to_me(None);
         }
         response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))
     })
@@ -84,6 +87,63 @@ fn field(ui: &mut Ui, label: &str, hint: &str, value: &mut String, focus: bool) 
 fn rule(ui: &Ui) {
     let r = ui.cursor();
     ui.painter().hline(r.x_range(), r.min.y, Stroke::new(1.0, p().line));
+}
+
+pub(super) fn heading<R>(ui: &mut Ui, mark: Option<(&str, Color32)>, title: &str, note: &str, right: impl FnOnce(&mut Ui) -> R) -> R {
+    ui.add_space(24.0);
+    let out = ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 30.0), Layout::right_to_left(Align::Center), |ui| {
+        let out = right(ui);
+        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 7.0;
+            if let Some((glyph, ink)) = mark {
+                ui.label(ico(glyph).size(14.0).color(ink));
+            }
+            settings_label(ui, title);
+            ui.add(egui::Label::new(RichText::new(note).size(12.0).color(p().faint)).truncate());
+        });
+        out
+    });
+    ui.add_space(4.0);
+    out.inner
+}
+
+struct Entry<'a> {
+    name: &'a str,
+    note: &'a str,
+    at: &'a str,
+    ink: Color32,
+}
+
+fn entry(ui: &mut Ui, first: bool, shown: Entry, right: impl FnOnce(&mut Ui)) {
+    if !first {
+        rule(ui);
+    }
+    ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), ROW), Layout::right_to_left(Align::Center), |ui| {
+        ui.spacing_mut().item_spacing.x = 12.0;
+        ui.allocate_ui_with_layout(egui::vec2(CONTROLS, ROW), Layout::right_to_left(Align::Center), |ui| {
+            ui.set_width(CONTROLS);
+            right(ui);
+        });
+        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+            tool_logo(ui, shown.name, shown.at, 20.0);
+            let width = ui.available_width();
+            let named = if width < ADDRESS { width } else { width * 0.42 };
+            ui.allocate_ui_with_layout(egui::vec2(named, ROW), Layout::left_to_right(Align::Center), |ui| {
+                ui.set_width(named);
+                let room = if shown.note.is_empty() { 0.0 } else { 26.0 };
+                ui.scope(|ui| {
+                    ui.set_max_width((named - room).max(40.0));
+                    ui.add(egui::Label::new(RichText::new(shown.name).font(medium(13.5)).color(shown.ink)).truncate());
+                });
+                if room > 0.0 {
+                    info(ui, shown.note);
+                }
+            });
+            if named < width {
+                ui.add(egui::Label::new(RichText::new(shown.at).font(mono(12.0)).color(p().faint)).truncate());
+            }
+        });
+    });
 }
 
 impl App {
@@ -135,19 +195,11 @@ impl App {
     pub(super) fn tools_section(&mut self, ui: &mut Ui) {
         self.poll_tools(ui.ctx());
         let list = self.core.lock().settings.tools.clone();
-        ui.add_space(24.0);
-        let mut add = false;
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            settings_label(ui, "Tools");
-            info(ui, "Every agent can use these. New turns get them; running ones do not change.");
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                add = ui
-                    .add_enabled(self.tools.form.is_none(), egui::Button::new((ico(icon::PLUS).size(13.0).color(p().muted), RichText::new("Add a tool").size(12.5).color(p().text))).corner_radius(8).min_size(egui::vec2(0.0, 28.0)))
-                    .clicked();
-            });
-        });
-        ui.add_space(8.0);
+        let free = self.tools.form.is_none();
+        let add = heading(ui, None, "Tools", "Every agent can use these", |ui| {
+            let words = (ico(icon::PLUS).size(13.0).color(p().muted), RichText::new("Add a tool").size(12.5).color(p().text));
+            ui.add_enabled(free, egui::Button::new(words).corner_radius(8).min_size(egui::vec2(0.0, 28.0)))
+        }).clicked();
         if add {
             self.tools.form = Some(Form { draft: Draft::default(), editing: None, error: String::new(), soft: false, focus: true, job: None });
         }
@@ -173,65 +225,42 @@ impl App {
                 quiet(ui, "No tools yet.", p().faint);
                 ui.add_space(12.0);
             }
-            self.own_tools(ui);
         });
+        self.own_tools(ui, &list);
         self.confirm_tool_removal(ui.ctx(), &list);
     }
 
     fn shared_tool_row(&mut self, ui: &mut Ui, tool: &Tool, first: bool) {
         let name = tools::slug(&tool.name);
-        let having: Vec<&str> = self.tools.own.iter().filter(|(own, _)| tools::slug(own) == name).flat_map(|(_, by)| by).map(|p| p.label()).collect();
+        let having: Vec<&str> = self.tools.own.iter().filter(|own| tools::slug(&own.name) == name).flat_map(|own| &own.by).map(|p| p.label()).collect();
         let note = match having.as_slice() {
             [] => String::new(),
             [one] => format!("{one} keeps its own tool with this name."),
             many => format!("{} keep their own tool with this name.", many.join(" and ")),
         };
-        let address = if tool.url.is_empty() { &tool.command } else { &tool.url };
+        let address = if tool.url.is_empty() { tools::shown(&tool.command, true) } else { tools::shown(&tool.url, false) };
         let (mut on, mut edit, mut remove) = (tool.on, false, false);
         let free = self.tools.leaving.is_none() && self.tools.form.is_none();
-        setting(
-            ui,
-            first,
-            |ui| {
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 1.0;
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        let room = if note.is_empty() { 0.0 } else { 24.0 };
-                        ui.scope(|ui| {
-                            ui.set_max_width((ui.available_width() - room).max(40.0));
-                            ui.add(egui::Label::new(RichText::new(&tool.name).color(if tool.on { p().text } else { p().muted })).truncate());
-                        });
-                        if !note.is_empty() {
-                            info(ui, &note);
-                        }
-                    });
-                    ui.add(egui::Label::new(RichText::new(address).size(12.0).color(p().faint)).truncate());
+        let shown = Entry { name: &tool.name, note: &note, at: &address, ink: if tool.on { p().text } else { p().muted } };
+        entry(ui, first, shown, |ui| {
+            let more = tip_icon_button(ui, icon::DOTS_THREE, &format!("More for {}", tool.name), true);
+            egui::Popup::menu(&more).show(|ui| {
+                menu_list(ui);
+                ui.add_enabled_ui(free, |ui| {
+                    if menu_item(ui, icon::PENCIL_SIMPLE, "Edit", "", p().text).clicked() {
+                        edit = true;
+                        ui.close();
+                    }
+                    if menu_item(ui, icon::TRASH, "Remove", "", p().bad).clicked() {
+                        remove = true;
+                        ui.close();
+                    }
                 });
-            },
-            |ui| {
-                ui.spacing_mut().item_spacing.x = 12.0;
-                let more = tip_icon_button(ui, icon::DOTS_THREE, &format!("More for {}", tool.name), true);
-                egui::Popup::menu(&more).show(|ui| {
-                    menu_list(ui);
-                    ui.add_enabled_ui(free, |ui| {
-                        if menu_item(ui, icon::PENCIL_SIMPLE, "Edit", "", p().text).clicked() {
-                            edit = true;
-                            ui.close();
-                        }
-                        if menu_item(ui, icon::TRASH, "Remove", "", p().bad).clicked() {
-                            remove = true;
-                            ui.close();
-                        }
-                    });
-                });
-                switch(ui, &tool.name, &mut on);
-                match tool.found {
-                    Some(found) => quiet(ui, &counted(found), p().faint),
-                    None => quiet(ui, "Did not answer", p().warn),
-                }
-            },
-        );
+            });
+            switch(ui, &tool.name, &mut on);
+            let (words, ink) = tool.found.map_or(("Did not answer".into(), p().warn), |found| (counted(found), p().faint));
+            ui.add(egui::Label::new(RichText::new(words).size(12.0).color(ink)).extend());
+        });
         if on != tool.on {
             tools::change(&self.core, |tools| tools.iter_mut().filter(|t| t.id == tool.id).for_each(|t| t.on = on));
         }
@@ -303,46 +332,62 @@ impl App {
         }
     }
 
-    fn own_tools(&mut self, ui: &mut Ui) {
-        rule(ui);
-        let id = egui::Id::new("tools-in-agents");
-        let openness = disclosure_openness(ui.ctx(), id, self.tools.fold);
-        let count = self.tools.own.len();
-        let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 50.0), Sense::hover());
-        let mut row = ui.new_child(egui::UiBuilder::new().max_rect(rect.expand2(egui::vec2(8.0, 0.0))));
-        let response = row_of(&mut row, 50.0, "Set up in your agents", false, 0.0, |ui| {
-            ui.label(RichText::new("Set up in your agents").color(p().text));
-            info(ui, "Leo only lists these. Change them in each agent.");
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let (rect, _) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), Sense::hover());
-                disclosure_caret(ui, rect, openness, p().muted, 13.0);
-                ui.label(RichText::new(count.to_string()).color(p().faint));
-            });
-        });
-        if response.clicked() {
-            self.tools.fold = !self.tools.fold;
-            if self.tools.fold {
-                self.read_own_tools(ui.ctx());
-            }
-        }
-        disclosure_body(ui, id, self.tools.fold, |ui| {
-            if self.tools.own.is_empty() {
-                quiet(ui, "Nothing set up yet.", p().faint);
-            }
-            for (name, by) in &self.tools.own {
-                let size = egui::vec2(ui.available_width(), 38.0);
-                ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 9.0;
-                    for &provider in by.iter().rev() {
-                        ui.add(provider_logo(provider, 16.0).alt_text(provider.label())).on_hover_text(provider.label());
+    fn own_tools(&mut self, ui: &mut Ui, shared: &[Tool]) {
+        let mut only = self.tools.only;
+        heading(ui, None, "Found in your agents", "Add one to share it with every agent", |ui| {
+            let (words, logo) = only.map_or(("All agents", None), |provider| (provider.label(), Some(provider)));
+            let words = RichText::new(words).size(13.0).color(p().text);
+            let parts: egui::Atoms = match logo {
+                Some(provider) => egui::Atoms::new((provider_logo(provider, 15.0), words)),
+                None => egui::Atoms::new(words),
+            };
+            drop_list(ui, "Found in", parts, |ui| {
+                if menu_choice(ui, Some(ico(icon::ROBOT).size(15.0).color(p().muted).into()), "All agents", "", only.is_none()).clicked() {
+                    only = None;
+                }
+                for provider in Provider::ALL {
+                    if menu_choice(ui, Some(provider_logo(provider, 15.0).into()), provider.label(), "", only == Some(provider)).clicked() {
+                        only = Some(provider);
                     }
-                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                        ui.add(egui::Label::new(RichText::new(name).color(p().muted)).truncate());
+                }
+            })
+        });
+        self.tools.only = only;
+        let free = self.tools.form.is_none();
+        let mut share = None;
+        settings_rows(ui, |ui| {
+            let here: Vec<&Own> = self.tools.own.iter().filter(|own| only.is_none_or(|provider| own.by.contains(&provider))).collect();
+            if here.is_empty() {
+                ui.add_space(12.0);
+                quiet(ui, if self.tools.reading.is_some() { "Looking…" } else { "Nothing set up yet." }, p().faint);
+                ui.add_space(12.0);
+            }
+            for (i, own) in here.into_iter().enumerate() {
+                let at = own.shown();
+                entry(ui, i == 0, Entry { name: &own.name, note: "", at: &at, ink: p().text }, |ui| {
+                    ui.allocate_ui_with_layout(egui::vec2(58.0, 30.0), Layout::right_to_left(Align::Center), |ui| {
+                        ui.set_width(58.0);
+                        if shared.iter().any(|tool| tools::slug(&tool.name) == tools::slug(&own.name)) {
+                            quiet(ui, "Shared", p().faint);
+                        } else if !own.at.is_empty() && ui.add_enabled(free, secondary_button("Add")).on_hover_text(format!("Share {} with every agent", own.name)).clicked() {
+                            share = Some(own.draft());
+                        }
+                    });
+                    ui.allocate_ui_with_layout(egui::vec2(82.0, 30.0), Layout::left_to_right(Align::Center), |ui| {
+                        ui.set_width(82.0);
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        for &provider in &own.by {
+                            ui.add(provider_logo(provider, 16.0).alt_text(provider.label())).on_hover_text(provider.label());
+                        }
                     });
                 });
             }
-            ui.add_space(10.0);
+            ui.add_space(24.0);
         });
+        if let Some((draft, left_out)) = share {
+            let error = if left_out { "Leo left its key out. Add it under Secret.".into() } else { String::new() };
+            self.tools.form = Some(Form { draft, editing: None, error, soft: false, focus: true, job: None });
+        }
     }
 
     fn confirm_tool_removal(&mut self, ctx: &egui::Context, list: &[Tool]) {
@@ -411,9 +456,9 @@ mod tests {
         assert!(shown(&mut app, &ctx, 760.0).contains("Did not answer"));
         let saved = Arc::new(Mutex::new(Some(Ok(tool("new", Some(12))))));
         app.tools.form = Some(Form { draft: Draft::default(), editing: Some("old".into()), error: String::new(), soft: false, focus: false, job: Some((Default::default(), saved)) });
-        (app.tools.own, app.tools.fold) = (vec![("Figma".into(), vec![Provider::Claude, Provider::Codex])], true);
+        app.tools.own = vec![Own { name: "Figma".into(), at: "https://mcp.figma.com/mcp".into(), by: vec![Provider::Codex], ..Default::default() }];
         let text = shown(&mut app, &ctx, 760.0);
-        assert!(text.contains("12 tools") && text.contains("Set up in your agents"), "{text}");
+        assert!(text.contains("12 tools") && text.contains("Found in your agents") && text.contains("Figma") && text.contains("https://mcp.figma.com/mcp"), "{text}");
         assert_eq!(core.lock().settings.tools.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), ["new"]);
         app.tools.leaving = Some((tool("new", None), Arc::new(Mutex::new(Some(Ok(()))))));
         assert!(shown(&mut app, &ctx, 760.0).contains("No tools yet."));

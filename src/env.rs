@@ -174,7 +174,26 @@ pub fn resolve(program: &str, override_path: &str) -> Option<PathBuf> {
             return Some(path);
         }
     }
+    #[cfg(test)]
+    if real_agent(program) {
+        return None;
+    }
     std::env::split_paths(login_path()).map(|dir| dir.join(program)).find(|path| executable(path))
+}
+
+pub fn program(name: &str, override_path: &str) -> PathBuf {
+    resolve(name, override_path).unwrap_or_else(|| {
+        #[cfg(test)]
+        if real_agent(name) {
+            return PathBuf::from("/nonexistent").join(name);
+        }
+        name.into()
+    })
+}
+
+#[cfg(test)]
+fn real_agent(name: &str) -> bool {
+    matches!(name, "claude" | "codex" | "agy" | "copilot") && !std::env::args().any(|arg| arg.ends_with("ignored"))
 }
 
 #[cfg(test)]

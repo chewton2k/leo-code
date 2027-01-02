@@ -6,19 +6,21 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-const SETTINGS_TABS: [(&str, &str, &str, &str); 9] = [
-    (icon::SLIDERS_HORIZONTAL, "General", "tab-general", "model effort new threads reply style plan auto continue sending send enter queue steer separate copy worktree folder latest main pull request merge squash rebase template commit message writing rules tickets linear jira tracker api key token"),
+const SETTINGS_TABS: [(&str, &str, &str, &str); 11] = [
+    (icon::SLIDERS_HORIZONTAL, "General", "tab-general", "model effort new threads reply style plan auto continue sending send enter queue steer separate copy worktree folder latest main pull request merge squash rebase template commit message writing rules"),
     (icon::PLUG, "Providers", "tab-providers", "claude codex antigravity sign in out cli path model effort priority limit auto-switch overload backup model wait"),
-    (icon::TREE_STRUCTURE, "Agents", "tab-agents", "workers notify notifications sound volume alert file phone quiet finished approval fails awake idle usage cache context approvals permissions profiles storage build files memory computer routing advanced lead recent runs tools mcp server web address secret copies"),
+    (icon::TREE_STRUCTURE, "Agents", "tab-agents", "workers notify notifications sound volume alert file phone quiet finished approval fails awake idle usage cache context approvals permissions profiles storage build files memory computer routing advanced lead recent runs copies"),
     (icon::KEYBOARD, "Shortcuts", "tab-shortcuts", "keyboard keybindings keys every app anywhere message picture window screen"),
     (icon::INFO, "About", "tab-about", "version update data folder diagnostics"),
     (icon::PALETTE, "Appearance", "tab-appearance", "theme dark light system background sky bamboo mountain lake planet lighthouse deep sea none strength subtle bright accent color blue green violet amber rose compact sidebar settle finished threads rows comfortable tools activity folded open hidden chats last message end where code terminal text size plan usage clock time 12 24 hour reduce motion zoom scale transcript font size chat width reading swipe back trackpad"),
     (icon::FOLDERS, "Projects", "tab-projects", "folder repository setup command add clone remove project model effort approvals permissions worktree local branch prefix override clean-up"),
     (icon::DEVICES, "Environments", "tab-environments", "tailscale remote access mac phone tablet device pair pairing link connect built-in sign in remove level look send approve"),
     (icon::CALENDAR_BLANK, "Scheduled tasks", "tab-schedules", "schedules recurring automation cron repeat daily weekly hourly interval once later missed"),
+    (icon::SHIELD_CHECK, "Rules", "tab-rules", "permissions blocked block ask allow allowed needs my ok commands push main merge open pull request deploy install packages app actions safety hard"),
+    (icon::PLUGS_CONNECTED, "Connectors", "tab-connectors", "tickets linear jira tracker api key token tools mcp server web address secret apps figma notion sentry"),
 ];
 
-const SETTINGS_NAV: [(&str, &[usize]); 5] = [("", &[0, 5]), ("Agents", &[1, 2, SCHEDULES_TAB]), ("Connections", &[ENVIRONMENTS_TAB]), ("Code", &[6]), ("Leo Code", &[3, 4])];
+const SETTINGS_NAV: [(&str, &[usize]); 5] = [("", &[0, 5]), ("Agents", &[1, 2, RULES_TAB, SCHEDULES_TAB]), ("Connections", &[CONNECTORS_TAB, ENVIRONMENTS_TAB]), ("Code", &[6]), ("Leo Code", &[3, 4])];
 
 const AGENTS_TAB: usize = 2;
 pub(super) const ENVIRONMENTS_TAB: usize = 7;
@@ -26,6 +28,8 @@ pub(super) const SHORTCUTS_TAB: usize = 3;
 const ABOUT_TAB: usize = 4;
 const PROJECTS_TAB: usize = 6;
 pub(super) const SCHEDULES_TAB: usize = 8;
+const RULES_TAB: usize = 9;
+const CONNECTORS_TAB: usize = 10;
 const RENAMED: &str = "renamed-profile";
 const SELECTED_PROJECT: &str = "settings-project";
 const SETUP_DRAFT: &str = "settings-project-setup";
@@ -882,12 +886,15 @@ fn cli_path_field(ui: &mut Ui, provider: Provider, saved: &str, hint: &str) {
     });
 }
 
-fn provider_default(ui: &mut Ui, id: (&str, &str), value: &mut String, selected: String, options: impl IntoIterator<Item = (String, String)>) {
-    egui::ComboBox::from_id_salt(id).width(ui.available_width().min(180.0)).truncate().selected_text(selected).show_ui(ui, |ui| {
-        menu_list(ui);
-        menu_pick(ui, value, String::new(), "CLI default");
+fn provider_default(ui: &mut Ui, provider: Provider, what: &str, value: &mut String, usual: (String, String), options: &[(String, String)]) {
+    let chosen = if value.is_empty() { usual.0 } else { value.clone() };
+    let shown = options.iter().find(|(id, _)| *id == chosen).map_or(if value.is_empty() { usual.1 } else { chosen.clone() }, |(_, label)| label.clone());
+    let name = format!("Default {what} for {}: {shown}", provider.short_label());
+    drop_list(ui, &name, RichText::new(&shown).color(p().text), |ui| {
         for (id, label) in options {
-            menu_pick(ui, value, id, &label);
+            if menu_check(ui, label, *id == chosen).clicked() {
+                *value = id.clone();
+            }
         }
     });
 }
@@ -1530,11 +1537,12 @@ impl App {
                             false,
                             |ui| reset = reset_label(ui, "Default model", "", changed),
                             |ui| {
-                                let selected = models.iter().find(|(id, _)| id == &prefs.model).map_or_else(
-                                    || if prefs.model.is_empty() { "CLI default".into() } else { prefs.model.clone() },
-                                    |(_, label)| label.clone(),
-                                );
-                                provider_default(ui, (provider.name(), "model"), &mut prefs.model, selected, models.clone());
+                                let usual = {
+                                    let st = self.core.lock();
+                                    let id = crate::core::usual_model(&st, provider);
+                                    (id.clone(), crate::core::picked_name(&st, provider, &id))
+                                };
+                                provider_default(ui, provider, "model", &mut prefs.model, usual, &models);
                             },
                         );
                         if reset {
@@ -1550,13 +1558,13 @@ impl App {
                                 false,
                                 |ui| reset = reset_label(ui, "Default effort", "", changed),
                                 |ui| {
-                                    let selected = match prefs.effort.as_str() {
-                                        "" => "CLI default".into(),
-                                        effort if listed.iter().any(|e| e == effort) => effort_label(effort),
-                                        effort => effort.to_string(),
+                                    let usual = {
+                                        let st = self.core.lock();
+                                        let model = if prefs.model.is_empty() { crate::core::usual_model(&st, provider) } else { prefs.model.clone() };
+                                        st.fit_effort(provider, &model, "")
                                     };
-                                    let efforts = listed.iter().map(|effort| (effort.clone(), effort_label(effort)));
-                                    provider_default(ui, (provider.name(), "effort"), &mut prefs.effort, selected, efforts);
+                                    let efforts: Vec<_> = listed.iter().map(|effort| (effort.clone(), effort_label(effort))).collect();
+                                    provider_default(ui, provider, "effort", &mut prefs.effort, (usual.clone(), effort_label(&usual)), &efforts);
                                 },
                             );
                             if reset {
@@ -2275,7 +2283,7 @@ impl App {
                             checks.review = usual;
                         }
                     });
-                    switch_setting(ui, false, "Fix problems by itself", "Sends failing tests and review comments back to the agent until they are fixed or a try gets nowhere", &mut checks.fix, true);
+                    switch_setting(ui, false, "Fix problems by itself", "Sends failing tests and review comments back to the agent until they are fixed or a try changes nothing. A review runs once per request", &mut checks.fix, true);
                 });
             }
             if (checks.on, checks.review, checks.fix) != (before.on, before.review, before.fix) {
@@ -2305,7 +2313,7 @@ impl App {
                     let plural = if count == 1 { "override" } else { "overrides" };
                     ui.label(RichText::new(format!("Reset {count} {plural} for {}?", project.name)).font(medium(14.0)).color(p().text));
                     ui.add_space(4.0);
-                    quiet(ui, "Model, approval mode, worktree mode, where copies start, branch prefix and writing rules go back to the global defaults. Commands stay.", p().muted);
+                    quiet(ui, "Model, approval mode, worktree mode, where copies start, branch prefix, writing rules and agent rules go back to the global defaults. Commands stay.", p().muted);
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
                         let go = ui.button(RichText::new("Reset").color(p().danger));
@@ -2380,6 +2388,12 @@ impl App {
         ctx.data_mut(|d| d.insert_temp(egui::Id::new(SELECTED_PROJECT), project.to_string()));
         self.settings_search.clear();
         self.settings_tab = PROJECTS_TAB;
+        self.show_settings = true;
+    }
+
+    pub(super) fn open_connectors(&mut self) {
+        self.settings_search.clear();
+        self.settings_tab = CONNECTORS_TAB;
         self.show_settings = true;
     }
 
@@ -2574,6 +2588,9 @@ impl App {
         self.settle_rules(ctx, Some(self.settings_tab));
         if self.settings_tab != AGENTS_TAB {
             self.settle_profile_name(ctx);
+        }
+        if !self.show_settings || self.settings_tab != CONNECTORS_TAB {
+            self.tools.read = false;
         }
         if self.settings_tab != PROJECTS_TAB {
             self.settle_setup(ctx);
@@ -3185,7 +3202,7 @@ impl App {
         ui.painter().hline(r.x_range(), r.min.y, Stroke::new(1.0, p().line));
         ui.spacing_mut().item_spacing.y = gap;
         {
-            egui::ScrollArea::vertical().id_salt(("settings-scroll", tab)).auto_shrink(false).show(ui, |ui| {
+            super::thread::page_scroll(ui, ("settings-scroll", tab), false, |ui| {
                 column(ui, |ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
                     let id = egui::Id::new("settings-tab-shown");
@@ -3257,7 +3274,6 @@ impl App {
                         next.write_rules = text;
                     }
                 });
-                self.tickets_section(ui);
                 if next != saved {
                     let current = self.core.lock().settings.clone();
                     self.core.save_settings(crate::state::Settings {
@@ -3279,13 +3295,17 @@ impl App {
                         }
                         1 => self.providers_page(ui),
                         SCHEDULES_TAB => self.schedules_page(ui),
+                        RULES_TAB => self.rules_page(ui),
+                        CONNECTORS_TAB => {
+                            self.tickets_section(ui);
+                            self.tools_section(ui);
+                        }
                         AGENTS_TAB => {
                 let mut next = self.core.lock().settings.clone();
                 section(ui, "Permissions", |ui| {
                     choice_setting(ui, true, "Command approvals", "Run freely still asks before a command that could lose work or reach your secrets.", &mut next.autonomous, &DEFAULTS.autonomous, &[(false, "Ask first"), (true, "Run freely")]);
                     switch_setting(ui, false, "Let agents use this Mac", "Screenshots, clicks, and typing via leo_run. Needs Screen Recording & Accessibility permissions.", &mut next.computer_use, DEFAULTS.computer_use);
                 });
-                self.tools_section(ui);
                 self.notification_settings(ui, &mut next);
                 section(ui, "Workers", |ui| {
                     switch_setting(ui, true, "Keep Mac awake", "Only while an agent works, so long runs aren't interrupted", &mut next.keep_awake, DEFAULTS.keep_awake);
@@ -3954,6 +3974,33 @@ mod tests {
                 let mut out = ctx.run_ui(input, |ui| app.settings_modal(ui.ctx()));
                 out.textures_delta.clear();
             }
+        }
+    }
+
+    #[test]
+    fn settings_move_in_the_same_frame_as_the_trackpad() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+        app.show_settings = true;
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let mut at = 0.0;
+        let mut title = |app: &mut App, phase: egui::TouchPhase, scroll: f32| {
+            at += 1.0 / 60.0;
+            let events = vec![egui::Event::PointerMoved(egui::pos2(600.0, 400.0)), egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, scroll), phase, modifiers: Default::default() }];
+            let screen = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960.0, 720.0)));
+            let out = ctx.run_ui(egui::RawInput { time: Some(at), screen_rect: screen, events, ..Default::default() }, |ui| app.settings_modal(ui.ctx()));
+            out.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == "Check spelling" => Some(t.pos.y),
+                _ => None,
+            }).unwrap()
+        };
+        let still = (0..60).map(|_| title(&mut app, egui::TouchPhase::Start, 0.0)).last().unwrap();
+        for moved in 1..=5 {
+            let at = title(&mut app, egui::TouchPhase::Move, -12.0);
+            assert!((at - (still - 12.0 * moved as f32)).abs() <= 1.0, "{at} {still}");
         }
     }
 }

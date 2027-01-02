@@ -282,13 +282,48 @@ pub(super) fn status_color(t: &Thread) -> Color32 {
     }
 }
 
+pub(super) fn pull_mark(state: &str, draft: bool) -> (&'static str, Color32) {
+    match state {
+        "MERGED" => (icon::GIT_MERGE, p().merged),
+        "CLOSED" => (crate::theme::PULL_CLOSED, p().bad),
+        _ if draft => (crate::theme::PULL_DRAFT, p().faint),
+        _ => (icon::GIT_PULL_REQUEST, p().good),
+    }
+}
+
 pub(super) fn keycap(ui: &mut Ui, s: &str) {
-    let galley = ui.painter().layout_no_wrap(s.to_string(), medium(12.0), p().faint);
-    let (rect, _) = ui.allocate_exact_size(galley.size() + egui::vec2(12.0, 4.0), Sense::hover());
+    let keys = key_parts(ui, s, medium(12.0), p().faint);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(keys_width(&keys) + 12.0, 20.0), Sense::hover());
     ui.painter().rect_stroke(rect, 5, Stroke::new(1.0, p().line), egui::StrokeKind::Inside);
-    // Centre the ink, not the line box: symbols from fallback fonts sit high or low in it.
-    let pos = egui::pos2(rect.center().x - galley.size().x / 2.0, rect.center().y - galley.mesh_bounds.center().y);
-    ui.painter().galley(pos, galley, p().faint);
+    paint_keys(ui, rect, keys, p().faint);
+}
+
+const KEY_GAP: f32 = 2.0;
+
+// Centre each symbol's ink, not its line box: symbols from fallback fonts sit high or low in it.
+fn key_parts(ui: &Ui, s: &str, font: egui::FontId, ink: Color32) -> Vec<(Arc<egui::Galley>, egui::Rect)> {
+    let split = s.find(|c| !"⌘⌥⌃⇧↵⏎⌫⎋⇥".contains(c)).unwrap_or(s.len());
+    let lay = |text: &str| ui.painter().layout_no_wrap(text.to_string(), font.clone(), ink);
+    let mut parts: Vec<_> = s[..split].chars().map(|c| lay(&c.to_string())).map(|galley| (galley.mesh_bounds, galley)).map(|(ink, galley)| (galley, ink)).collect();
+    if split < s.len() {
+        let galley = lay(&s[split..]);
+        let capital = lay("H").mesh_bounds;
+        let ink = egui::Rect::from_x_y_ranges(galley.mesh_bounds.x_range(), capital.y_range());
+        parts.push((galley, ink));
+    }
+    parts
+}
+
+fn keys_width(parts: &[(Arc<egui::Galley>, egui::Rect)]) -> f32 {
+    parts.iter().map(|(_, ink)| ink.width()).sum::<f32>() + KEY_GAP * parts.len().saturating_sub(1) as f32
+}
+
+fn paint_keys(ui: &Ui, rect: egui::Rect, parts: Vec<(Arc<egui::Galley>, egui::Rect)>, color: Color32) {
+    let mut x = rect.center().x - keys_width(&parts) / 2.0;
+    for (galley, ink) in parts {
+        ui.painter().galley(egui::pos2(x - ink.left(), rect.center().y - ink.center().y), galley, color);
+        x += ink.width() + KEY_GAP;
+    }
 }
 
 pub(super) fn kbd(ui: &mut Ui, s: &str) {
@@ -305,8 +340,8 @@ pub(super) fn kbd_styled(ui: &mut Ui, s: &str, fill: Color32, stroke: Color32, i
 }
 
 pub(super) fn menu_item(ui: &mut Ui, glyph: &str, label: &str, shortcut: &str, color: Color32) -> egui::Response {
-    let width = ui.available_width().max(188.0);
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, 32.0), Sense::click());
+    let width = ui.available_width().max(168.0);
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, MENU_ROW), Sense::click());
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label));
     let bg = if !ui.is_enabled() {
         Color32::TRANSPARENT
@@ -317,17 +352,18 @@ pub(super) fn menu_item(ui: &mut Ui, glyph: &str, label: &str, shortcut: &str, c
     } else {
         Color32::TRANSPARENT
     };
-    ui.painter().rect_filled(rect, 8, bg);
+    ui.painter().rect_filled(rect, 6, bg);
     if resp.has_focus() {
-        ui.painter().rect_stroke(rect, 8, Stroke::new(2.0, p().text), egui::StrokeKind::Inside);
+        ui.painter().rect_stroke(rect, 6, Stroke::new(2.0, p().text), egui::StrokeKind::Inside);
     }
-    let inner = rect.shrink2(egui::vec2(9.0, 0.0));
-    let icon_galley = ui.painter().layout_no_wrap(glyph.to_string(), icon_font(14.0), color);
-    let icon_pos = egui::pos2(inner.left() + 8.0 - icon_galley.size().x / 2.0, inner.center().y - icon_galley.mesh_bounds.center().y);
-    ui.painter().galley(icon_pos, icon_galley, color);
+    let inner = rect.shrink2(egui::vec2(8.0, 0.0));
+    let icon_ink = if color == p().text { p().muted } else { color };
+    let icon_galley = ui.painter().layout_no_wrap(glyph.to_string(), icon_font(15.0), icon_ink);
+    let icon_pos = egui::pos2(inner.left() + 7.5 - icon_galley.size().x / 2.0, inner.center().y - icon_galley.mesh_bounds.center().y);
+    ui.painter().galley(icon_pos, icon_galley, icon_ink);
     let mut text_right = inner.right();
     if !shortcut.is_empty() {
-        let key_galley = ui.painter().layout_no_wrap(shortcut.to_string(), mono(11.0), p().faint);
+        let key_galley = ui.painter().layout_no_wrap(shortcut.to_string(), egui::FontId::proportional(12.0), p().faint);
         let key_x = inner.right() - key_galley.size().x;
         let key_y = inner.center().y - key_galley.mesh_bounds.center().y;
         ui.painter().galley(egui::pos2(key_x, key_y), key_galley, p().faint);
@@ -335,12 +371,12 @@ pub(super) fn menu_item(ui: &mut Ui, glyph: &str, label: &str, shortcut: &str, c
     }
     let text_rect = egui::Rect::from_min_max(egui::pos2(inner.left() + 24.0, inner.top()), egui::pos2(text_right.max(inner.left() + 24.0), inner.bottom()));
     let mut text_ui = ui.new_child(egui::UiBuilder::new().max_rect(text_rect).layout(Layout::left_to_right(Align::Center)));
-    text_ui.add(egui::Label::new(RichText::new(label).color(color)).truncate().selectable(false));
+    text_ui.add(egui::Label::new(RichText::new(label).size(13.0).color(color)).truncate().selectable(false));
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 pub(super) fn menu_heading(ui: &mut Ui, text: &str) {
-    Frame::new().inner_margin(Margin { left: 10, right: 10, top: 4, bottom: 0 }).show(ui, |ui| ui.label(tag(text)));
+    Frame::new().inner_margin(Margin { left: 8, right: 8, top: 5, bottom: 4 }).show(ui, |ui| ui.label(RichText::new(text).font(medium(11.5)).color(p().faint)));
 }
 
 pub(super) fn menu_check(ui: &mut Ui, label: &str, on: bool) -> egui::Response {
@@ -348,19 +384,18 @@ pub(super) fn menu_check(ui: &mut Ui, label: &str, on: bool) -> egui::Response {
 }
 
 pub(super) fn submenu_button<'a>(glyph: &'a str, label: &'a str) -> egui::containers::menu::SubMenuButton<'a> {
-    egui::containers::menu::SubMenuButton::from_button(egui::Button::new((ico(glyph).size(14.0), label)).gap(9.0).right_text(ico(icon::CARET_RIGHT).size(12.0)))
+    egui::containers::menu::SubMenuButton::from_button(egui::Button::new((ico(glyph).size(15.0).color(p().muted), label)).gap(9.0).right_text(ico(icon::CARET_RIGHT).size(12.0).color(p().faint)))
 }
 
 pub(super) fn menu_choice(ui: &mut Ui, lead: Option<egui::Atom<'_>>, label: &str, note: &str, on: bool) -> egui::Response {
-    let font = egui::TextStyle::Button.resolve(ui.style());
-    let full = ui.painter().layout_no_wrap(label.to_owned(), font, p().text).size().x;
-    let mut atoms = egui::Atoms::new(egui::AtomExt::atom_shrink(label, true));
+    let full = ui.painter().layout_no_wrap(label.to_owned(), egui::FontId::proportional(13.0), p().text).size().x;
+    let mut atoms = egui::Atoms::new(egui::AtomExt::atom_shrink(RichText::new(label).size(13.0), true));
     let taken = if lead.is_some() { 64.0 } else { 44.0 };
     if let Some(lead) = lead {
         atoms.push_left(lead);
     }
-    let trail = if on { ico(icon::CHECK).color(p().text) } else { RichText::new(note).size(11.5).color(p().faint) };
-    let response = ui.add(egui::Button::new(atoms).right_text(trail).truncate());
+    let trail = if on { ico(icon::CHECK).size(13.0).color(p().text) } else { RichText::new(note).size(12.0).color(p().faint) };
+    let response = ui.add(egui::Button::new(atoms).gap(9.0).right_text(trail).truncate());
     response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, ui.is_enabled(), on, label));
     if full > response.rect.width() - taken { response.on_hover_text(label) } else { response }
 }
@@ -377,9 +412,75 @@ pub(super) fn menu_pick<T: PartialEq>(ui: &mut Ui, value: &mut T, option: T, lab
 pub(super) fn menu_list(ui: &mut Ui) {
     egui::containers::menu::menu_style(ui.style_mut());
     menu_rows(ui);
-    ui.set_width(204.0);
-    ui.spacing_mut().item_spacing.y = 1.0;
-    ui.spacing_mut().icon_spacing = 8.0;
+    ui.set_width(196.0);
+}
+
+pub(super) fn menu_row(ui: &mut Ui, label: &str, on: bool, content: impl FnOnce(&mut Ui)) -> egui::Response {
+    let row = row_of(ui, MENU_ROW, label, false, 0.0, |ui| {
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if on {
+                ui.label(ico(icon::CHECK).size(13.0).color(p().text));
+            }
+            ui.with_layout(Layout::left_to_right(Align::Center), content);
+        });
+    });
+    row.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, row.enabled(), on, label));
+    row
+}
+
+pub(super) fn menu_search(ui: &mut Ui, query: &mut String, hint: &str) -> egui::Response {
+    let field = ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), MENU_ROW), Layout::left_to_right(Align::Center), |ui| {
+        ui.spacing_mut().item_spacing.x = 9.0;
+        ui.add_space(8.0);
+        ui.label(ico(icon::MAGNIFYING_GLASS).size(15.0).color(p().faint));
+        ui.add(egui::TextEdit::singleline(query).frame(Frame::NONE).font(egui::FontId::proportional(13.0)).hint_text(hint).desired_width(f32::INFINITY))
+    });
+    ui.separator();
+    field.inner
+}
+
+pub(super) fn drop_button<'a>(ui: &mut Ui, name: &str, parts: impl egui::IntoAtoms<'a>) -> egui::Response {
+    let mut atoms = egui::Atoms::new(parts);
+    atoms.push_right(ico(icon::CARET_DOWN).size(11.0).color(p().faint));
+    outlined(ui, name, atoms)
+}
+
+pub(super) fn outlined<'a>(ui: &mut Ui, name: &str, parts: impl egui::IntoAtoms<'a>) -> egui::Response {
+    let parts = parts.into_atoms();
+    let said = parts.text().map(|text| text.chars().filter(|c| !matches!(c, '\u{e000}'..='\u{f8ff}')).collect::<String>().trim().to_string()).filter(|said| !said.is_empty() && said != name);
+    let response = ui.scope(|ui| {
+        let style = ui.style_mut();
+        style.spacing.button_padding = egui::vec2(9.0, 4.0);
+        let widgets = &mut style.visuals.widgets;
+        widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
+        for state in [&mut widgets.inactive, &mut widgets.hovered, &mut widgets.active, &mut widgets.open] {
+            state.bg_stroke = Stroke::new(1.0, p().edge());
+        }
+        ui.add(egui::Button::new(parts).gap(7.0).truncate().corner_radius(8).min_size(egui::vec2(30.0, 30.0)))
+    });
+    let response = response.inner;
+    response.widget_info(|| {
+        let mut info = egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, response.enabled(), name);
+        info.current_text_value = said.clone();
+        info
+    });
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+pub(super) fn drop_list<'a, R>(ui: &mut Ui, name: &str, parts: impl egui::IntoAtoms<'a>, rows: impl FnOnce(&mut Ui) -> R) -> egui::InnerResponse<Option<R>> {
+    let side = if ui.layout().prefer_right_to_left() { egui::RectAlign::BOTTOM_END } else { egui::RectAlign::BOTTOM_START };
+    let response = drop_button(ui, name, parts);
+    let shown = egui::Popup::menu(&response).align(side).show(|ui| {
+        menu_list(ui);
+        menu_scroll(ui, rows)
+    });
+    egui::InnerResponse::new(shown.map(|shown| shown.inner), response)
+}
+
+pub(super) fn menu_scroll<R>(ui: &mut Ui, rows: impl FnOnce(&mut Ui) -> R) -> R {
+    let most = 8.0 * MENU_ROW;
+    slim_bar(ui);
+    egui::ScrollArea::vertical().max_height(most).min_scrolled_height(most).auto_shrink([false, true]).show(ui, rows).inner
 }
 
 pub(super) fn slim_bar(ui: &mut Ui) {
@@ -389,14 +490,14 @@ pub(super) fn slim_bar(ui: &mut Ui) {
 }
 
 pub(super) fn menu_switch(ui: &mut Ui, label: &str, on: &mut bool) -> egui::InnerResponse<(bool, egui::Rect)> {
-    let size = egui::vec2(ui.available_width(), 34.0);
+    let size = egui::vec2(ui.available_width(), MENU_ROW);
     let row = ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center), |ui| {
-        ui.add_space(10.0);
+        ui.add_space(8.0);
         let toggled = switch(ui, label, on);
         let at = ui.min_rect();
         let text = ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-            ui.add_space(10.0);
-            ui.add(egui::Label::new(RichText::new(label).color(p().text)).truncate().selectable(false))
+            ui.add_space(8.0);
+            ui.add(egui::Label::new(RichText::new(label).size(13.0).color(p().text)).truncate().selectable(false))
         });
         egui::InnerResponse::new((toggled, at), text.inner)
     });
@@ -879,17 +980,15 @@ fn segments<T: PartialEq + Clone>(ui: &mut Ui, value: &mut T, options: &[(T, &st
         widths.fill((total - 6.0).max(1.0) / columns as f32);
     } else if compact && total > ui.available_width() {
         let mut changed = false;
-        egui::ComboBox::from_id_salt(ui.next_auto_id())
-            .selected_text(options.iter().find(|(v, _)| v == value).map_or("Choose", |(_, label)| *label))
-            .show_ui(ui, |ui| {
-                menu_list(ui);
-                for (v, label) in options {
-                    let why = why_off(v);
-                    let pick = ui.add_enabled_ui(why.is_none(), |ui| menu_pick(ui, value, v.clone(), label));
-                    changed |= pick.inner;
-                    pick.response.on_disabled_hover_text(why.unwrap_or_default());
-                }
-            });
+        let chosen = options.iter().find(|(v, _)| v == value).map_or("Choose", |(_, label)| *label);
+        drop_list(ui, chosen, RichText::new(chosen).color(p().text), |ui| {
+            for (v, label) in options {
+                let why = why_off(v);
+                let pick = ui.add_enabled_ui(why.is_none(), |ui| menu_pick(ui, value, v.clone(), label));
+                changed |= pick.inner;
+                pick.response.on_disabled_hover_text(why.unwrap_or_default());
+            }
+        });
         return changed;
     }
     let rows = options.len().div_ceil(columns);
@@ -1310,7 +1409,7 @@ pub(super) fn area_menu(ui: &mut Ui, id: egui::Id, area: egui::Rect, contents: i
     let response = ui.interact(area, id, Sense::hover());
     let open = (ui.rect_contains_pointer(area) && ui.input(|i| i.pointer.secondary_clicked())).then_some(egui::SetOpenCommand::Bool(true));
     egui::Popup::menu(&response).at_pointer_fixed().open_memory(open).show(|ui| {
-        menu_rows(ui);
+        menu_list(ui);
         contents(ui);
     });
 }
@@ -1377,11 +1476,10 @@ pub(super) fn reported_plan_limits(st: &State, provider: Provider) -> Vec<(Strin
 
 pub(super) fn search_bar(ui: &mut Ui, search_id: egui::Id, query: &mut String, hint: &'static str) {
     let search_focused = ui.memory(|m| m.has_focus(search_id));
-    let border = if search_focused { Stroke::new(1.5, p().text) } else { Stroke::new(1.0, p().line) };
-    let (bar, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 36.0), Sense::hover());
+    let border = if search_focused { Stroke::new(1.5, p().text) } else { Stroke::new(1.0, p().edge()) };
+    let (bar, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 32.0), Sense::hover());
     let bar_resp = ui.interact(bar, search_id.with("bg"), Sense::click());
-    ui.painter().rect_filled(bar, 10, p().tint);
-    ui.painter().rect_stroke(bar, 10, border, egui::StrokeKind::Inside);
+    ui.painter().rect_stroke(bar, 8, border, egui::StrokeKind::Inside);
     let mag_color = if search_focused { p().text } else { p().faint };
     let mag = ui.painter().layout_no_wrap(icon::MAGNIFYING_GLASS.into(), icon_font(14.0), mag_color);
     ui.painter().galley(

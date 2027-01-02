@@ -1,14 +1,21 @@
 use super::details::{counts, name, take};
 use super::*;
+use filters::{Name, Piece};
 use crate::git::RepoState;
-use crate::github::PullInfo;
+use crate::github::{PullInfo, PullList};
 
 const READ_EVERY: Duration = Duration::from_secs(10);
 const HEAD: f32 = 32.0;
 const PULLS_EACH: usize = 50;
 const PULLS_EVERY: Duration = Duration::from_secs(60);
 
-type Pulls = (Vec<(String, PullInfo)>, Vec<(String, String)>);
+#[derive(Default)]
+struct Pulls {
+    rows: Vec<(String, PullInfo)>,
+    failed: Vec<(String, String)>,
+    counts: (usize, usize, i64),
+    more: bool,
+}
 
 #[derive(Default)]
 pub(super) struct Repos {
@@ -22,6 +29,13 @@ pub(super) struct Repos {
     pub(super) pulls_at: Option<Instant>,
     pulls: Option<(String, Pulls)>,
     pulls_job: Option<(String, Job<Pulls>)>,
+    more_pulls: usize,
+}
+
+impl Repos {
+    pub(super) fn pull_counts(&self) -> Option<(usize, usize, i64)> {
+        self.pulls.as_ref().filter(|(_, pulls)| !pulls.rows.is_empty()).map(|(_, pulls)| pulls.counts)
+    }
 }
 
 fn changed_last<'a>(repos: &'a [Project], states: &HashMap<String, RepoState>) -> Option<&'a Project> {
@@ -29,11 +43,11 @@ fn changed_last<'a>(repos: &'a [Project], states: &HashMap<String, RepoState>) -
     repos.iter().rev().max_by_key(|p| at(p))
 }
 
-fn read_pulls(repos: Vec<(String, String, String)>) -> Pulls {
+fn read_pulls(repos: Vec<(String, String, String)>, limit: usize) -> Pulls {
     let read = |(id, name, path): &(String, String, String)| {
-        crate::github::pull_list(path, PULLS_EACH).map(|pulls| pulls.into_iter().map(|p| (id.clone(), p)).collect::<Vec<_>>()).map_err(|why| (name.clone(), why))
+        crate::github::pull_list(path, limit).map(|found| (id.clone(), found)).map_err(|why| (name.clone(), why))
     };
-    let (mut found, mut failed) = (vec![], vec![]);
+    let mut out = Pulls { counts: (0, 0, crate::core::unix_now()), ..Default::default() };
     for few in repos.chunks(4) {
         let results: Vec<_> = std::thread::scope(|s| {
             let jobs: Vec<_> = few.iter().map(|repo| s.spawn(move || read(repo))).collect();
@@ -41,13 +55,17 @@ fn read_pulls(repos: Vec<(String, String, String)>) -> Pulls {
         });
         for result in results {
             match result {
-                Ok(pulls) => found.extend(pulls),
-                Err(why) => failed.push(why),
+                Ok((id, PullList { pulls, open, total, more, .. })) => {
+                    out.rows.extend(pulls.into_iter().map(|p| (id.clone(), p)));
+                    (out.counts.0, out.counts.1) = (out.counts.0 + open, out.counts.1 + total);
+                    out.more |= more;
+                }
+                Err(why) => out.failed.push(why),
             }
         }
     }
-    found.sort_by_key(|(_, p)| std::cmp::Reverse(p.updated));
-    (found, failed)
+    out.rows.sort_by_key(|(_, p)| std::cmp::Reverse(p.updated));
+    out
 }
 
 impl App {
@@ -243,46 +261,32 @@ impl App {
         let repos = self.project_repos();
         let shown = self.git_project_id().filter(|_| !(all && !self.repos.narrowed));
         let shown = repos.iter().find(|p| Some(&p.id) == shown.as_ref()).cloned();
-        let label = shown.as_ref().map_or("All repos", |p| p.name.as_str()).to_string();
-        let width = ui.painter().layout_no_wrap(label.clone(), medium(13.0), p().text).size().x.min(180.0) + if shown.is_some() { 64.0 } else { 40.0 };
-        let width = width.min(ui.available_width());
-        ui.allocate_ui(egui::vec2(width, 30.0), |ui| {
-            ui.painter().rect_filled(ui.max_rect(), 8, p().tint);
-            let button = row_of(ui, 30.0, "Choose a repo", false, 0.0, |ui| {
-                if let Some(repo) = &shown {
-                    self.project_badge(ui, repo, 16.0, Sense::hover());
-                }
-                ui.add(egui::Label::new(RichText::new(&label).font(medium(13.0)).color(p().text)).truncate());
-                ui.label(ico(icon::CARET_DOWN).size(12.0).color(p().faint));
-            });
-            self.hot.insert("repo-picker", button.rect);
-            egui::Popup::menu(&button).width(280.0).show(|ui| {
-                menu_rows(ui);
-                ui.set_width(280.0);
-                ui.spacing_mut().item_spacing.y = 1.0;
-                if all && row_of(ui, 32.0, "All repos", shown.is_none(), 0.0, |ui| name(ui, "All repos")).clicked() {
-                    self.repos.narrowed = false;
-                    ui.close();
-                }
-                egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
-                    for repo in &repos {
-                        let on = shown.as_ref().is_some_and(|p| p.id == repo.id);
-                        let row = row_of(ui, 32.0, &repo.name, on, 0.0, |ui| {
-                            self.project_badge(ui, repo, 16.0, Sense::hover());
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if on {
-                                    ui.label(ico(icon::CHECK).size(13.0).color(p().text));
-                                }
-                                ui.with_layout(Layout::left_to_right(Align::Center), |ui| self.repo_line(ui, repo));
-                            });
-                        });
-                        if row.clicked() {
-                            self.pick_repo(&repo.id);
-                            self.repos.narrowed = true;
-                            ui.close();
-                        }
+        let pieces = match &shown {
+            Some(repo) => vec![Piece::Project(Box::new(repo.clone())), Piece::Words(repo.name.clone())],
+            None => vec![Piece::Icon(icon::STACK, p().muted), Piece::Words("All repos".into())],
+        };
+        let button = self.filter_button(ui, Name { label: "Choose a repo", hint: "Choose a repo", drops: true }, &pieces);
+        self.hot.insert("repo-picker", button.rect);
+        egui::Popup::menu(&button).show(|ui| {
+            menu_list(ui);
+            ui.set_width(264.0);
+            if all && menu_choice(ui, Some(ico(icon::STACK).size(15.0).color(p().muted).into()), "All repos", "", shown.is_none()).clicked() {
+                self.repos.narrowed = false;
+                ui.close();
+            }
+            menu_scroll(ui, |ui| {
+                for repo in &repos {
+                    let on = shown.as_ref().is_some_and(|p| p.id == repo.id);
+                    let row = menu_row(ui, &repo.name, on, |ui| {
+                        self.project_badge(ui, repo, 16.0, Sense::hover());
+                        self.repo_line(ui, repo);
+                    });
+                    if row.clicked() {
+                        self.pick_repo(&repo.id);
+                        self.repos.narrowed = true;
+                        ui.close();
                     }
-                });
+                }
             });
         });
     }
@@ -304,14 +308,18 @@ impl App {
         });
         ui.add_space(4.0);
         let kept = self.repos.pulls.take_if(|(owner, _)| *owner == main);
+        if kept.is_none() && self.repos.pulls_job.is_none() {
+            self.repos.more_pulls = 0;
+        }
         let due = self.repos.pulls_at.is_none_or(|at| at.elapsed() >= PULLS_EVERY);
         ui.ctx().request_repaint_after(PULLS_EVERY);
         if (kept.is_none() || refresh || due) && self.repos.pulls_job.is_none() {
             self.repos.pulls_at = Some(Instant::now());
+            let limit = PULLS_EACH + self.repos.more_pulls;
             let asked = repos.iter().map(|p| (p.id.clone(), p.name.clone(), p.path.clone())).collect();
-            self.repos.pulls_job = Some((main, spawn_job(ui.ctx(), move || read_pulls(asked))));
+            self.repos.pulls_job = Some((main, spawn_job(ui.ctx(), move || read_pulls(asked, limit))));
         }
-        let Some((_, (pulls, failed))) = &kept else {
+        let Some((_, Pulls { rows: pulls, failed, more, .. })) = &kept else {
             pr_helper::pull_rows_loading(ui, Skeleton::new(ui, ui.id().with("all-pulls")), &[0.76, 0.64, 0.82]);
             return None;
         };
@@ -328,7 +336,7 @@ impl App {
             return None;
         }
         let (open, closed): (Vec<_>, Vec<_>) = pulls.iter().partition(|(_, pull)| pull.pr.state == "OPEN");
-        for (title, rows, none) in [("Open", open, "No open pull requests."), ("Recently closed", closed.into_iter().take(8).collect(), "None recently.")] {
+        for (title, rows, none) in [("Open", open, "No open pull requests."), ("Merged and closed", closed, "None yet.")] {
             activity::row_heading(ui, title);
             if rows.is_empty() {
                 activity::row_note(ui, RichText::new(none));
@@ -339,6 +347,10 @@ impl App {
                     picked = Some((id.clone(), pull.pr.url.clone()));
                 }
             }
+        }
+        if *more && pr_helper::more_pulls(ui) && self.repos.pulls_job.is_none() {
+            self.repos.more_pulls += pr_helper::MORE_PULLS;
+            self.repos.pulls_at = None;
         }
         self.repos.pulls = kept;
         picked

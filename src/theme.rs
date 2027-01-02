@@ -3,6 +3,7 @@
 
 use eframe::egui::{self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Shadow, Stroke, TextStyle};
 use eframe::egui::epaint::text::VariationCoords;
+use egui_phosphor::regular as icon;
 use std::sync::{Arc, LazyLock};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 
@@ -340,6 +341,10 @@ impl Palette {
         Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), if self.dark { 33 } else { 27 })
     }
 
+    pub fn edge(&self) -> Color32 {
+        self.line.lerp_to_gamma(self.text, 0.06)
+    }
+
     pub fn selected(&self) -> Color32 {
         if self.dark { self.tint.lerp_to_gamma(self.text, 0.13) } else { self.raised }
     }
@@ -394,15 +399,19 @@ pub fn card(fill: Color32) -> egui::Frame {
     egui::Frame::new().fill(fill).corner_radius(14).inner_margin(egui::Margin::symmetric(16, 12))
 }
 
-/// Menu rows: min height 34, padding 10, radius 8. egui resets menu padding, so call this inside the menu.
+pub const MENU_ROW: f32 = 28.0;
+
+/// Menu rows: height 28, padding 8, radius 6. egui resets menu padding, so call this inside the menu.
 pub fn menu_rows(ui: &mut egui::Ui) {
     let s = ui.style_mut();
-    s.spacing.button_padding = egui::vec2(10.0, 6.0);
-    s.spacing.interact_size.y = 34.0;
+    s.spacing.button_padding = egui::vec2(8.0, 4.0);
+    s.spacing.interact_size.y = MENU_ROW;
+    s.spacing.item_spacing.y = 0.0;
+    s.spacing.icon_spacing = 9.0;
     s.spacing.scroll.bar_width = 6.0;
     s.spacing.scroll.interact_handle_opacity = 0.6;
     for w in [&mut s.visuals.widgets.inactive, &mut s.visuals.widgets.hovered, &mut s.visuals.widgets.active, &mut s.visuals.widgets.open] {
-        w.corner_radius = CornerRadius::same(8);
+        w.corner_radius = CornerRadius::same(6);
     }
 }
 
@@ -541,6 +550,43 @@ pub fn tracker_logo(source: crate::trackers::Source, size: f32) -> egui::Image<'
     img.fit_to_exact_size(egui::vec2(size, size)).alt_text(source.name())
 }
 
+const TOOL_LOGOS: [(&str, egui::ImageSource<'static>, bool); 9] = [
+    ("linear", egui::include_image!("../assets/linear.svg"), true),
+    ("atlassian", egui::include_image!("../assets/jira.svg"), false),
+    ("figma", egui::include_image!("../assets/tools/figma.svg"), false),
+    ("sentry", egui::include_image!("../assets/tools/sentry.svg"), true),
+    ("notion", egui::include_image!("../assets/tools/notion.svg"), true),
+    ("context7", egui::include_image!("../assets/tools/context7.svg"), false),
+    ("supabase", egui::include_image!("../assets/tools/supabase.svg"), false),
+    ("postgres", egui::include_image!("../assets/tools/postgresql.svg"), false),
+    ("googledrive", egui::include_image!("../assets/tools/googledrive.svg"), false),
+];
+
+const TOOL_GLYPHS: [(&str, &str); 9] = [
+    ("github", icon::GITHUB_LOGO),
+    ("gitlab", icon::GITLAB_LOGO_SIMPLE),
+    ("slack", icon::SLACK_LOGO),
+    ("stripe", icon::STRIPE_LOGO),
+    ("discord", icon::DISCORD_LOGO),
+    ("telegram", icon::TELEGRAM_LOGO),
+    ("gmail", icon::ENVELOPE_SIMPLE),
+    ("browser", icon::BROWSER),
+    ("playwright", icon::BROWSER),
+];
+
+pub fn tool_logo(ui: &mut egui::Ui, name: &str, at: &str, size: f32) -> egui::Response {
+    let known: String = format!("{name} {at}").chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_lowercase();
+    if let Some((_, image, tinted)) = TOOL_LOGOS.iter().find(|(word, ..)| known.contains(word)) {
+        let image = egui::Image::new(image.clone()).fit_to_exact_size(egui::Vec2::splat(size));
+        return ui.add(if *tinted { image.tint(p().text) } else { image });
+    }
+    let plain = if at.starts_with("http") { icon::GLOBE } else { icon::TERMINAL_WINDOW };
+    let (glyph, ink) = TOOL_GLYPHS.iter().find(|(word, _)| known.contains(word)).map_or((plain, p().muted), |(_, glyph)| (*glyph, p().text));
+    let (rect, response) = ui.allocate_exact_size(egui::Vec2::splat(size), egui::Sense::hover());
+    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, glyph, icon_font(size), ink);
+    response
+}
+
 pub fn icon_font(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("icons".into()))
 }
@@ -588,6 +634,9 @@ fn line_metrics(font: &mut [u8], fields: &[(usize, i16)]) {
         }
     }
 }
+
+pub const PULL_CLOSED: &str = "\u{f8a1}";
+pub const PULL_DRAFT: &str = "\u{f8a2}";
 
 pub const INTER: [&[u8]; 2] = [include_bytes!("../assets/fonts/Inter-Regular.ttf"), include_bytes!("../assets/fonts/Inter-Medium.ttf")];
 
@@ -716,6 +765,7 @@ fn apply(ctx: &egui::Context, light: bool) {
         s.spacing.item_spacing = egui::vec2(8.0, 8.0);
         s.spacing.button_padding = egui::vec2(10.0, 4.0);
         s.spacing.interact_size.y = 28.0;
+        s.spacing.menu_margin = egui::Margin::same(5);
         s.animation_time = BASE;
         // A selectable label senses clicks for text selection and sits above the row it is drawn in,
         // so clicking a row's text did nothing. The transcript turns selection back on for itself.
@@ -724,14 +774,14 @@ fn apply(ctx: &egui::Context, light: bool) {
         *v = if light { egui::Visuals::light() } else { egui::Visuals::dark() };
         v.interact_cursor = Some(egui::CursorIcon::PointingHand);
         v.panel_fill = c.page;
-        v.window_fill = c.raised;
+        v.window_fill = c.page;
         v.extreme_bg_color = c.ground;
         v.code_bg_color = c.code_bg;
         v.faint_bg_color = c.tint;
         v.hyperlink_color = c.link;
         v.selection.bg_fill = c.soft();
         v.selection.stroke = Stroke::new(1.0, c.text);
-        v.window_stroke = Stroke::NONE;
+        v.window_stroke = Stroke::new(1.0, c.edge());
         v.window_shadow = pop();
         v.popup_shadow = pop();
         v.window_corner_radius = CornerRadius::same(14);

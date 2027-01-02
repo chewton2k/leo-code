@@ -498,7 +498,7 @@ fn parse_peer(v: &Value) -> Option<Peer> {
 fn parse_check(v: &Value) -> Option<Row> {
     let mut row = serde_json::from_value::<Row>(v.clone()).ok().filter(|row| !row.title.is_empty())?;
     (row.title, row.note) = (clean_line(&row.title, 400), clean_line(&row.note, 400));
-    (row.act, row.again) = (None, false);
+    (row.act, row.links) = (None, vec![]);
     row.lines.truncate(8);
     for line in &mut row.lines {
         for text in [&mut line.name, &mut line.code, &mut line.note, &mut line.side] {
@@ -1551,7 +1551,7 @@ impl App {
                                 == Some(&RemoteTarget::NewThread { mac_id: snap.mac.id.clone(), project_id: proj.id.clone() });
                             let mut plus_clicked = false;
                             let mut plus_rect = None;
-                            let prow = sidebar::header_bar(ui, |ui| row_of(ui, self.remote_project_height(), &proj.name, new_selected, 0.0, |ui| {
+                            let prow = row_of(ui, self.remote_project_height(), &proj.name, new_selected, 0.0, |ui| {
                                 ui.spacing_mut().interact_size.y = 20.0;
                                 ui.spacing_mut().item_spacing.x = 4.0;
                                 remote_project_icon(ui, proj, 18.0);
@@ -1575,7 +1575,7 @@ impl App {
                                 }
                                 let (space, _) = ui.allocate_exact_size(egui::vec2(20.0, 24.0), Sense::hover());
                                 disclosure_caret(ui, space, p_openness, p().faint, 12.0);
-                            }));
+                            });
                             if let Some(rect) = plus_rect {
                                 self.hot.insert("remote-new", rect);
                             }
@@ -1594,9 +1594,11 @@ impl App {
                                 self.remote_ui.collapsed_projects.insert(pkey);
                             }
                             if !p_collapsed {
-                                for t in proj_threads {
-                                    self.remote_thread_row(ui, &snap.mac, t, offline);
-                                }
+                                sidebar::hanging(ui, |ui| {
+                                    for t in proj_threads {
+                                        self.remote_thread_row(ui, &snap.mac, t, offline);
+                                    }
+                                });
                             }
                         }
                     }
@@ -2077,7 +2079,7 @@ impl App {
             ui.ctx().request_discard("remote footer height changed");
         }
         let salt = ("remote-transcript", mac_id, thread_id);
-        thread::transcript_area(ui, salt, true, |ui| {
+        thread::page_scroll(ui, salt, true, |ui| {
             column_beside(ui, covered, |ui| {
                 ui.add_space(24.0);
                 match &transcript {

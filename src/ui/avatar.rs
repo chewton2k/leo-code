@@ -22,6 +22,15 @@ const FILES: &[&str] = &[
     "favicon.ico",
     "icon.svg",
     "icon.png",
+    "public/logo.svg",
+    "public/logo.png",
+    "assets/logo.svg",
+    "assets/logo.png",
+    "logo.svg",
+    "logo.png",
+    "app/apple-icon.png",
+    "src/app/apple-icon.png",
+    "public/apple-touch-icon.png",
 ];
 const MAX_BYTES: u64 = 1024 * 1024;
 
@@ -33,7 +42,22 @@ pub(super) enum ProjectIcon {
 
 pub(crate) fn find(root: &Path) -> Option<egui::ColorImage> {
     let real_root = std::fs::canonicalize(root).ok()?;
-    FILES.iter().find_map(|name| load(&real_root, &real_root.join(name)))
+    crate::git::published_file(real_root.to_str()?, FILES, MAX_BYTES)
+        .and_then(|(name, bytes)| picture(&name, bytes))
+        .or_else(|| FILES.iter().find_map(|name| load(&real_root, &real_root.join(name))))
+        .map(trimmed)
+}
+
+fn trimmed(icon: egui::ColorImage) -> egui::ColorImage {
+    let [width, height] = icon.size;
+    let inked = |x: usize, y: usize| icon.pixels[y * width + x].a() > 40;
+    let columns: Vec<usize> = (0..width).filter(|&x| (0..height).any(|y| inked(x, y))).collect();
+    let rows: Vec<usize> = (0..height).filter(|&y| (0..width).any(|x| inked(x, y))).collect();
+    let (Some(&left), Some(&right), Some(&top), Some(&bottom)) = (columns.first(), columns.last(), rows.first(), rows.last()) else {
+        return icon;
+    };
+    let pixels = (top..=bottom).flat_map(|y| icon.pixels[y * width + left..=y * width + right].iter().copied()).collect();
+    egui::ColorImage::new([right - left + 1, bottom - top + 1], pixels)
 }
 
 fn load(root: &Path, path: &Path) -> Option<egui::ColorImage> {
@@ -45,11 +69,11 @@ fn load(root: &Path, path: &Path) -> Option<egui::ColorImage> {
     if !meta.is_file() || meta.len() > MAX_BYTES {
         return None;
     }
-    let bytes = std::fs::read(&real).ok()?;
-    if real.extension().is_some_and(|extension| extension == "svg") {
-        return vector(&bytes);
-    }
-    raster(bytes)
+    picture(real.to_str()?, std::fs::read(&real).ok()?)
+}
+
+fn picture(name: &str, bytes: Vec<u8>) -> Option<egui::ColorImage> {
+    if name.ends_with(".svg") { vector(&bytes) } else { raster(bytes) }
 }
 
 fn raster(bytes: Vec<u8>) -> Option<egui::ColorImage> {
@@ -405,6 +429,18 @@ mod tests {
         std::fs::create_dir_all(dir.0.join("assets")).unwrap();
         image::RgbaImage::from_pixel(256, 128, image::Rgba([1, 2, 3, 255])).save(dir.0.join("assets/icon.png")).unwrap();
         assert_eq!(find(&dir.0).map(|pixels| pixels.size), Some([64, 32]));
+        let mut padded = image::RgbaImage::new(64, 64);
+        (8..56).for_each(|x| (8..56).for_each(|y| padded.put_pixel(x, y, image::Rgba([9, 9, 9, 255]))));
+        padded.save(dir.0.join("assets/icon.png")).unwrap();
+        assert_eq!(find(&dir.0).map(|pixels| pixels.size), Some([48, 48]));
+        let git = |args: &[&str]| assert!(std::process::Command::new("git").args(["-c", "user.name=t", "-c", "user.email=t@t"]).args(args).current_dir(&dir.0).output().unwrap().status.success(), "{args:?}");
+        git(&["init", "-q"]);
+        git(&["add", "assets/icon.png"]);
+        git(&["commit", "-qm", "logo"]);
+        git(&["update-ref", "refs/remotes/origin/HEAD", "HEAD"]);
+        std::fs::write(dir.0.join("icon.svg"), r#"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4"><rect width="4" height="4"/></svg>"#).unwrap();
+        std::fs::remove_file(dir.0.join("assets/icon.png")).unwrap();
+        assert_eq!(find(&dir.0).map(|pixels| pixels.size), Some([48, 48]));
     }
 
     #[test]

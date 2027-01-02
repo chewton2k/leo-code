@@ -606,7 +606,7 @@ impl Sketch {
             .margin(Margin::ZERO)
             .char_limit(LONGEST)
             .desired_width(f32::INFINITY);
-        let resp = ui.put(spot, edit);
+        let resp = ui.new_child(egui::UiBuilder::new().max_rect(spot)).put(spot, edit);
         if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
             self.place(ui.ctx());
         } else if !quiet && ui.memory(|m| m.focused().is_none()) {
@@ -722,7 +722,7 @@ impl App {
                     if cfg!(target_os = "macos") {
                         ui.add_space(72.0);
                     }
-                    let name = sheet.path.file_name().unwrap_or(sheet.path.as_os_str()).to_string_lossy();
+                    let name = composer::picture_name(&sheet.path);
                     let count = if sketch.sheets.len() > 1 { format!("{} of {} · ", sketch.at + 1, sketch.sheets.len()) } else { String::new() };
                     ui.add(egui::Label::new(RichText::new(format!("{count}{name}")).color(p().muted)).truncate());
                 });
@@ -757,7 +757,7 @@ impl App {
             let work: Vec<(PathBuf, Marks)> = sketch.sheets.iter().filter(|sheet| !sheet.marks.is_empty()).map(|sheet| (sheet.path.clone(), sheet.marks.clone())).collect();
             if work.is_empty() {
                 if sketch.goal == Goal::Page {
-                    composer::add_image(&sketch.owner, sketch.sheets[0].path.clone());
+                    composer::paste_file(sketch.owner.clone(), sketch.sheets[0].path.clone());
                 }
                 return true;
             }
@@ -802,8 +802,11 @@ impl App {
 
     fn put_back(&mut self, sketch: &Sketch, made: Vec<(PathBuf, PathBuf)>) {
         for (old, new) in made {
+            for full in self.pastes.values_mut().chain(self.side_pastes.values_mut()).filter(|full| Path::new(full) == old) {
+                *full = new.to_string_lossy().into_owned();
+            }
             if sketch.goal != Goal::Replace {
-                composer::add_image(&sketch.owner, new);
+                composer::paste_file(sketch.owner.clone(), new);
                 continue;
             }
             let mut images = composer::images();
@@ -944,6 +947,23 @@ mod tests {
 
         fn queue(&self) -> Vec<String> {
             self.app.core.lock().thread(&self.thread).unwrap().queue.clone()
+        }
+    }
+
+    #[test]
+    fn clicking_to_type_leaves_the_picture_where_it_was() {
+        let mut desk = Desk::new(1);
+        desk.open(0);
+        let before = desk.app.hot["draw-canvas"];
+        desk.click("draw-text");
+        for spot in [vec2(0.5, 0.05), vec2(0.3, 0.9)] {
+            desk.go(before.min + before.size() * spot);
+            desk.button(true);
+            desk.button(false);
+            desk.frame(vec![]);
+            desk.frame(vec![]);
+            assert!(desk.app.sketch.as_ref().unwrap().typed.is_some());
+            assert_eq!(desk.app.hot["draw-canvas"], before);
         }
     }
 

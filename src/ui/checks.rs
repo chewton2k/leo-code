@@ -1,5 +1,6 @@
 use super::*;
 use crate::core::checks::{Act, Line, Mark, Row};
+use crate::state::Look;
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Tone {
@@ -163,7 +164,7 @@ pub(super) enum Press {
     Row,
     Output(usize),
     Act(Act),
-    Again,
+    Look(Look),
     Review,
 }
 
@@ -260,14 +261,10 @@ pub(super) fn show(ui: &mut Ui, id: egui::Id, row: &Row, open: bool, shown: impl
                     let (caret, _) = ui.allocate_exact_size(egui::vec2(14.0, 18.0), Sense::hover());
                     disclosure_caret(ui, caret, openness, p().faint, 13.0);
                 }
-                if let Some(act) = row.act {
-                    let label = match act {
-                        Act::Cancel => "Cancel",
-                        Act::Fix => "Try again",
-                    };
-                    if ui.add(secondary_button(label)).clicked() {
-                        pressed = Some(Press::Act(act));
-                    }
+                if let Some(act) = row.act
+                    && ui.add(secondary_button(&row.label)).clicked()
+                {
+                    pressed = Some(Press::Act(act));
                 }
             },
             |ui| {
@@ -298,11 +295,14 @@ pub(super) fn show(ui: &mut Ui, id: egui::Id, row: &Row, open: bool, shown: impl
                         ui.add_space(6.0);
                     }
                 }
-                if row.again {
+                if !row.links.is_empty() {
                     ui.add_space(4.0);
                     ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-                        if link(ui, "Run again") {
-                            pressed = Some(Press::Again);
+                        ui.spacing_mut().item_spacing.x = 16.0;
+                        for &look in row.links.iter().rev() {
+                            if link(ui, look.label()) {
+                                pressed = Some(Press::Look(look));
+                            }
                         }
                     });
                 }
@@ -334,15 +334,17 @@ impl App {
     pub(super) fn check_card(&mut self, ui: &mut Ui, t: &Thread, item: &Item) {
         let mut row = crate::core::checks::row(t, item, self.core.checking(&item.id));
         if self.in_side_chat {
-            (row.act, row.again) = (None, false);
+            (row.act, row.links) = (None, vec![]);
         }
         match self.check_row(ui, "check", &item.id, &row) {
             Some(Press::Act(Act::Cancel)) => self.core.cancel_check(&t.id),
             Some(Press::Act(Act::Fix)) => {
                 self.core.fix_check(&t.id, &item.id);
             }
-            Some(Press::Again) => {
-                self.core.rerun_check(&t.id, &item.id);
+            Some(Press::Look(look)) => {
+                if !self.core.rerun_check(&t.id, &item.id, look) {
+                    self.toast_as(super::toast::Tone::Warn, if look == Look::Again { "That check can't run right now" } else { "No other agent is free to review. Check Settings > Agents" });
+                }
             }
             Some(Press::Review) => {
                 if let Some(review) = crate::core::checks::review_of(&t.items, &item.id) {
@@ -353,32 +355,25 @@ impl App {
         }
     }
 
-    pub(super) fn changed_card(&mut self, ui: &mut Ui, t: &Thread) {
-        let Some(changed) = t.harness.changed.filter(|c| c.turn == t.turn && !t.busy() && !self.in_side_chat) else { return };
-        card(p().raised).shadow(lift()).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.set_min_height(28.0);
-                ui.spacing_mut().item_spacing.x = 8.0;
-                ui.label(ico(icon::GIT_DIFF).color(p().muted));
-                let files = if changed.files == 1 { "1 file changed".into() } else { format!("{} files changed", changed.files) };
-                ui.label(RichText::new(files).font(medium(13.5)).color(p().text));
-                if changed.added + changed.removed > 0 {
-                    ui.label(RichText::new(format!("+{}", changed.added)).font(mono(12.0)).color(p().added()));
-                    ui.label(RichText::new(format!("−{}", changed.removed)).font(mono(12.0)).color(p().removed()));
-                }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let review = ui.add(secondary_button("Review"));
-                    self.hot.insert("turn-review", review.rect);
-                    if review.clicked() {
-                        self.editor.tab = super::changes::RightTab::Changes;
-                        self.show_changes = true;
-                    }
-                });
-            });
-        });
+    pub(super) fn opened_pull_row(&mut self, ui: &mut Ui, item: &Item, url: &str) {
+        let (opened, title) = item.text.split_once(" · ").unwrap_or((item.text.as_str(), ""));
+        let mut open = false;
+        ui.spacing_mut().item_spacing.y = 0.0;
+        hairline(ui);
+        flat_row(
+            ui,
+            |ui| open = !self.in_side_chat && link(ui, "Open"),
+            |ui| {
+                row_mark(ui, icon::GIT_PULL_REQUEST, p().good);
+                ui.add(egui::Label::new(RichText::new(opened).color(p().text)).selectable(false));
+                ui.add(egui::Label::new(RichText::new(title).size(13.0).color(p().muted)).truncate().selectable(false));
+            },
+        );
+        hairline(ui);
+        if open {
+            self.open_pull(url.to_string());
+        }
     }
-
 }
 
 #[cfg(test)]

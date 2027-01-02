@@ -3023,8 +3023,10 @@ button.work-act {
 }
 
 .work-again {
-  display: block;
-  margin-left: auto;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 0 16px;
 }
 
 @media (prefers-reduced-motion: reduce) {

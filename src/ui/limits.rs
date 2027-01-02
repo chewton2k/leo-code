@@ -255,20 +255,20 @@ impl App {
                 ui.add_space(6.0);
                 ui.label(RichText::new("Usage").font(medium(14.0)).color(p().faint));
                 ui.label(RichText::new("/").color(p().line));
-                ui.scope(|ui| {
-                    let widgets = &mut ui.visuals_mut().widgets;
-                    widgets.inactive.weak_bg_fill = egui::Color32::TRANSPARENT;
-                    widgets.inactive.bg_stroke = Stroke::NONE;
-                    let only = self.spend.only.map_or("All providers", plan_name);
-                    egui::ComboBox::from_id_salt("usage-provider").selected_text(RichText::new(only).font(medium(14.0)).color(p().text)).show_ui(ui, |ui| {
-                        menu_list(ui);
-                        menu_pick(ui, &mut self.spend.only, None, "All providers");
-                        for provider in Provider::ALL {
-                            if menu_choice(ui, Some(provider_logo(provider, 14.0).into()), plan_name(provider), "", self.spend.only == Some(provider)).clicked() {
-                                self.spend.only = Some(provider);
-                            }
+                let only = self.spend.only.map_or("All providers", plan_name);
+                let mut parts = egui::Atoms::new(RichText::new(only).color(p().text));
+                if let Some(provider) = self.spend.only {
+                    parts.push_left(provider_logo(provider, 15.0));
+                }
+                drop_list(ui, &format!("Provider: {only}"), parts, |ui| {
+                    if menu_choice(ui, Some(ico(icon::STACK).size(15.0).color(p().muted).into()), "All providers", "", self.spend.only.is_none()).clicked() {
+                        self.spend.only = None;
+                    }
+                    for provider in Provider::ALL {
+                        if menu_choice(ui, Some(provider_logo(provider, 15.0).into()), plan_name(provider), "", self.spend.only == Some(provider)).clicked() {
+                            self.spend.only = Some(provider);
                         }
-                    });
+                    }
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     close = toggle_button(ui, icon::X, "Close Usage", "", false).clicked();

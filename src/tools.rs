@@ -22,6 +22,7 @@ const CALL_LIMIT: u64 = 600;
 const CAP: usize = 8 << 20;
 const SETTINGS_CAP: usize = 16 << 20;
 const PAGES: u64 = 20;
+const ACTION_NAME: usize = 128;
 const SHELL: &str = "/bin/sh";
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -34,6 +35,17 @@ pub struct Tool {
     pub secret_name: String,
     pub on: bool,
     pub found: Option<u32>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub actions: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Own {
+    pub name: String,
+    pub at: String,
+    pub runs: bool,
+    pub secret_name: String,
+    pub by: Vec<Provider>,
 }
 
 #[derive(Clone, Default)]
@@ -78,7 +90,7 @@ pub fn given(core: &Core, thread: &str) -> Vec<Tool> {
         if !asked || crate::core::from_fork(&st, thread) || crate::core::leads(&st, thread).any(closed) {
             return vec![];
         }
-        st.settings.tools.iter().filter(|t| t.on).map(|t| Tool { found: None, ..t.clone() }).collect()
+        st.settings.tools.iter().filter(|t| t.on).map(|t| Tool { found: None, actions: vec![], ..t.clone() }).collect()
     };
     if tools.is_empty() || core.runs_foreign_code(thread) { vec![] } else { tools }
 }
@@ -207,9 +219,9 @@ pub fn save(core: &Core, draft: &Draft, old: Option<&Tool>, anyway: bool, stop: 
         typed => Some(typed.to_string()),
     };
     let on = old.is_none_or(|tool| tool.on);
-    let mut tool = Tool { id: uuid::Uuid::new_v4().to_string(), name: draft.name.trim().into(), url, command, secret_name, on, found: None };
+    let mut tool = Tool { id: uuid::Uuid::new_v4().to_string(), name: draft.name.trim().into(), url, command, secret_name, on, found: None, actions: vec![] };
     if !anyway {
-        tool.found = Some(count(core, &Ready::new(&tool, secret.clone()), stop)?);
+        tool.learned(ask_actions(core, &Ready::new(&tool, secret.clone()), stop)?);
     }
     if stop.load(Ordering::SeqCst) {
         return Err(silent());
@@ -253,25 +265,42 @@ pub fn change(core: &Core, change: impl FnOnce(&mut Vec<Tool>)) {
     });
 }
 
-fn count(core: &Core, tool: &Ready, stop: &AtomicBool) -> Result<u32, Fault> {
-    if tool.url.is_empty() { count_command(core, tool, stop) } else { count_web(tool, stop) }
+fn ask_actions(core: &Core, tool: &Ready, stop: &AtomicBool) -> Result<Vec<String>, Fault> {
+    if tool.url.is_empty() { command_actions(core, tool, stop) } else { web_actions(tool, stop) }
 }
 
-fn tally(mut ask: impl FnMut(Value) -> Result<Value, Fault>) -> Result<u32, Fault> {
+impl Tool {
+    fn learned(&mut self, actions: Vec<String>) {
+        self.found = Some(actions.len() as u32);
+        self.actions = actions.into_iter().filter(|name| !name.is_empty() && name.len() <= ACTION_NAME && !name.contains(char::is_control)).collect();
+    }
+}
+
+pub fn learn_actions(core: &Core) {
+    let unknown: Vec<Tool> = core.lock().settings.tools.iter().filter(|t| t.on && t.actions.is_empty()).cloned().collect();
+    for tool in unknown {
+        let Some(ready) = ready(std::slice::from_ref(&tool), &[]).pop() else { continue };
+        if let Ok(actions) = ask_actions(core, &ready, &AtomicBool::new(false)) {
+            change(core, |tools| tools.iter_mut().filter(|t| t.id == tool.id).for_each(|t| t.learned(actions.clone())));
+        }
+    }
+}
+
+fn tally(mut ask: impl FnMut(Value) -> Result<Value, Fault>) -> Result<Vec<String>, Fault> {
     ask(json!({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {
         "protocolVersion": VERSION, "capabilities": {}, "clientInfo": {"name": "leo", "version": env!("CARGO_PKG_VERSION")},
     }}))?;
     ask(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))?;
-    let (mut found, mut params) = (0, json!({}));
+    let (mut found, mut params) = (vec![], json!({}));
     for page in 1..=PAGES {
         let reply = ask(json!({"jsonrpc": "2.0", "id": page, "method": "tools/list", "params": params}))?;
-        found += reply["tools"].as_array().map_or(0, Vec::len);
+        found.extend(reply["tools"].as_array().into_iter().flatten().map(|tool| tool["name"].as_str().unwrap_or_default().to_string()));
         match reply["nextCursor"].as_str() {
             Some(next) => params = json!({"cursor": next}),
             None => break,
         }
     }
-    Ok(found as u32)
+    Ok(found)
 }
 
 fn answer(text: &str, id: &Value) -> Option<Value> {
@@ -288,7 +317,7 @@ fn result(reply: Value) -> Result<Value, Fault> {
     reply.get("result").cloned().ok_or_else(silent)
 }
 
-fn count_web(tool: &Ready, stop: &AtomicBool) -> Result<u32, Fault> {
+fn web_actions(tool: &Ready, stop: &AtomicBool) -> Result<Vec<String>, Fault> {
     let (mut session, mut version) = (String::new(), String::new());
     tally(|message| {
         if stop.load(Ordering::SeqCst) {
@@ -326,7 +355,7 @@ fn count_web(tool: &Ready, stop: &AtomicBool) -> Result<u32, Fault> {
     })
 }
 
-fn count_command(core: &Core, tool: &Ready, stop: &AtomicBool) -> Result<u32, Fault> {
+fn command_actions(core: &Core, tool: &Ready, stop: &AtomicBool) -> Result<Vec<String>, Fault> {
     let envs: Vec<(&str, String)> = tool.secret.iter().map(|(name, value)| (name.as_str(), value.clone())).collect();
     let args = ["-c".to_string(), tool.command.clone()];
     let (mut child, _) = crate::core::spawn(core, SHELL, &args, &home().to_string_lossy(), &envs).map_err(|why| hard(&why))?;
@@ -385,59 +414,172 @@ fn parsed(path: &Path) -> Value {
         .unwrap_or_default()
 }
 
-fn servers(config: &Value) -> Vec<String> {
-    config["mcpServers"].as_object().into_iter().flat_map(|found| found.keys().cloned()).collect()
+type Found = (String, Value);
+
+fn servers(config: &Value) -> Vec<Found> {
+    config["mcpServers"].as_object().into_iter().flatten().map(|(name, at)| (name.clone(), at.clone())).collect()
 }
 
-fn claude_names(config: &Value, cwd: Option<&Path>) -> Vec<String> {
+fn names(found: Vec<Found>) -> Vec<String> {
+    found.into_iter().map(|(name, _)| name).collect()
+}
+
+fn claude_servers(config: &Value, cwd: Option<&Path>) -> Vec<Found> {
     let here = |path: &str| cwd.is_none_or(|cwd| cwd.starts_with(path));
     let projects = config["projects"].as_object().into_iter().flatten().filter(|(path, _)| here(path));
-    let mut names = servers(config);
-    names.extend(projects.flat_map(|(_, project)| servers(project)));
-    names.extend(cwd.into_iter().flat_map(Path::ancestors).flat_map(|dir| servers(&parsed(&dir.join(".mcp.json")))));
-    names
+    let mut found = servers(config);
+    found.extend(projects.flat_map(|(_, project)| servers(project)));
+    found.extend(cwd.into_iter().flat_map(Path::ancestors).flat_map(|dir| servers(&parsed(&dir.join(".mcp.json")))));
+    found
+}
+
+fn claude_found(cwd: Option<&Path>) -> Vec<Found> {
+    let cwd = cwd.map(|dir| dir.canonicalize().unwrap_or_else(|_| dir.into()));
+    claude_servers(&parsed(&folder("CLAUDE_CONFIG_DIR", "").join(".claude.json")), cwd.as_deref())
 }
 
 pub fn claude_own(cwd: Option<&Path>) -> Vec<String> {
-    let cwd = cwd.map(|dir| dir.canonicalize().unwrap_or_else(|_| dir.into()));
-    claude_names(&parsed(&folder("CLAUDE_CONFIG_DIR", "").join(".claude.json")), cwd.as_deref())
+    names(claude_found(cwd))
 }
 
-pub fn agy_own() -> Vec<String> {
+fn agy_found() -> Vec<Found> {
     servers(&parsed(&home().join(".gemini/config/mcp_config.json")))
 }
 
-fn codex_names(config: &str) -> Vec<String> {
-    let table = |line: &str| {
-        let rest = line.trim().strip_prefix("[mcp_servers.")?;
-        let name = match rest.chars().next()? {
-            quote @ ('"' | '\'') => rest[1..].split(quote).next()?,
-            _ => rest.split(['.', ']']).next()?.trim(),
-        };
-        (!name.is_empty()).then(|| name.to_string())
-    };
-    config.lines().filter_map(table).collect()
+pub fn agy_own() -> Vec<String> {
+    names(agy_found())
 }
 
-fn grouped(found: [(Provider, Vec<String>); 4]) -> Vec<(String, Vec<Provider>)> {
-    let mut all: BTreeMap<String, (String, Vec<Provider>)> = BTreeMap::new();
-    for (provider, names) in found {
-        for name in names {
-            let (_, having) = all.entry(name.to_lowercase()).or_insert((name, vec![]));
-            if !having.contains(&provider) {
-                having.push(provider);
+fn codex_servers(config: &str) -> Vec<Found> {
+    let table = |line: &str| {
+        let rest = line.trim().strip_prefix("[mcp_servers.")?;
+        let (name, after) = match rest.chars().next()? {
+            quote @ ('"' | '\'') => rest[1..].split_once(quote)?,
+            _ => rest.split_at(rest.find(['.', ']'])?),
+        };
+        (!name.trim().is_empty()).then(|| (name.trim().to_string(), after.starts_with(']')))
+    };
+    let (mut found, mut inside): (Vec<Found>, bool) = (vec![], false);
+    for line in config.lines() {
+        if let Some((name, top)) = table(line) {
+            inside = top;
+            if !found.iter().any(|(known, _)| *known == name) {
+                found.push((name, json!({})));
+            }
+        } else if line.trim_start().starts_with('[') {
+            inside = false;
+        } else if let Some((key, value)) = line.split_once('=').filter(|_| inside)
+            && let (Some((_, at)), Ok(value)) = (found.last_mut(), serde_json::from_str::<Value>(value.trim()))
+        {
+            at[key.trim()] = value;
+        }
+    }
+    found
+}
+
+fn joined<'a>(words: impl Iterator<Item = &'a str>) -> String {
+    let plain = |word: &str| word.chars().all(|c| c.is_ascii_alphanumeric() || "-_./:@=,+%".contains(c));
+    words.map(|word| if plain(word) { word.to_string() } else { crate::compact::quote(word) }).collect::<Vec<_>>().join(" ")
+}
+
+fn names_a_secret(name: &str) -> bool {
+    let name = name.to_lowercase();
+    name.split(|c: char| !c.is_ascii_alphanumeric()).any(|word| {
+        matches!(word, "auth" | "cookie" | "authorization" | "bearer" | "pass" | "pat" | "sig" | "signature" | "jwt") || ["key", "token", "secret", "password", "passwd", "credential", "credentials"].iter().any(|end| word.ends_with(end))
+    })
+}
+
+fn open_address(url: &str) -> String {
+    let (url, mark) = url.split_once('#').map_or((url, None), |(url, mark)| (url, Some(mark)));
+    let (place, query) = url.split_once('?').unwrap_or((url, ""));
+    let host = place.find("://").map_or(0, |at| at + 3);
+    let end = place[host..].find('/').map_or(place.len(), |at| host + at);
+    let user = place[host..end].rfind('@').map_or(host, |at| host + at + 1);
+    let held = |part: &str| names_a_secret(part.split('=').next().unwrap_or_default()) || crate::memory::looks_secret(part);
+    let kept = query.split('&').filter(|part| !part.is_empty() && !held(part)).collect::<Vec<_>>().join("&");
+    let mark = mark.filter(|mark| !held(mark));
+    format!("{}{}{}{kept}{}{}", &place[..host], &place[user..], if kept.is_empty() { "" } else { "?" }, if mark.is_some() { "#" } else { "" }, mark.unwrap_or_default())
+}
+
+fn hides_a_secret(script: &str) -> bool {
+    script.contains(char::is_whitespace) && shlex::split(script).is_none_or(|words| open_command(script) != joined(words.iter().map(String::as_str)))
+}
+
+fn open_command(command: &str) -> String {
+    let mut out: Vec<String> = vec![];
+    let mut words = shlex::split(command).unwrap_or_default().into_iter().peekable();
+    while let Some(word) = words.next() {
+        let (name, value) = word.split_once('=').map_or((word.as_str(), None), |(name, value)| (name, Some(value)));
+        let flag = word.starts_with('-');
+        let header = word.split_once(':').is_some_and(|(name, value)| names_a_secret(name) && !value.trim().is_empty());
+        if header || hides_a_secret(&word) {
+            out.pop_if(|before| before.starts_with('-'));
+        } else if word.contains("://") {
+            out.push(open_address(&word));
+        } else if crate::memory::looks_secret(&word) && value.is_none() {
+            out.pop_if(|before| before.starts_with('-'));
+        } else if names_a_secret(name) && flag {
+            if value.is_none() {
+                words.next_if(|next| !next.starts_with('-'));
+            }
+        } else if value.is_some() && (names_a_secret(name) || crate::memory::looks_secret(&word)) {
+            out.push(name.into());
+        } else {
+            out.push(word);
+        }
+    }
+    joined(out.iter().map(String::as_str))
+}
+
+pub fn shown(at: &str, runs: bool) -> String {
+    let open = if runs { open_command(at) } else { open_address(at).split(['?', '#']).next().unwrap_or_default().to_string() };
+    crate::remote::masked(&[], &open)
+}
+
+fn goes(name: String, at: &Value) -> Own {
+    let text = |key: &str| at[key].as_str().filter(|text| !text.contains(char::is_control)).unwrap_or_default();
+    let url = ["url", "serverUrl", "httpUrl"].into_iter().map(text).find(|url| !url.is_empty()).unwrap_or_default();
+    let args = at["args"].as_array().into_iter().flatten().filter_map(Value::as_str);
+    let command = joined(std::iter::once(text("command")).chain(args).filter(|word| !word.is_empty()));
+    let mut secrets = at[if url.is_empty() { "env" } else { "headers" }].as_object().into_iter().flatten().map(|(name, _)| name.clone());
+    let secret_name = secrets.next().filter(|_| secrets.next().is_none()).unwrap_or_default();
+    Own { name, at: if url.is_empty() { command } else { url.into() }, runs: url.is_empty(), secret_name, by: vec![] }
+}
+
+fn grouped(found: [(Provider, Vec<Found>); 4]) -> Vec<Own> {
+    let mut all: BTreeMap<String, Own> = BTreeMap::new();
+    for (provider, servers) in found {
+        for (name, at) in servers {
+            let own = all.entry(name.to_lowercase()).or_insert_with(|| goes(name.clone(), &at));
+            if own.at.is_empty() {
+                *own = Own { by: std::mem::take(&mut own.by), ..goes(name, &at) };
+            }
+            if !own.by.contains(&provider) {
+                own.by.push(provider);
             }
         }
     }
     all.into_values().collect()
 }
 
-pub fn own() -> Vec<(String, Vec<Provider>)> {
+impl Own {
+    pub fn shown(&self) -> String {
+        shown(&self.at, self.runs)
+    }
+
+    pub fn draft(&self) -> (Draft, bool) {
+        let at = if self.runs { open_command(&self.at) } else { open_address(&self.at) };
+        let left_out = at != self.at;
+        (Draft { name: self.name.clone(), runs: self.runs, at, secret_name: self.secret_name.clone(), secret: String::new() }, left_out)
+    }
+}
+
+pub fn own() -> Vec<Own> {
     let codex = std::fs::read_to_string(folder("CODEX_HOME", ".codex").join("config.toml")).unwrap_or_default();
     grouped([
-        (Provider::Claude, claude_own(None)),
-        (Provider::Codex, codex_names(&codex)),
-        (Provider::Agy, agy_own()),
+        (Provider::Claude, claude_found(None)),
+        (Provider::Codex, codex_servers(&codex)),
+        (Provider::Agy, agy_found()),
         (Provider::Copilot, servers(&parsed(&home().join(".copilot/mcp-config.json")))),
     ])
 }
@@ -573,8 +715,8 @@ mod tests {
             let reply = |result: Value| (200, json!({"jsonrpc": "2.0", "id": body["id"], "result": result}));
             match (body["method"].as_str().unwrap(), body["params"]["cursor"].as_str()) {
                 ("initialize", _) => reply(json!({"protocolVersion": "2025-03-26"})),
-                ("tools/list", None) => reply(json!({"tools": [{}, {}], "nextCursor": "b"})),
-                ("tools/list", Some(_)) => reply(json!({"tools": [{}]})),
+                ("tools/list", None) => reply(json!({"tools": [{"name": "read"}, {"name": "send"}], "nextCursor": "b"})),
+                ("tools/list", Some(_)) => reply(json!({"tools": [{"name": "drop"}]})),
                 _ => (202, Value::Null),
             }
         });
@@ -585,15 +727,15 @@ mod tests {
             command: String::new(),
             secret: secret.map(|value| ("X-Key".into(), value.into())),
         };
-        assert_eq!(count_web(&at(Some("good")), &stop), Ok(3));
+        assert_eq!(web_actions(&at(Some("good")), &stop), Ok(["read", "send", "drop"].map(String::from).to_vec()));
         let seen = stand.seen.lock().unwrap().clone();
         assert_eq!(seen.len(), 4);
         assert!(!seen[0].contains("Mcp-Session-Id"));
         assert!(seen[1..].iter().all(|r| r.contains("Mcp-Session-Id: one\r\n") && r.contains("MCP-Protocol-Version: 2025-03-26\r\n")), "{seen:?}");
-        assert_eq!(count_web(&at(None), &stop), Err(hard("This one needs its own sign-in. Add it in each agent.")));
-        assert_eq!(count_web(&at(Some("bad")), &stop), Err(hard("It did not accept that secret.")));
+        assert_eq!(web_actions(&at(None), &stop), Err(hard("This one needs its own sign-in. Add it in each agent.")));
+        assert_eq!(web_actions(&at(Some("bad")), &stop), Err(hard("It did not accept that secret.")));
         let nobody = Ready { url: "http://127.0.0.1:1/mcp".into(), ..at(None) };
-        assert!(count_web(&nobody, &stop).unwrap_err().soft);
+        assert!(web_actions(&nobody, &stop).unwrap_err().soft);
     }
 
     #[test]
@@ -616,12 +758,12 @@ mod tests {
         );
         let run = |secret: &str| Ready { name: "x".into(), url: String::new(), command: body.clone(), secret: Some(("KEY".into(), secret.into())) };
         let stop = AtomicBool::new(false);
-        assert_eq!(count_command(&core, &run("good"), &stop), Ok(2));
+        assert_eq!(command_actions(&core, &run("good"), &stop).map(|found| found.len()), Ok(2));
         let pid: i32 = std::fs::read_to_string(&marker).unwrap().trim().parse().unwrap();
         assert!(unsafe { libc::kill(pid, 0) } != 0 && core.lock().procs.is_empty(), "the trial must not leave the command running");
-        assert!(count_command(&core, &run("bad"), &stop).unwrap_err().soft);
+        assert!(command_actions(&core, &run("bad"), &stop).unwrap_err().soft);
         stop.store(true, Ordering::SeqCst);
-        assert!(count_command(&core, &run("good"), &stop).is_err());
+        assert!(command_actions(&core, &run("good"), &stop).is_err());
     }
 
     #[test]
@@ -630,7 +772,7 @@ mod tests {
         let config = br#"{"mcpServers":{"docs":{}}}"#;
         let path = dir.0.join(".mcp.json");
         std::os::unix::fs::symlink(dir.file("settings", config), &path).unwrap();
-        assert_eq!(servers(&parsed(&path)), ["docs"]);
+        assert_eq!(names(servers(&parsed(&path))), ["docs"]);
         let pipe = dir.0.join("pipe");
         assert!(Command::new("/usr/bin/mkfifo").arg(&pipe).status().unwrap().success());
         assert!(servers(&parsed(&pipe)).is_empty());
@@ -641,14 +783,44 @@ mod tests {
 
     #[test]
     fn what_each_agent_already_has_is_read_from_its_own_settings() {
-        let claude = json!({"mcpServers": {"figma": {}}, "projects": {"/work/app": {"mcpServers": {"browser": {}}}, "/work/other": {"mcpServers": {"hidden": {}}}}});
-        assert_eq!(claude_names(&claude, Some(Path::new("/work/app/.leo/worktrees/a"))), ["figma", "browser"]);
-        assert_eq!(claude_names(&claude, None).len(), 3);
-        let codex = "model = \"x\"\n[mcp_servers.Figma]\nurl = \"x\"\n[mcp_servers.Figma.env]\nA = \"b\"\n[mcp_servers.\"my.notes\"]\n[other.x]\n";
-        let names = codex_names(codex);
-        assert_eq!(names, ["Figma", "Figma", "my.notes"]);
-        let all = grouped([(Provider::Claude, vec!["figma".into()]), (Provider::Codex, names), (Provider::Agy, vec![]), (Provider::Copilot, vec!["GitHub".into()])]);
-        let all: Vec<_> = all.iter().map(|(name, having)| (name.as_str(), having.as_slice())).collect();
-        assert_eq!(all, [("figma", &[Provider::Claude, Provider::Codex][..]), ("GitHub", &[Provider::Copilot][..]), ("my.notes", &[Provider::Codex][..])]);
+        let claude = json!({"mcpServers": {"figma": {}}, "projects": {"/work/app": {"mcpServers": {"browser": {"command": "npx", "args": ["-y", "the browser"], "env": {"KEY": "hush"}}}}, "/work/other": {"mcpServers": {"hidden": {}}}}});
+        assert_eq!(names(claude_servers(&claude, Some(Path::new("/work/app/.leo/worktrees/a")))), ["figma", "browser"]);
+        let codex = "model = \"x\"\n[mcp_servers.Figma]\nurl = \"https://a.b/mcp?key=hush\"\n[mcp_servers.Figma.env]\nurl = \"b\"\n[mcp_servers.\"my.notes\"]\ncommand = \"notes\"\nargs = [\"--all\"]\n[other.x]\ncommand = \"no\"\n";
+        let codex = codex_servers(codex);
+        assert_eq!(names(codex.clone()), ["Figma", "my.notes"]);
+        let all = grouped([(Provider::Claude, claude_servers(&claude, None)), (Provider::Codex, codex), (Provider::Agy, vec![]), (Provider::Copilot, vec![("GitHub".into(), json!({}))])]);
+        let all: Vec<_> = all.iter().map(|own| (own.name.as_str(), own.shown(), own.by.as_slice())).collect();
+        assert_eq!(all, [
+            ("browser", "npx -y 'the browser'".into(), &[Provider::Claude][..]),
+            ("Figma", "https://a.b/mcp".into(), &[Provider::Claude, Provider::Codex][..]),
+            ("GitHub", String::new(), &[Provider::Copilot][..]),
+            ("hidden", String::new(), &[Provider::Claude][..]),
+            ("my.notes", "notes --all".into(), &[Provider::Codex][..]),
+        ]);
+        assert_eq!(goes("browser".into(), &claude["projects"]["/work/app"]["mcpServers"]["browser"]).draft().0.secret_name, "KEY");
+    }
+
+    #[test]
+    fn a_shared_tool_leaves_its_keys_behind() {
+        let drafted = |at: &str, runs| {
+            let (draft, left_out) = Own { name: "x".into(), at: at.into(), runs, secret_name: String::new(), by: vec![] }.draft();
+            (draft.at, left_out)
+        };
+        for (at, left) in [
+            ("https://a.b/mcp?apiKey=hush&team=2", "https://a.b/mcp?team=2"), ("https://a.b/mcp?access_token=hush", "https://a.b/mcp"), ("https://me:hush@a.b/mcp", "https://a.b/mcp"), ("https://a.b/mcp#token=hush", "https://a.b/mcp"),
+        ] {
+            assert_eq!(drafted(at, false), (left.into(), true), "{at}");
+            assert!(!shown(at, false).contains("hush"));
+        }
+        for (at, left) in [
+            ("npx tool --api-key hush --all", "npx tool --all"), ("npx tool --token=hush", "npx tool"), ("npx mcp-remote https://a.b/mcp?key=hush", "npx mcp-remote https://a.b/mcp"),
+            ("npx mcp-remote https://a.b --header 'Authorization: Bearer hush'", "npx mcp-remote https://a.b"), ("npx mcp-remote https://a.b --header 'Cookie: session=hush'", "npx mcp-remote https://a.b"), ("sh -c 'tool --api-key hush'", "sh"), ("sh -c 'KEY=hush tool https://a.b'", "sh"), ("docker run -e API_TOKEN=hush image", "docker run -e API_TOKEN image"), ("db-mcp postgres://me:hush@db/app", "db-mcp postgres://db/app"), ("x --url=https://a.b/?sig=hush", "x --url=https://a.b/"),
+        ] {
+            assert_eq!(drafted(at, true), (left.into(), true), "{at}");
+            assert!(!shown(at, true).contains("hush"));
+        }
+        for (at, runs) in [("https://a.b/mcp?team=2#top", false), ("npx -y 'the browser' --author me", true), ("sh -c 'cd /a && npx tool'", true), ("docker run -e API_TOKEN image", true)] {
+            assert_eq!(drafted(at, runs), (at.into(), false), "{at}");
+        }
     }
 }

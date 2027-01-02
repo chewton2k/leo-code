@@ -515,7 +515,7 @@ impl App {
         let when = age(now, past.last_active);
         let exact_time = full_timestamp(past.last_active);
         let (badge_icon, badge_label, badge_color) = status_badge(past);
-        egui::ScrollArea::vertical().id_salt(("history-reading", &past.id)).auto_shrink(false).show(ui, |ui| {
+        super::thread::page_scroll(ui, ("history-reading", &past.id), false, |ui| {
             Frame::new().inner_margin(Margin::symmetric(20, 18)).show(ui, |ui| {
                 ui.set_width(ui.available_width().min(780.0));
                 ui.spacing_mut().item_spacing.y = 0.0;

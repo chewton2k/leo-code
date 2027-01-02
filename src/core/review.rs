@@ -58,6 +58,10 @@ pub struct Finding {
     pub title: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub suggestion: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fixed: bool,
 }
 
 pub(crate) const REVIEW_FIX: &str = "Fix this review finding";
@@ -126,6 +130,11 @@ impl ReviewData {
 }
 
 impl Item {
+    pub(crate) fn opened_pull(&self) -> Option<&str> {
+        let opened = self.kind == Kind::Notice && self.text.starts_with(super::OPENED) && crate::github::on_github(&self.detail) && self.detail.contains("/pull/");
+        opened.then_some(self.detail.as_str())
+    }
+
     pub(crate) fn findings(&self) -> Vec<Finding> {
         self.review().comments
     }
@@ -193,7 +202,7 @@ impl Core {
             self.notice(thread, "Review skipped. Choose a reviewer from a verified different model family.");
             return;
         }
-        let Some((id, (cwd, walls, settings))) = self.open_review(thread, by, root, &files) else { return };
+        let Some((id, (cwd, walls, settings))) = self.open_review(thread, by, root, &files, None) else { return };
         let (core, thread) = (self.clone(), thread.to_string());
         std::thread::spawn(move || {
             let outcome = core.read_only_reply(by, &settings, &walls, &cwd, prompt(&files, "", &[]), &|| true, attended)
@@ -202,8 +211,9 @@ impl Core {
         });
     }
 
-    pub(super) fn read_change(self: &Arc<Self>, thread: &str, by: Provider, files: &[FileChange], request: &str, raised: &[String], wanted: &dyn Fn() -> bool) {
-        let Some((id, (cwd, walls, settings))) = self.open_review(thread, by, String::new(), files) else { return };
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn read_change(self: &Arc<Self>, thread: &str, check: &str, by: Provider, files: &[FileChange], request: &str, raised: &[String], wanted: &dyn Fn() -> bool) {
+        let Some((id, (cwd, walls, settings))) = self.open_review(thread, by, String::new(), files, Some(check)) else { return };
         let outcome = self.read_only_reply(by, &settings, &walls, &cwd, prompt(files, request, raised), wanted, false)
             .and_then(|reply| review_data(&reply, files).ok_or_else(|| "it did not answer with a list of comments".into()));
         if wanted() {
@@ -215,7 +225,7 @@ impl Core {
     }
 
     #[allow(clippy::type_complexity)]
-    fn open_review(&self, thread: &str, by: Provider, root: String, files: &[FileChange]) -> Option<(String, (String, Vec<PathBuf>, Settings))> {
+    fn open_review(&self, thread: &str, by: Provider, root: String, files: &[FileChange], check: Option<&str>) -> Option<(String, (String, Vec<PathBuf>, Settings))> {
         let mut item = Item::new(Kind::Review { by, state: Reviewed::Running }, REVIEW_TITLE);
         let pending = ReviewData {
             files: files.iter().map(|f| ReviewFile { path: f.path.clone(), added: f.added, removed: f.removed, ..Default::default() }).collect(),
@@ -229,7 +239,8 @@ impl Core {
             let run = (cwd, st.walls(t, self.store.dir()), st.settings.clone());
             self.reviews.lock().unwrap().insert(id.clone());
             let t = st.thread_mut(thread)?;
-            t.items.push(item);
+            let at = check.and_then(|check| t.items.iter().position(|i| i.id == check)).map_or(t.items.len(), |at| at + 1);
+            t.items.insert(at, item);
             self.save_thread(t);
             Some((id, run))
         })
@@ -237,6 +248,10 @@ impl Core {
 
     #[allow(clippy::too_many_arguments)]
     pub(super) fn read_only_reply(self: &Arc<Self>, by: Provider, settings: &Settings, walls: &[PathBuf], cwd: &str, prompt: String, wanted: &dyn Fn() -> bool, attended: bool) -> Result<String, String> {
+        #[cfg(test)]
+        if let Some(replies) = self.replies.lock().unwrap().as_mut() {
+            return if replies.is_empty() { Err("no reply was prepared".into()) } else { replies.remove(0) };
+        }
         let _using = self.use_program(by);
         if by == Provider::Copilot {
             let once = crate::copilot::Once { folder: Some(cwd), walls, model: &settings.copilot.model, effort: &settings.copilot.effort, small: false, attended, limit: REVIEW_LIMIT };
@@ -643,7 +658,7 @@ fn review_data(reply: &str, files: &[FileChange]) -> Option<ReviewData> {
     let anchor = |file: &FileChange, idx: usize, note: String, severity: Severity, title: String, suggestion: Option<String>| {
         let (old, new) = file.nums[idx];
         let text = file.lines[idx].get(1..).unwrap_or("").trim().to_owned();
-        Finding { path: file.path.clone(), line: if new > 0 { new } else { old }, new_side: new > 0, text, note, severity, title, suggestion }
+        Finding { path: file.path.clone(), line: if new > 0 { new } else { old }, new_side: new > 0, text, note, severity, title, suggestion, kept: None, fixed: false }
     };
     let numbered = |f: &FileChange| (0..f.lines.len().min(f.nums.len())).filter(|&i| f.nums[i] != (0, 0)).collect::<Vec<_>>();
     let comments: Vec<Finding> = raw_comments

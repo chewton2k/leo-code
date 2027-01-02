@@ -37,7 +37,10 @@ fn add_links(links: &mut Vec<String>, items: &[Item]) {
             }
             // The row shows only a command's first line; the detail holds all of it.
             Kind::Tool if item.text.contains("gh pr create") || item.detail.contains("gh pr create") => &item.detail,
-            _ => continue,
+            _ => match item.opened_pull() {
+                Some(url) => url,
+                None => continue,
+            },
         };
         for link in pr_links(text) {
             links.retain(|l| *l != link);

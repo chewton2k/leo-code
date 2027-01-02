@@ -57,6 +57,8 @@ struct Reports {
     fix: bool,
 }
 
+const HOOK: &str = "codex-hook";
+
 pub struct Endpoint {
     pub port: u16,
     tokens: Mutex<HashMap<String, String>>,
@@ -104,6 +106,12 @@ impl Endpoint {
     pub fn agy_server(&self, thread: &str) -> (String, Value) {
         let bearer = self.fresh_headers(thread)["Authorization"].clone();
         (self.token_for(thread), json!({"type": "http", "name": "leo", "url": self.url(), "headers": [{"name": "Authorization", "value": bearer}]}))
+    }
+
+    pub fn hook_file(&self) -> Option<std::path::PathBuf> {
+        let path = self.dir.join("codex-hook.json");
+        let asks = json!({"port": self.port, "token": self.token_for(HOOK)});
+        write_private(&self.dir, &path, &asks).ok().map(|()| path)
     }
 
     pub fn forget(&self, token: &str) {
@@ -208,6 +216,11 @@ fn serve(core: Weak<Core>, thread: String, mut req: tiny_http::Request) {
         let _ = req.respond(Response::empty(400));
         return;
     };
+    if thread == HOOK {
+        let deny = crate::codex::held::hook(&core, &msg);
+        let _ = req.respond(Response::from_string(json!({"deny": deny}).to_string()));
+        return;
+    }
     match handle(&core, &thread, &msg) {
         None => {
             let _ = req.respond(Response::empty(202));
@@ -256,7 +269,8 @@ pub fn handle(core: &Arc<Core>, thread: &str, msg: &Value) -> Option<Value> {
             let journal_api = t.filter(|t| State::is_captain_lead(t)).map(|_| JOURNAL_API);
             let project_api = t.filter(|t| in_group(&st, t) && st.holds_repos(st.main_project(&t.project)) && !crate::core::from_fork(&st, thread)).map(|_| PROJECT_API);
             let peers_api = t.filter(|t| crate::core::peers::meets(&st, t) && !crate::core::from_fork(&st, thread)).map(|_| if project_api.is_some() { SEND_API } else { PEERS_API });
-            for extra in captain_api.into_iter().chain(journal_api).chain(project_api).chain(peers_api) {
+            let own_api = t.filter(|t| crate::core::checks::own_work(&st, t)).map(|_| OWN_API);
+            for extra in captain_api.into_iter().chain(journal_api).chain(project_api).chain(peers_api).chain(own_api) {
                 if let Some(api) = tool["description"].as_str() {
                     tool["description"] = format!("{api}\n\n{extra}").into();
                 }
@@ -413,6 +427,23 @@ delegate also takes repo: "name", which runs the worker in that repository; with
 const SEND_API: &str = "leo.project.send(id: string, text: string): string gives a thread's agent one note.";
 
 const PEERS_API: &str = "leo.project: this project's other threads. threads(): { id, title, status, branch, touched }[]; read(id): also asked, answer, folder; send(id, text): string gives its agent one note.";
+
+const OWN_API: &str = r#"leo.review: another agent's review of this thread's change. Leo runs one by itself after you change code, so start one only when the person's message asks, once per message. {
+  /** "new" looks for new problems; "fixes" only checks that the earlier comments were dealt with. Takes minutes; if state is "running", call read() to keep waiting. */
+  start(kind: "new" | "fixes"): Review;
+  read(): Review;
+  /** Leave comment n as it is, and tell the person why in one line. */
+  keep(n: number, why: string): void;
+};
+type Review = { state: "running" | "done" | "none"; tests: "passed" | "failed" | "not run"; fixed?: boolean; comments?: { n: number; severity: string; path: string; line: number; title: string; note: string; kept: string | null }[] };
+leo.pr: this branch's pull request, or `number`. {
+  read(number?: number): { number: number; url: string; state: string; conflicts: boolean; ready: boolean; merge_when_ready: boolean; checks: { name: string; state: "passed" | "failed" | "running" }[]; logs: string[]; comments: string[]; comments_by_others: number } | null;
+  /** When the person wants a pull request: commit first; this pushes the branch and shows the pull request in the chat. */
+  create(o: { title: string; body: string; base?: string; draft?: boolean }): { number: number; url: string; uncommitted: boolean; hooks_skipped: boolean };
+  /** Leo merges it once its checks pass. Only when the person asked to merge. */
+  mergeWhenReady(on: boolean, number?: number): { on: boolean };
+};
+Scheduled tasks are the person's to make, in Settings > Scheduled tasks."#;
 
 const CHIEF_SENDS: usize = 8;
 const LIST_REPORT: usize = 1500;
@@ -576,6 +607,33 @@ fn project_call(core: &Core, thread: &str, v: &Value) -> Result<Value, String> {
         }
         "send" => core.message_peer(thread, v["id"].as_str().unwrap_or_default(), v["text"].as_str().unwrap_or_default()).map(Value::from),
         _ => Err("unknown project operation".into()),
+    }
+}
+
+fn review_call(core: &Arc<Core>, thread: &str, v: &Value, deadline: Instant) -> Result<Value, String> {
+    match v["op"].as_str().unwrap_or_default() {
+        "start" => match v["kind"].as_str() {
+            Some("new") => core.agent_review(thread, crate::state::Look::Review, deadline),
+            Some("fixes") => core.agent_review(thread, crate::state::Look::Fixes, deadline),
+            _ => Err("kind must be \"new\" or \"fixes\"".into()),
+        },
+        "read" => core.await_review(thread, deadline),
+        "keep" => core.keep_comment(thread, v["n"].as_u64().unwrap_or_default() as usize, v["why"].as_str().unwrap_or_default()),
+        _ => Err("unknown review operation".into()),
+    }
+}
+
+fn pull_call(core: &Core, thread: &str, v: &Value) -> Result<Value, String> {
+    let number = match &v["number"] {
+        Value::Null => None,
+        n => Some(n.as_u64().filter(|n| *n > 0).ok_or("number must be a pull request's number")?),
+    };
+    let text = |key: &str| v[key].as_str().unwrap_or_default();
+    match v["op"].as_str().unwrap_or_default() {
+        "read" => core.agent_pull(thread, number),
+        "create" => core.agent_opens_pull(thread, text("title"), text("body"), v["base"].as_str(), v["draft"] == true),
+        "merge" => core.agent_merges(thread, v["on"].as_bool().ok_or("say mergeWhenReady(true) or mergeWhenReady(false)")?, number),
+        _ => Err("unknown pull request operation".into()),
     }
 }
 
@@ -2181,6 +2239,18 @@ fn run_with(
             cap.set(cap.get().max(value.to_string().len()));
             Ok(value)
         })))?;
+        let (c, t, cap) = (core.clone(), thread.to_string(), return_cap.clone());
+        g.set("__review", host(Box::new(move |v| {
+            let value = review_call(&c, &t, &v, deadline)?;
+            cap.set(cap.get().max(value.to_string().len()));
+            Ok(value)
+        })))?;
+        let (c, t, cap) = (core.clone(), thread.to_string(), return_cap.clone());
+        g.set("__pr", host(Box::new(move |v| {
+            let value = pull_call(&c, &t, &v)?;
+            cap.set(cap.get().max(value.to_string().len()));
+            Ok(value)
+        })))?;
         let (c, t) = (core.clone(), thread.to_string());
         let reports = coordination.clone();
         g.set(
@@ -2488,6 +2558,16 @@ const leo = __api('leo', {
     threads: () => __call(__project, { op: 'threads' }),
     read: (id) => __call(__project, { op: 'read', id }),
     send: (id, text) => __call(__project, { op: 'send', id, text }),
+  }),
+  review: __api('leo.review', {
+    start: (kind) => __call(__review, { op: 'start', kind }),
+    read: () => __call(__review, { op: 'read' }),
+    keep: (n, why) => { __call(__review, { op: 'keep', n, why }); },
+  }),
+  pr: __api('leo.pr', {
+    read: (number) => __call(__pr, { op: 'read', number }),
+    create: (o) => __call(__pr, { ...o, op: 'create' }),
+    mergeWhenReady: (on, number) => __call(__pr, { op: 'merge', on, number }),
   }),
   delegate: (o, more) => __call(__delegate, typeof o === 'string' ? { ...more, task: o } : o),
   wait: (id, seconds, o) => __call(__wait, { ids: [id], ...__opts(seconds, o) })[0],

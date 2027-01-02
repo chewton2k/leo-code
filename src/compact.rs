@@ -7,6 +7,7 @@ use std::fs::File;
 use std::io::{Read, Seek, Write};
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::os::unix::process::ExitStatusExt;
+use std::path::Path;
 use std::process::{Child, Command, ExitStatus};
 use std::sync::mpsc;
 use std::time::Duration;
@@ -16,6 +17,7 @@ const RUN: &str = "--leo-compact";
 /// Successful output longer than this keeps only its first and last `KEEP` lines.
 const MAX_LINES: usize = 200;
 const KEEP: usize = 80;
+pub(crate) const UNCHECKED: &str = "Leo could not check this against the person's rules. Try it once more; if it fails again, say so in your reply.";
 const MAX_COMPACT: u64 = 64 << 20;
 const HOLD: Duration = Duration::from_secs(55);
 const LATEST: Duration = Duration::from_secs(120);
@@ -31,7 +33,10 @@ pub fn cli(args: &[OsString]) -> Option<i32> {
                 let input: Value = serde_json::from_reader(std::io::stdin().lock()).unwrap_or(Value::Null);
                 let reply = match provider {
                     Some("claude-output") => clean_claude_output(&input),
-                    Some("codex") => rewrite(&input, true, |command| rtk_rewrite("rtk", command)),
+                    Some("codex") => match args.get(2).map_or_else(|| Some(UNCHECKED.to_string()), |file| ask_leo(Path::new(file), &input)) {
+                        Some(why) => Some(json!({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": why}})),
+                        None => rewrite(&input, true, |command| rtk_rewrite("rtk", command)),
+                    },
                     _ => rewrite(&input, false, |_| None),
                 };
                 if let Some(reply) = reply {
@@ -45,6 +50,24 @@ pub fn cli(args: &[OsString]) -> Option<i32> {
             Some(run(if rest.first().is_some_and(|a| a == "--") { &rest[1..] } else { rest }))
         }
         _ => None,
+    }
+}
+
+pub(crate) fn ask_leo(file: &Path, input: &Value) -> Option<String> {
+    let asked = || -> Option<Value> {
+        let to: Value = serde_json::from_slice(&std::fs::read(file).ok()?).ok()?;
+        let body = input.to_string();
+        let mut stream = std::net::TcpStream::connect(("127.0.0.1", to["port"].as_u64()? as u16)).ok()?;
+        stream.set_read_timeout(Some(crate::codex::held::LIMIT + Duration::from_secs(60))).ok()?;
+        write!(stream, "POST /hook HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", to["token"].as_str()?, body.len()).ok()?;
+        let mut reply = String::new();
+        stream.read_to_string(&mut reply).ok()?;
+        let (head, body) = reply.split_once("\r\n\r\n")?;
+        head.starts_with("HTTP/1.1 200").then(|| serde_json::from_str::<Value>(body).ok()).flatten().filter(|reply| matches!(reply.get("deny"), Some(Value::Null | Value::String(_))))
+    };
+    match asked() {
+        Some(reply) => reply["deny"].as_str().map(str::to_string),
+        None => Some(UNCHECKED.into()),
     }
 }
 
@@ -66,7 +89,7 @@ pub fn hook_command_for(provider: &str) -> Option<String> {
     Some(format!("{} {HOOK} {provider}", this_exe()?))
 }
 
-fn wrapper() -> Option<String> {
+pub(crate) fn wrapper() -> Option<String> {
     Some(format!("{} {RUN} -- sh -c ", this_exe()?))
 }
 

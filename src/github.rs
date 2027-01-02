@@ -739,6 +739,22 @@ pub struct PullInfo {
     pub standing: Standing,
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct PullList {
+    pub pulls: Vec<PullInfo>,
+    pub open: usize,
+    pub total: usize,
+    pub more: bool,
+    pub read_at: i64,
+}
+
+impl PullList {
+    pub fn of(pulls: Vec<PullInfo>) -> Self {
+        let open = pulls.iter().filter(|p| p.pr.state == "OPEN").count();
+        Self { open, total: pulls.len(), pulls, more: false, read_at: crate::core::unix_now() }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Standing {
     pub id: String,
@@ -797,6 +813,7 @@ pub struct PullCommit {
     pub oid: String,
     pub subject: String,
     pub author: String,
+    pub login: String,
     pub at: Option<i64>,
 }
 
@@ -826,6 +843,7 @@ fn commits(v: &Value) -> Vec<PullCommit> {
                 oid: c["oid"].as_str().filter(|oid| oid.len() >= 7 && oid.chars().all(|c| c.is_ascii_hexdigit()))?.into(),
                 subject: one_line(c["messageHeadline"].as_str().unwrap_or_default(), 120),
                 author: one_line(author["login"].as_str().filter(|l| !l.is_empty()).or(author["name"].as_str()).unwrap_or("ghost"), 80),
+                login: one_line(author["login"].as_str().unwrap_or_default(), 80),
                 at: c["committedDate"].as_str().and_then(parse_iso_utc),
             })
         })
@@ -908,25 +926,34 @@ fn pull_info(v: &Value) -> Result<PullInfo, String> {
     })
 }
 
-pub fn pull_list(cwd: &str, limit: usize) -> Result<Vec<PullInfo>, String> {
-    let list = |state: &str, count: usize, fields: &str| {
-        let mut v = read_json(cwd, &["pr", "list", "--state", state, "--limit", &count.to_string(), "--json", fields])?;
+pub fn pull_list(cwd: &str, limit: usize) -> Result<PullList, String> {
+    let list = |state: &str, fields: &str| {
+        let mut v = read_json(cwd, &["pr", "list", "--state", state, "--limit", &limit.to_string(), "--json", fields])?;
         let rows = v.as_array_mut().ok_or("Unreadable pull request list.")?;
         rows.sort_by(|a, b| b["closedAt"].as_str().cmp(&a["closedAt"].as_str()));
         rows.iter().map(pull_info).collect::<Result<Vec<_>, String>>()
     };
-    let (all, open) = std::thread::scope(|s| {
-        let open = s.spawn(|| list("open", limit, &format!("{ROW_FIELDS},{STANDING_FIELDS}")));
-        (list("all", 100, ROW_FIELDS), open.join().unwrap_or_else(|_| Err("gh stopped".into())))
+    let (closed, open) = std::thread::scope(|s| {
+        let open = s.spawn(|| list("open", &format!("{ROW_FIELDS},{STANDING_FIELDS}")));
+        (list("closed", ROW_FIELDS), open.join().unwrap_or_else(|_| Err("gh stopped".into())))
     });
-    let mut pulls = all?;
-    let full = pulls.len() == 100;
-    pulls.retain(|p| p.pr.state != "OPEN");
-    if full && pulls.len() < 5 {
-        pulls = list("closed", 5, ROW_FIELDS)?;
+    let (mut pulls, open) = (closed?, open?);
+    let more = pulls.len() >= limit || open.len() >= limit;
+    pulls.retain(|p| !open.iter().any(|o| o.pr.number == p.pr.number));
+    pulls.extend(open);
+    let mut found = PullList { more, ..PullList::of(pulls) };
+    if more && let Some((open, total)) = found.pulls.first().and_then(|p| pull_counts(&p.pr.url)) {
+        (found.open, found.total) = (open, total);
     }
-    pulls.extend(open?);
-    Ok(pulls)
+    Ok(found)
+}
+
+fn pull_counts(url: &str) -> Option<(usize, usize)> {
+    let (host, owner, name) = repo_of(url)?;
+    let query = "query=query($owner:String!,$name:String!){repository(owner:$owner,name:$name){open:pullRequests(states:OPEN){totalCount} all:pullRequests{totalCount}}}";
+    let v = read_json("/", &["api", "graphql", "--hostname", host, "-f", query, "-f", &format!("owner={owner}"), "-f", &format!("name={name}")]).ok()?;
+    let count = |key: &str| Some(v["data"]["repository"][key]["totalCount"].as_u64()? as usize);
+    Some((count("open")?, count("all")?))
 }
 
 pub fn pull_view(cwd: &str, number: Option<u64>) -> Result<PullInfo, String> {

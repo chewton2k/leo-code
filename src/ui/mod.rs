@@ -30,6 +30,7 @@ mod drafts;
 mod draw;
 mod drawing;
 mod environments;
+mod filters;
 mod git_history;
 mod history;
 pub(crate) use drawing::diagram_svg;
@@ -87,6 +88,7 @@ pub(crate) use thread::{JOB_CARD, even_pace_left, job_fix_prompt, job_helpers, j
 mod tickets;
 mod toast;
 mod updates;
+mod rules;
 mod tools;
 mod usage;
 mod visit;
@@ -230,6 +232,7 @@ pub struct App {
     issues: Option<issues::Issues>,
     tickets: tickets::Tickets,
     tools: tools::Tools,
+    rules: rules::Rules,
     /// Project -> the issue or pull request its next thread starts from.
     picked: HashMap<String, crate::github::Picked>,
     links: HashMap<String, issues::Link>,
@@ -544,6 +547,7 @@ impl App {
             issues: None,
             tickets: Default::default(),
             tools: Default::default(),
+            rules: Default::default(),
             picked: HashMap::new(),
             links: HashMap::new(),
             cloning: None,
@@ -1027,6 +1031,7 @@ impl App {
         if self.send_link(false) {
             return;
         }
+        composer::command_first(&mut self.draft, &self.pastes);
         let text = composer::expand_pastes(self.draft.trim(), &self.pastes);
         if text.is_empty() && !composer::has_images(self.draft_key()) {
             return;
@@ -2038,7 +2043,7 @@ impl eframe::App for App {
                         composer::PASTING.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                         std::thread::spawn(move || {
                             match crate::store::Store::save_attachment(&dir, &bytes) {
-                                Ok(path) => composer::add_image(&owner, path),
+                                Ok(path) => composer::paste_file(owner, path),
                                 Err(err) => eprintln!("leo: could not save pasted image: {err}"),
                             }
                             composer::PASTING.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);

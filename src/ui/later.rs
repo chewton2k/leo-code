@@ -232,9 +232,8 @@ impl App {
             .open_memory(open.then_some(egui::SetOpenCommand::Bool(true)))
             .close_behavior(if held { egui::PopupCloseBehavior::IgnoreClicks } else { egui::PopupCloseBehavior::CloseOnClickOutside })
             .show(|ui| {
-                menu_rows(ui);
-                ui.set_width(274.0);
-                ui.spacing_mut().item_spacing.y = 1.0;
+                menu_list(ui);
+                ui.set_width(260.0);
                 picked = self.send_times(ui, t);
             });
         let eaten = held && send.clicked();
@@ -269,7 +268,7 @@ impl App {
         }
         let blocked = self.later_blocked();
         if let Some(why) = blocked {
-            Frame::new().inner_margin(Margin { left: 33, right: 9, top: 6, bottom: 6 }).show(ui, |ui| {
+            Frame::new().inner_margin(Margin { left: 32, right: 8, top: 5, bottom: 5 }).show(ui, |ui| {
                 ui.label(RichText::new(why).size(12.0).color(p().faint));
             });
         }

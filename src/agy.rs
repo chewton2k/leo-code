@@ -331,7 +331,7 @@ fn confinement(untrusted: bool, walls: &[PathBuf], cwd: &str, leo: Option<&Path>
 pub(crate) fn walled_reader(walls: &[PathBuf], folder: &Path, settings: &Settings, mut args: Vec<String>) -> (&'static str, Vec<String>) {
     args.retain(|a| a != "--sandbox");
     args.insert(0, "--no-server".into());
-    let exe = crate::env::resolve("agy", &settings.agy.path).unwrap_or_else(|| "agy".into());
+    let exe = crate::env::program("agy", &settings.agy.path);
     let gemini = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default().join(".gemini");
     let mut confine = confinement(false, walls, "", Some(folder), &exe, &gemini);
     confine.writable = vec!["/private/tmp".into(), "/private/var/folders".into()];
@@ -680,7 +680,7 @@ fn ensure(core: &Arc<Core>, id: &str, turn: u64) -> Result<Option<Arc<AgyProc>>,
     let own = core.store.dir().join("agy").join(id);
     let fail = |e: std::io::Error| format!("leo could not set up Antigravity's folder: {e}");
     let gemini = if confined { own.join("gemini") } else { real.clone() };
-    let exe = crate::env::resolve("agy", &path).unwrap_or_else(|| "agy".into());
+    let exe = crate::env::program("agy", &path);
     let mut envs = Vec::new();
     let mut shell = None;
     let confine = if confined {
@@ -1325,6 +1325,7 @@ fn permission(core: &Arc<Core>, id: &str, p: &Arc<AgyProc>, request: &Value, cal
         return;
     }
     let verdict = judged(&who, name, &shared, &fields, &cwd, crate::gate::Bounds::new(&cwd, &core.reach(id).open).closed(core.runs_foreign_code(id)), free);
+    let verdict = core.decide(id, verdict, free, &shared, std::slice::from_ref(&fields), &cwd);
     let command = fields["command"].as_str().filter(|cmd| !cmd.trim().is_empty());
     let unsandboxed = fields["dangerouslyDisableSandbox"] == true;
     let known = command.map(|cmd| ShellCommand { provider: Provider::Agy, command: cmd.into(), cwd: cwd.clone(), outside_sandbox: unsandboxed });

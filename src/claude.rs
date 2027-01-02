@@ -194,9 +194,8 @@ pub fn args(t: &Thread, prefs: &Settings, mcp_config: Option<&std::path::Path>, 
             denied_paths.push(format!("{rule}(/{}/**)", wall.display()));
         }
     }
-    if !denied_paths.is_empty() {
-        settings["permissions"] = json!({"deny": denied_paths});
-    }
+    denied_paths.push("CronCreate".into());
+    settings["permissions"] = json!({"deny": denied_paths, "ask": ["Bash", "mcp__*", "RemoteTrigger"]});
     if !fence.reach.open.is_empty() {
         settings["permissions"]["additionalDirectories"] = json!(fence.reach.open);
     }
@@ -205,7 +204,7 @@ pub fn args(t: &Thread, prefs: &Settings, mcp_config: Option<&std::path::Path>, 
         settings["sandbox"]["filesystem"]["denyWrite"] = json!(kept);
     }
     if t.walled {
-        settings["permissions"]["ask"] = json!(["Bash", "Edit", "Write", "NotebookEdit"]);
+        settings["permissions"]["ask"] = json!(["Bash", "mcp__*", "Edit", "Write", "NotebookEdit", "RemoteTrigger"]);
     }
     let picks = options::picks(t, options::claude(t.run_model()));
     let ultracode = !fence.foreign && options::ultracode(&picks);
@@ -895,6 +894,7 @@ fn handle(core: &Arc<Core>, id: &str, proc: &Proc, v: &Value) {
                 let left = input["command"].as_str().filter(|_| input["dangerouslyDisableSandbox"] == true && proc.foreign);
                 let verdict = verdict.max(left.map_or(crate::gate::Verdict::Allow, |cmd| crate::gate::foreign_guard(true, free, cmd, &cwd)));
                 let verdict = verdict.max(crate::gate::publish_guard(&who, &name, input["command"].as_str().unwrap_or_default())).max(crate::gate::fix_guard(&who, &name, &input, &cwd));
+                let verdict = core.decide(id, verdict, free, &name, std::slice::from_ref(&input), &cwd);
                 let shell = input["command"].as_str().filter(|cmd| name == "Bash" && !cmd.trim().is_empty() && matches!(verdict, crate::gate::Verdict::Ask(_)))
                     .map(|cmd| crate::state::ShellCommand {
                         provider: Provider::Claude, command: cmd.into(), cwd, outside_sandbox: input["dangerouslyDisableSandbox"] == true,
@@ -1977,8 +1977,8 @@ pub(crate) mod tests {
         assert!(on.windows(2).any(|w| w == ["--append-system-prompt", TERSE_REPLIES]));
         let off = args(&worker(), &Settings { terse_replies: false, ..Settings::default() }, None, None, &Fence::default(), false);
         assert!(!off.contains(&"--append-system-prompt".to_string()));
-        assert_eq!(system_hints(false, false).as_deref(), Some(SHOW_FILES));
-        assert_eq!(system_hints(true, false), Some(format!("{TERSE_REPLIES}\n{SHOW_FILES}")));
+        assert_eq!(system_hints(false, false).as_deref(), Some(format!("{SHOW_FILES}\n{OWN_TOOLS}").as_str()));
+        assert_eq!(system_hints(true, false), Some(format!("{TERSE_REPLIES}\n{SHOW_FILES}\n{OWN_TOOLS}")));
     }
 
     #[test]
@@ -2024,7 +2024,7 @@ pub(crate) mod tests {
         assert!(a.windows(2).any(|w| w == ["--mcp-config", "/tmp/graph.json"]));
         assert!(a.contains(&"--strict-mcp-config".to_string()));
         let settings: Value = serde_json::from_str(a.last().unwrap()).unwrap();
-        assert_eq!(settings["permissions"]["deny"], json!(["Read(//leo-tokens/**)"]));
+        assert_eq!(settings["permissions"]["deny"], json!(["Read(//leo-tokens/**)", "CronCreate"]));
     }
 
     pub(crate) fn asking_proc(core: &Core, id: &str, requests: &[&str]) -> std::io::PipeReader {
@@ -2177,8 +2177,8 @@ pub(crate) mod tests {
         let a = args(&t, &Settings::default(), None, None, &Fence { walls: vec!["/other".into()], ..Default::default() }, false);
         assert!(a.contains(&"--strict-mcp-config".to_string()));
         let settings: Value = serde_json::from_str(a.last().unwrap()).unwrap();
-        assert_eq!(settings["permissions"]["deny"], json!(["Read(//other)", "Read(//other/**)", "Edit(//other)", "Edit(//other/**)"]));
-        assert_eq!(settings["permissions"]["ask"], json!(["Bash", "Edit", "Write", "NotebookEdit"]));
+        assert_eq!(settings["permissions"]["deny"], json!(["Read(//other)", "Read(//other/**)", "Edit(//other)", "Edit(//other/**)", "CronCreate"]));
+        assert_eq!(settings["permissions"]["ask"], json!(["Bash", "mcp__*", "Edit", "Write", "NotebookEdit", "RemoteTrigger"]));
     }
 
     #[test]
@@ -2223,7 +2223,7 @@ pub(crate) mod tests {
         t.parent = None;
         assert_eq!(sources(&t).as_deref(), Some("user"));
         let settings: Value = serde_json::from_str(args(&t, &Settings::default(), None, None, &fence, false).last().unwrap()).unwrap();
-        assert_eq!(settings["permissions"]["deny"], json!(["Edit(//web/.git)", "Edit(//web/.git/**)"]));
+        assert_eq!(settings["permissions"]["deny"], json!(["Edit(//web/.git)", "Edit(//web/.git/**)", "CronCreate"]));
     }
 
     #[test]

@@ -4148,7 +4148,7 @@ fn pr_watch(core: &Core, remote: &Remote, id: &str, body: &Value, token: &str, p
             if enabled && (pr.conflicting || t.fix_pending()) {
                 return Err(err(409, "Resolve conflicts or finish the current fix before turning on merging."));
             }
-            (watch.merge, watch.merge_head, watch.merge_base) = (enabled, pr.head, pr.base);
+            (watch.merge, watch.merge_head, watch.merge_base, watch.by_agent) = (enabled, pr.head, pr.base, false);
         }
         t.harness.pull = watch;
         core.store.save_meta(st);
@@ -4229,10 +4229,10 @@ fn pr_merge(core: &Arc<Core>, remote: &Remote, id: &str, body: &Value, token: &s
     Ok(json!({"merged": true, "number": pr.number, "settled": settled}))
 }
 
-fn gh_pull_list(remote: &Remote, cwd: &str, limit: usize) -> Result<Vec<crate::github::PullInfo>, String> {
+fn gh_pull_list(remote: &Remote, cwd: &str, limit: usize) -> Result<crate::github::PullList, String> {
     #[cfg(test)]
     if let Some(mock) = remote.pull_list_mock.lock().unwrap().clone() {
-        return mock(cwd, limit);
+        return mock(cwd, limit).map(crate::github::PullList::of);
     }
     let _ = remote;
     crate::github::pull_list(cwd, limit)
@@ -4323,10 +4323,11 @@ fn pull_summary_json(info: &crate::github::PullInfo, method: MergeMethod) -> Val
 fn pr_pulls_json(core: &Core, remote: &Remote, id: &str, query: &str) -> Result<Value, (u16, String)> {
     let (cwd, _) = pr_thread_cwd(core, id, true)?;
     let limit = match query_param(query, "limit") {
-        Some(raw) => raw.parse::<usize>().ok().filter(|n| (1..=200).contains(n)).ok_or((400, "Invalid limit.".into()))?,
+        Some(raw) => raw.parse::<usize>().ok().filter(|n| (1..=1000).contains(n)).ok_or((400, "Invalid limit.".into()))?,
         None => 100,
     };
-    let pulls = gh_pull_list(remote, &cwd, limit).map_err(|e| (502, e))?;
+    let found = gh_pull_list(remote, &cwd, limit).map_err(|e| (502, e))?;
+    let pulls = &found.pulls;
     let branch_url = gh_pr_status(remote, &cwd).ok().flatten().map(|p| p.url);
     let repo = pulls
         .first()
@@ -4339,6 +4340,10 @@ fn pr_pulls_json(core: &Core, remote: &Remote, id: &str, query: &str) -> Result<
         "branchUrl": branch_url,
         "limit": limit,
         "pulls": rows,
+        "open": found.open,
+        "total": found.total,
+        "more": found.more && limit < 1000,
+        "readAt": found.read_at,
     }))
 }
 
@@ -5309,11 +5314,13 @@ fn act(core: &Arc<Core>, remote: &Remote, id: &str, action: &[&str], body: &Valu
             core.ensure_loaded(id);
             match body["action"].as_str() {
                 Some("cancel") => core.cancel_check(id),
-                Some("again" | "fix") if !provider_on => return Err(409),
-                Some("again") if core.rerun_check(id, item) => {}
-                Some("fix") if core.fix_check(id, item) => {}
-                Some("again" | "fix") => return Err(409),
-                _ => return Err(400),
+                Some("fix") if provider_on && core.fix_check(id, item) => {}
+                Some("fix") => return Err(409),
+                _ => match serde_json::from_value::<crate::state::Look>(body["action"].clone()) {
+                    Ok(look) if provider_on && core.rerun_check(id, item, look) => {}
+                    Ok(_) => return Err(409),
+                    Err(_) => return Err(400),
+                },
             }
             "check"
         }
@@ -8948,7 +8955,7 @@ mod tests {
                 note: "Condition is inverted.".into(),
                 severity: crate::core::Severity::High,
                 title: "Inverted check".into(),
-                suggestion: Some("if !ok { return; }".into()),
+                suggestion: Some("if !ok { return; }".into()), kept: None, fixed: false,
             }],
         };
         let mut item = Item::new(Kind::Review { by: Provider::Codex, state: Reviewed::Found(1) }, "Review the changes");

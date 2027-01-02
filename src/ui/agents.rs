@@ -362,7 +362,7 @@ impl App {
         }
         ui.data_mut(|d| d.insert_temp(key, filter));
         let mut pending_action = None;
-        egui::ScrollArea::vertical().id_salt(("agents-overview", filter)).auto_shrink(false).show(ui, |ui| {
+        super::thread::page_scroll(ui, ("agents-overview", filter), false, |ui| {
             column(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
                 ui.add_space(4.0);
