@@ -5620,9 +5620,12 @@ mod tests {
 
         fn raw(&self, request: &str) -> (u16, String) {
             let mut stream = self.connect();
-            let _ = stream.write_all(request.as_bytes());
+            let sent = stream.write_all(request.as_bytes());
             let mut out = vec![];
-            let _ = stream.read_to_end(&mut out);
+            let got = stream.read_to_end(&mut out);
+            if out.is_empty() {
+                eprintln!("no reply: sent {sent:?}, got {got:?}");
+            }
             let out = String::from_utf8_lossy(&out);
             let code = out.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
             (code, out.split_once("\r\n\r\n").map(|(_, b)| b.to_string()).unwrap_or_default())
