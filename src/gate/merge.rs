@@ -123,7 +123,8 @@ fn merging(tool: &str, cmd: &str) -> Option<Target> {
     });
     let inner = documents.expanded.iter().flat_map(|body| substitutions(body)).chain(substitutions(&documents.rest)).map(str::to_string);
     let lines = std::iter::once(documents.rest.clone()).chain(readings(&documents.rest)).chain(inner);
-    coded.chain(lines.flat_map(|line| merges_in(&line, 0))).reduce(Target::with)
+    let bare = unrooted(cmd).and_then(|plain| merging(tool, &plain));
+    coded.chain(lines.flat_map(|line| merges_in(&line, 0))).chain(bare).reduce(Target::with)
 }
 
 impl Target {
@@ -358,7 +359,7 @@ mod tests {
             ("Bash", "python3 - <<'E'\nimport subprocess\nsubprocess.run(['gh', 'pr', 'merge', '42'])\nE"), ("mcp__github__merge_pull_request", r#"{"owner":"o","repo":"r","pull_number":42}"#), ("mcp__github_merge_pull_request", r#"{"pullNumber":42}"#), ("mcp__gitlab__accept_merge_request", r#"{"merge_request_iid":"42"}"#),
         ];
         let unclear = [
-            ("Bash", "gh pr merge 43"), ("Bash", "gh pr merge 42 && gh pr merge 43"), ("Bash", "gh pr merge 42 --admin"), ("Bash", "gh pr merge 42 -R other/repo"), ("Bash", "gh pr merge https://github.com/other/repo/pull/42"), ("Bash", "gh pr merge $N"),
+            ("Bash", "gh pr merge 43"), ("Bash", "sudo -nu me bash -c 'gh pr merge 43'"), ("Bash", "gh pr merge 42 && gh pr merge 43"), ("Bash", "gh pr merge 42 --admin"), ("Bash", "gh pr merge 42 -R other/repo"), ("Bash", "gh pr merge https://github.com/other/repo/pull/42"), ("Bash", "gh pr merge $N"),
             ("Bash", "gh api repos/o/r/merges -f base=main -f head=feat"), ("Bash", "gh api -X PUT repos/other/repo/pulls/42/merge"), ("Bash", "gh api graphql -f query='mutation { mergePullRequest(input: {}) { clientMutationId } }'"), ("Bash", "gh api graphql -f query='mutation { enablePullRequestAutoMerge(input: {}) { clientMutationId } }'"),
             ("mcp__github__merge_pull_request", r#"{"owner":"o","repo":"r","pull_number":43}"#), ("mcp__github__enable_pr_auto_merge", "{}"),
         ];

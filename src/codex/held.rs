@@ -95,8 +95,8 @@ pub(crate) fn hook(core: &Arc<Core>, asked: &Value) -> Option<String> {
     let live = srv.turns.lock().unwrap().get(session).map(|turn| (turn.leo_id.clone(), turn.number));
     let known = live.is_some();
     let Some((id, number)) = live.or_else(|| belongs(&core.lock(), session, cwd)) else { return unchecked() };
-    let Some(guards) = guards(core, &id, tool, input, cwd) else { return unchecked() };
     let free = if known { core.runs_free(&id) } else { Some(false) };
+    let Some(guards) = guards(core, &id, tool, input, cwd, free) else { return unchecked() };
     let why = match core.decide(&id, Verdict::Allow, free, tool, std::slice::from_ref(input), cwd).max(guards) {
         Verdict::Allow => return None,
         Verdict::Block(why) => {
@@ -115,19 +115,16 @@ pub(crate) fn hook(core: &Arc<Core>, asked: &Value) -> Option<String> {
     Some("The person was asked and did not allow this. Do the task another way, or say what you need in your reply.".into())
 }
 
-fn never(judged: Verdict) -> Verdict {
-    if matches!(judged, Verdict::Block(_)) { judged } else { Verdict::Allow }
-}
-
-fn guards(core: &Arc<Core>, id: &str, tool: &str, input: &Value, cwd: &str) -> Option<Verdict> {
-    let (reach, foreign) = (core.reach(id), core.runs_foreign_code(id));
+fn guards(core: &Arc<Core>, id: &str, tool: &str, input: &Value, cwd: &str, free: Option<bool>) -> Option<Verdict> {
+    let (reach, foreign, picks) = (core.reach(id), core.runs_foreign_code(id), core.picks(id).sandboxed());
+    let stops = |judge: &dyn Fn() -> Verdict| crate::gate::settle(crate::gate::under(&picks, judge), free);
     let command = input["command"].as_str().unwrap_or_default();
     let (project, closed, kind) = {
         let st = core.lock();
         let t = st.thread(id)?;
         let (project, closed) = (thread_dir(&st, t), foreign || t.walled || t.fixing());
         let bounds = crate::gate::Bounds::new(&project, &reach.open).closed(closed).contained();
-        let judged = if tool == "Bash" { Verdict::Allow } else { never(crate::gate::judge_for(t, tool, input, bounds)) };
+        let judged = if tool == "Bash" { Verdict::Allow } else { stops(&|| crate::gate::judge_for(t, tool, input, bounds)) };
         let kind = judged.max(crate::gate::publish_guard(t, tool, command)).max(crate::gate::fix_guard(t, tool, input, &project));
         (project, closed, kind)
     };
@@ -135,7 +132,7 @@ fn guards(core: &Arc<Core>, id: &str, tool: &str, input: &Value, cwd: &str) -> O
         return Some(kind);
     }
     let bounds = crate::gate::Bounds::new(&project, &reach.open).closed(closed).contained();
-    Some(kind.max(never(crate::gate::judge_command_in(command, bounds, Some(Path::new(cwd))))))
+    Some(kind.max(stops(&|| crate::gate::judge_command_in(command, bounds, Some(Path::new(cwd))))))
 }
 
 fn ask(core: &Arc<Core>, srv: &Arc<Server>, id: &str, number: u64, (tool, input): (&str, &Value), shell: Option<crate::state::ShellCommand>, why: &str) -> bool {

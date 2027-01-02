@@ -228,9 +228,9 @@ pub fn args(t: &Thread, prefs: &Settings, mcp_config: Option<&std::path::Path>, 
         settings["sandbox"]["filesystem"]["allowWrite"] = json!([if fence.temp_closed { &[] } else { &TEMP_FOLDERS[..] }, &PACKAGE_CACHES].concat());
     }
     if t.fixing() {
-        // Strangers' text started this: no network and no way out of the sandbox, whatever the person's or the project's settings allow.
+        // Strangers' text started this: no internet and no way out of the sandbox, whatever the person's or the project's settings allow.
         settings["sandbox"]["allowUnsandboxedCommands"] = json!(false);
-        settings["sandbox"]["network"] = json!({"deniedDomains": ["*"]});
+        settings["sandbox"]["network"] = json!({"deniedDomains": ["*"], "allowLocalBinding": t.fix_serves(fence.foreign)});
         settings["sandbox"]["failIfUnavailable"] = json!(true);
         // What it read must not reach later sessions as something Claude remembers.
         settings["autoMemoryEnabled"] = json!(false);
@@ -888,7 +888,7 @@ fn handle(core: &Arc<Core>, id: &str, proc: &Proc, v: &Value) {
                     let _ = proc.write(&deny_response(&request, &msg));
                     continue;
                 }
-                let verdict = crate::gate::judge_for(&who, &name, &input, crate::gate::Bounds::new(&cwd, &proc.reach.open).closed(proc.foreign));
+                let verdict = crate::gate::under(&core.picks(id), || crate::gate::judge_for(&who, &name, &input, crate::gate::Bounds::new(&cwd, &proc.reach.open).closed(proc.foreign)));
                 let free = core.runs_free(id);
                 let folder = cwd.clone();
                 let verdict = crate::gate::settle(verdict, free);
@@ -2184,7 +2184,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_fix_runs_without_network_user_settings_or_user_mcp_servers() {
+    fn a_fix_runs_without_internet_user_settings_or_user_mcp_servers() {
         let mut t = worker();
         let sandbox = |t: &Thread| serde_json::from_str::<Value>(args(t, &Settings::default(), None, None, &Fence::default(), false).last().unwrap()).unwrap()["sandbox"].clone();
         assert_eq!((&sandbox(&t)["network"]["allowLocalBinding"], &sandbox(&t)["enableWeakerNetworkIsolation"]), (&json!(true), &json!(true)));
@@ -2204,7 +2204,13 @@ pub(crate) mod tests {
             assert!(a.windows(2).any(|w| w[0] == "--disallowedTools" && w[1].contains("WebFetch,WebSearch")));
             assert_eq!((&sandbox(&t)["allowUnsandboxedCommands"], &sandbox(&t)["network"]["deniedDomains"]), (&json!(false), &json!(["*"])));
             assert_eq!(sandbox(&t)["failIfUnavailable"], json!(true));
-            assert!(["allowLocalBinding", "allowUnixSockets"].iter().all(|open| sandbox(&t)["network"].get(open).is_none()) && sandbox(&t)["filesystem"].get("allowWrite").is_none());
+            assert!(sandbox(&t)["network"].get("allowUnixSockets").is_none() && sandbox(&t)["filesystem"].get("allowWrite").is_none());
+            let serves = |t: &Thread, foreign| {
+                let settings: Value = serde_json::from_str(args(t, &Settings::default(), None, None, &Fence { foreign, ..Default::default() }, false).last().unwrap()).unwrap();
+                settings["sandbox"]["network"]["allowLocalBinding"] == true
+            };
+            let walled = Thread { walled: true, ..t.summary() };
+            assert_eq!((serves(&t, false), serves(&t, true), serves(&walled, false)), (true, false, false));
             assert!(sandbox(&t).get("enableWeakerNetworkIsolation").is_none());
             let fence = Fence { git: fix_denials("/web"), ..Default::default() };
             let a = args(&t, &Settings::default(), None, None, &fence, false);

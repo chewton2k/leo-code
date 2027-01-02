@@ -187,7 +187,7 @@ pub(crate) fn activity(t: &Thread) -> String {
 fn agent_sections(st: &State, seen_turn: &HashMap<String, u64>) -> [Vec<AgentRow>; AgentGroup::ALL.len()] {
     let mut sections: [Vec<AgentRow>; AgentGroup::ALL.len()] = std::array::from_fn(|_| Vec::new());
     let workers = st.workers_by_lead();
-    for t in st.threads.iter().filter(|t| !t.archived && !t.is_side_chat() && !t.is_worker()) {
+    for t in st.threads.iter().filter(|t| !t.archived && !t.settled && !t.is_side_chat() && !t.is_worker()) {
         let Some((project_name, false)) = st.place(t) else { continue };
         let crew = workers.get(t.id.as_str()).map(Vec::as_slice).unwrap_or_default();
         let asking = crew.iter().copied().find(|w| w.status == Status::WaitingApproval).filter(|_| t.status != Status::WaitingApproval);
@@ -672,6 +672,7 @@ mod tests {
                 thread("hidden project", "archive", "Failed", None),
                 thread("hidden thread", "one", "Running", None),
                 thread("chief", "", "Running", None),
+                thread("settled", "one", "Idle", Some("result")),
             ],
             ..State::default()
         };
@@ -685,6 +686,7 @@ mod tests {
         st.threads[2].harness.measuring = true;
         st.threads[6].last_turn_stopped = true;
         st.threads[10].archived = true;
+        st.threads[12].settled = true;
         st.threads[8].provider = Provider::Agy;
         st.threads[11].captain = Some(Captain { role: "Chief".into(), ..Default::default() });
         let sections = agent_sections(&st, &HashMap::from([("stopped".into(), 1)]));

@@ -8,16 +8,17 @@ use std::path::{Path, PathBuf};
 
 mod merge;
 mod rules;
+mod shipped;
 pub(crate) use merge::{asked_to_merge, may_merge_pull, merge_rule};
 use merge::MERGES;
 pub use rules::{Deed, Rule, Say, said, set};
 pub(crate) use rules::{deeds, is_main, loosened, ruled};
 use rules::REFUSED;
+pub use shipped::{Picks, SHIPPED, Shipped, shipped, under};
+use shipped::{ASKED, picked};
 
 /// Never run, whoever is watching: the agent is told why and keeps working.
 const BLOCK: &[(&str, &str)] = &[
-    ("sudo ", "needs root"),
-    ("doas ", "needs root"),
     ("mkfs", "formats a disk"),
     ("diskutil", "changes disks"),
     (":(){", "is a fork bomb"),
@@ -42,8 +43,6 @@ const ASK: &[(&str, &str)] = &[
     ("git stash clear", "deletes stashed work"),
     ("git filter-branch", "rewrites history"),
     ("git rebase", "rewrites history"),
-    ("chmod -r", "changes permissions recursively"),
-    ("chown -r", "changes ownership recursively"),
     ("killall", "kills processes"),
     ("kill -9", "kills processes"),
     ("pkill", "kills processes"),
@@ -82,8 +81,16 @@ impl Verdict {
     }
     /// The stricter of two verdicts.
     pub fn max(self, other: Verdict) -> Verdict {
-        let hard = |v: Verdict| matches!(v, Verdict::Ask(why) if HARD.contains(&why) || UNREADABLE.contains(&why));
-        if (other.rank(), hard(other)) > (self.rank(), hard(self)) { other } else { self }
+        picked(self).stricter(picked(other))
+    }
+
+    fn stricter(self, other: Verdict) -> Verdict {
+        let weight = |v: Verdict| match v {
+            Verdict::Ask(ASKED) => 1,
+            Verdict::Ask(why) if HARD.contains(&why) || UNREADABLE.contains(&why) => 2,
+            _ => 0,
+        };
+        if (other.rank(), weight(other)) > (self.rank(), weight(self)) { other } else { self }
     }
 }
 
@@ -100,13 +107,8 @@ fn shell_pipe(cmd: &str) -> Verdict {
         (words.last() == Some(&"<") || typed) && matches!(name.as_str(), "sh" | "bash" | "zsh" | "dash" | "ksh" | "source" | ".")
     });
     let runs = || fed(cmd) || piped_to_program(cmd);
-    if (lower.contains("curl") || lower.contains("wget")) && runs() {
-        Verdict::Block("runs a script downloaded from the internet")
-    } else if decodes(cmd) && runs() {
-        Verdict::Ask("runs a command leo cannot read")
-    } else {
-        Verdict::Allow
-    }
+    let fetched = if (lower.contains("curl") || lower.contains("wget")) && runs() { Verdict::Block("runs a script downloaded from the internet") } else { Verdict::Allow };
+    fetched.max(if decodes(cmd) && runs() { Verdict::Ask("runs a command leo cannot read") } else { Verdict::Allow })
 }
 
 fn decodes(cmd: &str) -> bool {
@@ -260,16 +262,16 @@ fn protected(word: &str, project: Bounds) -> Verdict {
             config = is(".config");
         }
         if path.contains("support/leo-code/mcp") {
-            verdict = verdict.max(Verdict::Block("touches Leo's phone access or agent tokens"));
+            verdict = verdict.stricter(Verdict::Block("touches Leo's phone access or agent tokens"));
         }
         if path.contains("support/leo-code/state") {
-            verdict = verdict.max(Verdict::Block("touches Leo's saved state"));
+            verdict = verdict.stricter(Verdict::Block("touches Leo's saved state"));
         }
         let rc = path.strip_prefix("~/.").is_some_and(|name| name.ends_with("rc") && !name.contains('/'));
         if (hit && home) || rc {
-            verdict = verdict.max(project.elsewhere("touches your SSH keys, shell or agent config"));
+            verdict = verdict.stricter(project.elsewhere("touches your SSH keys, shell or agent config"));
         } else if hit {
-            verdict = verdict.max(Verdict::Ask("touches repo metadata, agent config or secrets"));
+            verdict = verdict.stricter(Verdict::Ask("touches repo metadata, agent config or secrets"));
         }
     }
     verdict
@@ -417,7 +419,7 @@ impl<'a> Bounds<'a> {
 
 /// Resolve a deletion operand against its working directory, bounded by the thread's project.
 fn deletion_target(target: &str, project: Bounds, cwd: Option<&Path>) -> Result<PathBuf, Verdict> {
-    let ask = Verdict::Ask("deletes files");
+    let ask = Verdict::Ask(UNRESOLVED);
     let outside = Verdict::Block("deletes files outside the project");
     if target.starts_with('~') || target == "$HOME" || target.starts_with("$HOME/") || matches!(target, "/" | "/*") {
         return Err(outside);
@@ -433,6 +435,32 @@ fn deletion_target(target: &str, project: Bounds, cwd: Option<&Path>) -> Result<
         return Err(ask);
     }
     Ok(rel)
+}
+
+fn holds_kept(target: &str, cwd: Option<&Path>) -> Verdict {
+    let Some(home) = home_dir().map(|home| resolve(Path::new(&home))) else { return Verdict::Ask(UNRESOLVED) };
+    let path = match target.strip_prefix('~').or_else(|| target.strip_prefix("$HOME")) {
+        Some(rest) if rest.is_empty() || rest.starts_with('/') => home.join(rest.trim_start_matches('/')),
+        Some(_) => return Verdict::Ask(UNRESOLVED),
+        None => match cwd {
+            _ if target.starts_with('/') => target.into(),
+            Some(cwd) => cwd.join(target),
+            None => return Verdict::Ask(UNRESOLVED),
+        },
+    };
+    if path.to_string_lossy().contains(['$', '`', '{']) {
+        return Verdict::Ask(UNRESOLVED);
+    }
+    let parts = |path: &Path| path.components().map(|c| c.as_os_str().to_string_lossy().to_lowercase()).collect::<Vec<_>>();
+    let mut target = parts(&resolve(&path));
+    if target.starts_with(&["/", "system", "volumes", "data"].map(String::from)) {
+        target.drain(1..4);
+    }
+    let holds = |kept: &Path| target.iter().zip(&parts(kept)).all(|(part, name)| glob_matches(part.as_bytes(), name.as_bytes()));
+    if PROTECTED.iter().chain(&[".config/gh", "Library/Keychains", "Library/LaunchAgents"]).any(|name| holds(&home.join(name))) {
+        return Verdict::Block("touches your SSH keys, shell or agent config");
+    }
+    if holds(&resolve(&crate::store::Store::default_dir())) { Verdict::Block("touches Leo's saved state") } else { Verdict::Allow }
 }
 
 /// Flags that hand an interpreter its program inline: `python3 -c CODE`, `node -e CODE`.
@@ -545,7 +573,7 @@ fn judge_inline(code: &str, python: bool, project: Bounds, cwd: Option<&Path>) -
     });
     let mut verdict = commands.chain(named).fold(protected(code, project), Verdict::max);
     if code.to_lowercase().contains("tell app") && applescript_deletes(code) {
-        verdict = verdict.max(Verdict::Ask("deletes files"));
+        verdict = verdict.max(Verdict::Ask(UNRESOLVED));
     }
     if !deletes_or_moves(code) {
         return verdict;
@@ -557,6 +585,9 @@ fn judge_inline(code: &str, python: bool, project: Bounds, cwd: Option<&Path>) -
             }
             Err(Verdict::Block(_)) if (lit.starts_with('/') && !joined || lit.starts_with('~')) && !temp_path(lit) => {
                 verdict = verdict.max(project.elsewhere("runs inline code that deletes or moves files outside the project"));
+                if !project.contained {
+                    verdict = verdict.max(holds_kept(lit, cwd));
+                }
             }
             _ => {}
         }
@@ -567,7 +598,7 @@ fn judge_inline(code: &str, python: bool, project: Bounds, cwd: Option<&Path>) -
     }
     // A home path built at run time names no literal to check.
     if ["expanduser", "Path.home", "homedir", "HOME"].iter().any(|h| code.contains(h)) {
-        verdict = verdict.max(project.elsewhere("runs inline code that deletes or moves files in your home folder"));
+        verdict = verdict.max(project.elsewhere("runs inline code that deletes or moves files in your home folder")).max(Verdict::Ask(UNRESOLVED));
     }
     verdict
 }
@@ -619,7 +650,7 @@ fn move_verdict(source: &str, project: Bounds, cwd: Option<&Path>) -> Verdict {
         Ok(rel) if rel.as_os_str().is_empty() || under_git(&rel) || under_git(Path::new(source)) => Verdict::Block("moves the project or its history"),
         Ok(_) => Verdict::Allow,
         Err(Verdict::Block(_)) if scratch(source, project, cwd) => Verdict::Allow,
-        Err(Verdict::Block(_)) => Verdict::Block("moves files outside the project"),
+        Err(Verdict::Block(_)) => Verdict::Block("moves files outside the project").max(holds_kept(source, cwd)),
         Err(_) => Verdict::Ask("moves a path leo cannot resolve"),
     }
 }
@@ -633,7 +664,7 @@ fn under_git(path: &Path) -> bool {
 fn rm_verdict(targets: &[&str], project: Bounds, cwd: Option<&Path>) -> Verdict {
     let ask = Verdict::Ask("deletes files");
     if targets.is_empty() {
-        return ask;
+        return Verdict::Ask(UNRESOLVED);
     }
     // `*`, `**`, `?*` or `[!.]*` at the root is the whole project: only wildcards outside brackets.
     let everything = |rel: &Path| {
@@ -652,6 +683,7 @@ fn rm_verdict(targets: &[&str], project: Bounds, cwd: Option<&Path>) -> Verdict 
             || under_git(&rel) || under_git(Path::new(target)) => ask,
         Ok(_) => Verdict::Allow,
         Err(Verdict::Block(_)) if scratch(target, project, cwd) => Verdict::Allow,
+        Err(verdict @ Verdict::Block(_)) => verdict.max(holds_kept(target, cwd)),
         Err(verdict) => verdict,
     }).fold(Verdict::Allow, Verdict::max)
 }
@@ -661,6 +693,7 @@ fn find_deletion(args: &[&str], project: Bounds, cwd: Option<&Path>) -> Verdict 
     let local = |path: &str| {
         !path.contains(['*', '?', '[']) && !under_git(Path::new(path)) && deletion_target(path, project, cwd).is_ok_and(|rel| !under_git(&rel))
     };
+    let doubt = |path: &str| deletion_target(path, project, cwd).map_or(Verdict::Ask(UNRESOLVED), |_| ask);
     let root = |path: &str| deletion_target(path, project, cwd).is_ok_and(|rel| rel.as_os_str().is_empty());
     let mut words = args.iter().copied().peekable();
     let (mut explicit, mut whole) = (false, false);
@@ -669,7 +702,8 @@ fn find_deletion(args: &[&str], project: Bounds, cwd: Option<&Path>) -> Verdict 
             "-P" | "-E" | "-X" | "-d" | "-s" | "-x" | "--" => { words.next(); }
             "-f" => {
                 words.next();
-                let Some(path) = words.next().filter(|p| local(p)) else { return ask };
+                let path = words.next().unwrap_or("$");
+                if !local(path) { return doubt(path) }
                 whole |= root(path);
                 explicit = true;
             }
@@ -677,7 +711,7 @@ fn find_deletion(args: &[&str], project: Bounds, cwd: Option<&Path>) -> Verdict 
         }
     }
     while let Some(path) = words.next_if(|p| !p.starts_with('-') && !matches!(*p, "!" | "(")) {
-        if !local(path) { return ask }
+        if !local(path) { return doubt(path) }
         whole |= root(path);
         explicit = true;
     }
@@ -696,14 +730,14 @@ fn find_deletion(args: &[&str], project: Bounds, cwd: Option<&Path>) -> Verdict 
     // Without a start path find searches ".". Unrecognized leading options can supply other paths.
     if !explicit && (!local(".") || !matches!(words.peek(), Some(&("-delete" | "-exec" | "-execdir" | "-name" | "-iname" |
         "-type" | "-path" | "-maxdepth" | "-mindepth" | "!" | "(")))) {
-        return ask;
+        return Verdict::Ask(UNRESOLVED);
     }
     let mut verdict = floor;
     while let Some(word) = words.next() {
         match word {
-            "-follow" | "-files0-from" | "-L" | "-H" | "-ok" | "-okdir" => return verdict.max(ask),
+            "-follow" | "-files0-from" | "-L" | "-H" | "-ok" | "-okdir" => return verdict.max(Verdict::Ask(UNRESOLVED)),
             "-exec" | "-execdir" => {
-                if !words.next().is_some_and(|w| basename(w) == "rm") { return verdict.max(ask) }
+                if !words.next().is_some_and(|w| basename(w) == "rm") { return verdict.max(Verdict::Ask(UNRESOLVED)) }
                 // Fixed operands are independent of the paths found by find.
                 let base = if word == "-execdir" { None } else { cwd };
                 let mut options = true;
@@ -767,7 +801,7 @@ fn segment(segment: &str, project: Bounds, cwd: &mut Option<PathBuf>, read_only:
     }
     let deletes = |word: &String| word.split_whitespace().any(|w| w == "-delete" || w.starts_with("--delete") && name != "git");
     if cleaned.iter().any(deletes) && name != "find" && name != "eval" && !shell_script.is_some_and(|s| s.contains("-delete")) {
-        verdict = verdict.max(Verdict::Ask("deletes files"));
+        verdict = verdict.max(Verdict::Ask(UNRESOLVED));
     }
     let base = cwd.clone();
     // A command named by an expansion may itself change directory.
@@ -792,7 +826,7 @@ fn segment(segment: &str, project: Bounds, cwd: &mut Option<PathBuf>, read_only:
         elsewhere = args.drain(..i.min(args.len())).any(|w| w.starts_with("-C") || w.starts_with("--git-dir") || w.starts_with("--work-tree"));
     }
     if name == "osascript" && applescript_deletes(&shell_split(segment, char::is_whitespace).map(|w| dequote(w).unwrap_or_else(|| clean(w))).collect::<Vec<_>>().join(" ")) {
-        verdict = verdict.max(Verdict::Ask("deletes files"));
+        verdict = verdict.max(Verdict::Ask(UNRESOLVED));
     }
     if name == "kill" && args.iter().skip(1).any(|a| *a == "-1") {
         verdict = verdict.max(Verdict::Block("stops every program you have open"));
@@ -828,6 +862,7 @@ fn segment(segment: &str, project: Bounds, cwd: &mut Option<PathBuf>, read_only:
             exact.map_or_else(|| judge_text(script, project, cwd), |script| judge_command_in(&script, project, cwd))
         }),
         "eval" => judge_text(&args.join(" "), project, cwd),
+        "sudo" | "doas" => Verdict::Block("needs root").max(as_root(segment).map_or(Verdict::Ask("runs a command leo cannot read"), |plain| judge_text(&plain, project, cwd))),
         n if inline_flags(n).is_some_and(|flags| args.iter().any(|a| inline_flag(flags, a))) => {
             // The cleaned words lost every quote, including the program's own; read the raw word instead.
             let flags = inline_flags(n).unwrap_or_default();
@@ -849,11 +884,11 @@ fn segment(segment: &str, project: Bounds, cwd: &mut Option<PathBuf>, read_only:
             let targets: Vec<_> = args[..dashdash].iter().filter(|w| !w.starts_with('-')).chain(args.iter().skip(dashdash + 1)).copied().collect();
             if forceful {
                 let verdict = rm_verdict(&targets, project, cwd);
-                if xargs { verdict.max(Verdict::Ask("deletes files")) } else { verdict }
+                if xargs { verdict.max(Verdict::Ask(UNRESOLVED)) } else { verdict }
             } else {
                 // A plain rm takes single files: only one outside the project (and temp) is refused.
                 targets.iter().map(|t| match deletion_target(t, project, cwd) {
-                    Err(v @ Verdict::Block(_)) if !scratch(t, project, cwd) => v,
+                    Err(v @ Verdict::Block(_)) if !scratch(t, project, cwd) => v.max(holds_kept(t, cwd)),
                     _ => Verdict::Allow,
                 }).fold(Verdict::Allow, Verdict::max)
             }
@@ -871,11 +906,11 @@ fn segment(segment: &str, project: Bounds, cwd: &mut Option<PathBuf>, read_only:
         "chmod" | "chown" | "chgrp" if args.iter().any(|w| *w == "--recursive" || w.strip_prefix('-').is_some_and(|f| !f.starts_with('-') && f.contains('R'))) => {
             // The first operand is the mode or owner; the rest are what it changes.
             let operands: Vec<&str> = args.iter().filter(|w| !w.starts_with('-')).skip(1).copied().collect();
-            let outside = operands.iter().any(|t| matches!(deletion_target(t, project, cwd), Err(Verdict::Block(_))) && !scratch(t, project, cwd));
-            if outside { Verdict::Block("changes permissions outside the project") } else { Verdict::Allow }
+            operands.iter().filter(|t| matches!(deletion_target(t, project, cwd), Err(Verdict::Block(_))) && !scratch(t, project, cwd))
+                .fold(Verdict::Allow, |verdict, t| verdict.max(Verdict::Block("changes permissions outside the project")).max(holds_kept(t, cwd)))
         }
         "find" if segment.contains("-delete") || args.contains(&"-delete") || args.windows(2).any(|pair| matches!(pair[0], "-exec" | "-execdir") && basename(pair[1]) == "rm") => {
-            if xargs { Verdict::Ask("deletes files") } else { find_deletion(&args, project, cwd) }
+            if xargs { Verdict::Ask(UNRESOLVED) } else { find_deletion(&args, project, cwd) }
         }
         "git" if args.first() == Some(&"push") => push_verdict(&args[1..], cwd.filter(|_| !elsewhere)),
         "dd" if args.iter().any(|a| a.strip_prefix("of=/dev/").is_some_and(|d| !matches!(d, "null" | "stdout" | "stderr" | "tty") && !d.starts_with("fd/"))) => {
@@ -891,8 +926,9 @@ fn segment(segment: &str, project: Bounds, cwd: &mut Option<PathBuf>, read_only:
                 args.iter().skip(1).any(|a| *a == long || (a.starts_with('-') && !a.starts_with("--") && a.contains(short)))
             };
             let everything = || args.iter().skip(1).any(|a| matches!(*a, "." | "./" | ":/" | "*" | "./*"));
+            let here = !elsewhere && cwd.is_some_and(|cwd| project.inside(&resolve(cwd)).is_some()) && !prefix.iter().any(|w| w.starts_with("GIT_"));
             let git = match args.first().copied().filter(|_| name == "git") {
-                Some("clean") if flag('f', "--force") && !flag('n', "--dry-run") => Some("deletes untracked files"),
+                Some("clean") if flag('f', "--force") && !flag('n', "--dry-run") => Some(if here { "deletes untracked files" } else { UNRESOLVED }),
                 Some("checkout") if everything() => Some("discards uncommitted work"),
                 Some("restore") if everything() && (flag('W', "--worktree") || !flag('S', "--staged")) => Some("discards uncommitted work"),
                 Some("reset") if args.contains(&"--hard") => Some("discards uncommitted work"),
@@ -904,15 +940,91 @@ fn segment(segment: &str, project: Bounds, cwd: &mut Option<PathBuf>, read_only:
             let rehearsal = |why: &&str| {
                 *why == "publishes a package" && args.iter().filter(|a| a.contains("dry-run")).eq([&"--dry-run"]) && !args.contains(&"false")
             };
-            match (hit(BLOCK).filter(|_| !looks), hit(ASK).or(git).or_else(|| destroys(&name, &args)).filter(|why| !rehearsal(why))) {
-                (Some(why), _) => Verdict::Block(why),
-                (None, Some(why)) => Verdict::Ask(why),
-                _ if sql => Verdict::Ask("deletes database data"),
-                _ => Verdict::Allow,
-            }
+            let blocks = hit(BLOCK).filter(|_| !looks).map(Verdict::Block);
+            let asks = [hit(ASK), git, destroys(&name, &args), sql.then_some("deletes database data")].into_iter().flatten().filter(|why| !rehearsal(why)).map(Verdict::Ask);
+            blocks.into_iter().chain(asks).fold(Verdict::Allow, Verdict::max)
         }
     };
     verdict.max(own)
+}
+
+fn as_root(segment: &str) -> Option<String> {
+    let root = |w: &str| !assignment(w) && matches!(basename(&clean(w)).to_lowercase().as_str(), "sudo" | "doas");
+    let sent = |w: &str| Some(w.trim_start_matches(|c: char| c.is_ascii_digit())).filter(|w| w.starts_with(['<', '>']) && !w.starts_with("<<")).map(|w| w.trim_start_matches(['<', '>']).is_empty());
+    let mut words = shell_split(segment, char::is_whitespace).map(|w| w.trim_start_matches("\\\n")).filter(|w| !w.is_empty()).peekable();
+    if segment.split_whitespace().filter(|w| root(w)).count() > 8 {
+        return None;
+    }
+    let mut kept: Vec<&str> = std::iter::from_fn(|| words.next_if(|w| !root(w))).collect();
+    words.next()?;
+    let (mut shell, mut moved) = (false, false);
+    while let Some(word) = words.next_if(|w| assignment(w) || clean(w).starts_with('-') || sent(w).is_some()) {
+        let flag = clean(word);
+        if assignment(word) {
+            kept.push(word);
+        } else if let Some(split) = sent(word) {
+            if split {
+                words.next();
+            }
+        } else if flag == "--" {
+            break;
+        } else if let Some(long) = flag.strip_prefix("--") {
+            let name = long.split_once('=').map_or(long, |(name, _)| name);
+            moved |= matches!(name, "chdir" | "chroot" | "login");
+            match name {
+                "user" | "group" | "host" | "prompt" | "close-from" | "command-timeout" | "other-user" | "chdir" | "chroot" | "role" | "type" | "login-class" | "auth-type" => {
+                    if !long.contains('=') {
+                        words.next();
+                    }
+                }
+                "shell" | "login" => shell = true,
+                "askpass" | "background" | "bell" | "edit" | "help" | "set-home" | "list" | "no-update" | "non-interactive" | "preserve-env" | "preserve-groups"
+                | "remove-timestamp" | "reset-timestamp" | "stdin" | "validate" | "version" => {}
+                _ => return None,
+            }
+        } else {
+            for (at, letter) in flag.char_indices().skip(1) {
+                moved |= matches!(letter, 'D' | 'R' | 'i');
+                match letter {
+                    'u' | 'g' | 'h' | 'p' | 'C' | 'T' | 'U' | 'D' | 'R' | 'r' | 't' | 'c' | 'a' => {
+                        if at + 1 == flag.len() {
+                            words.next();
+                        }
+                        break;
+                    }
+                    's' | 'i' => shell = true,
+                    'A' | 'b' | 'B' | 'E' | 'e' | 'H' | 'K' | 'k' | 'l' | 'N' | 'n' | 'P' | 'S' | 'V' | 'v' | 'L' => {}
+                    _ => return None,
+                }
+            }
+        }
+    }
+    if moved {
+        kept.extend(["env", "-C", "/"]);
+    }
+    let mut run: Vec<&str> = words.collect();
+    if shell && run.first().is_none_or(|w| w.starts_with(['<', '>'])) {
+        run.insert(0, "sh");
+    }
+    let name = run.first().map(|w| basename(&clean(w)).to_lowercase()).unwrap_or_default();
+    let typed = |w: &&str| w.starts_with("<<<");
+    let unread = || run.iter().any(typed) || run[1..].iter().all(|w| w.starts_with('>') || w.starts_with('-') && (w.starts_with("--") || !w.contains('c')));
+    if name == "su" || matches!(name.as_str(), "sh" | "bash" | "zsh" | "dash" | "ksh") && unread() {
+        return None;
+    }
+    Some(kept.into_iter().chain(run).collect::<Vec<_>>().join(" "))
+}
+
+fn unrooted(cmd: &str) -> Option<String> {
+    let (mut plain, mut done) = (String::new(), 0);
+    for part in shell_split(cmd, |ch| matches!(ch, ';' | '&' | '|' | '\n' | '(' | ')')) {
+        let Some(bare) = Some(part).filter(|part| matches!(command_name(part).as_str(), "sudo" | "doas")).and_then(as_root) else { continue };
+        let at = part.as_ptr() as usize - cmd.as_ptr() as usize;
+        plain += &cmd[done..at];
+        plain += &bare;
+        done = at + part.len();
+    }
+    (done > 0).then(|| plain + &cmd[done..])
 }
 
 fn destroys(name: &str, args: &[&str]) -> Option<&'static str> {
@@ -923,10 +1035,10 @@ fn destroys(name: &str, args: &[&str]) -> Option<&'static str> {
         "docker" | "docker-compose" | "podman" if has(&["down"]) && has(&["-v", "--volumes"]) || first == "volume" && matches!(second, "rm" | "prune") => Some(DELETES_CLOUD),
         "terraform" | "tofu" | "terragrunt" if has(&["destroy", "-destroy", "--destroy"]) => Some(DELETES_CLOUD),
         "kubectl" | "oc" if has(&["delete"]) => Some(DELETES_CLOUD),
-        "crontab" if !args.contains(&"-l") => Some("changes scheduled jobs"),
+        "crontab" if !args.contains(&"-l") && first != "-r" => Some("changes scheduled jobs"),
         "helm" if matches!(first, "uninstall" | "delete") => Some(DELETES_CLOUD),
         "dropdb" => Some("deletes database data"),
-        "gh" if second == "delete" && first != "release"
+        "gh" if second == "delete" && !matches!(first, "release" | "repo")
             || first == "api" && (has(&["-XDELETE", "--method=DELETE"]) || args.windows(2).any(|w| matches!(w[0], "-X" | "--method") && w[1].eq_ignore_ascii_case("delete"))) => Some("deletes something on GitHub"),
         "yarn" if first == "publish" || first == "npm" && second == "publish" => Some("publishes a package"),
         "bun" | "poetry" | "uv" if first == "publish" => Some("publishes a package"),
@@ -987,7 +1099,8 @@ pub(crate) fn judge_command_in<'a>(cmd: &str, project: impl Into<Bounds<'a>>, cw
     let documents = documents(cmd);
     let programs = documents.programs.iter().map(|code| judge_inline(code, documents.python, project, cwd));
     let expanded = documents.expanded.iter().flat_map(|body| substitutions(body)).map(|inner| judge_text(inner, project, cwd));
-    programs.chain(expanded).fold(judge_text(&filled(&documents.rest), project, cwd), Verdict::max)
+    let bare = unrooted(cmd).map(|plain| judge_command_in(&plain, project, cwd));
+    programs.chain(expanded).chain(bare).fold(judge_text(&filled(&documents.rest), project, cwd), Verdict::max)
 }
 
 #[derive(Debug)]
@@ -1608,8 +1721,11 @@ fn edit_verdict(path: &str, project: Bounds) -> Verdict {
     }
 }
 
+const UNRESOLVED: &str = "deletes a path leo cannot check";
+
 const HARD: &[&str] = &[
     "deletes files",
+    UNRESOLVED,
     "discards uncommitted work",
     "deletes untracked files",
     "deletes stashed work",
@@ -1625,6 +1741,7 @@ const HARD: &[&str] = &[
     "changes scheduled jobs",
     "edits repo metadata, agent config or secrets",
     "makes something run on its own in the cloud",
+    ASKED,
 ];
 
 const UNREADABLE: &[&str] = &[
@@ -1797,8 +1914,12 @@ fn git_config_risk(cmd: &str, nested: bool) -> bool {
 /// installed is the exception: nothing of the repository's own would run unsandboxed.
 pub fn sandbox_escape<'a>(cmd: &str, cwd: &str, project: impl Into<Bounds<'a>>) -> Verdict {
     let project = project.into();
+    if let Some(plain) = unrooted(cmd) {
+        return Verdict::Ask("runs outside the sandbox").stricter(sandbox_escape(&plain, cwd, project));
+    }
     let cmd = &filled(&documents(cmd).rest);
-    readings(cmd).fold(escape_line(cmd, cwd, project), |verdict, bare| verdict.max(escape_line(&bare, cwd, project)))
+    let verdict = readings(cmd).fold(escape_line(cmd, cwd, project), |verdict, bare| verdict.stricter(escape_line(&bare, cwd, project)));
+    if verdict == Verdict::Allow { verdict } else { verdict.max(Verdict::Ask("runs outside the sandbox")) }
 }
 
 fn escape_line(cmd: &str, cwd: &str, project: Bounds) -> Verdict {
@@ -2011,7 +2132,7 @@ fn steers_later(path: &str, project: &str) -> bool {
     named || crate::git::loaded_in(project).iter().any(|loaded| target.starts_with(loaded))
 }
 
-/// While leo fixes a pull request, the text that started the turn came from strangers. Its sandbox has no network,
+/// While leo fixes a pull request, the text that started the turn came from strangers. Its sandbox has no internet,
 /// so this only has to keep the agent inside it: every tool or command leo does not know to stay there is refused.
 pub fn fix_guard(t: &Thread, tool: &str, input: &Value, project: &str) -> Verdict {
     if !t.fixing() {

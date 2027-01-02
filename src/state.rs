@@ -1381,6 +1381,10 @@ impl Thread {
         self.harness.pull.fixing.is_some()
     }
 
+    pub fn fix_serves(&self, foreign: bool) -> bool {
+        self.fixing() && !self.walled && !foreign
+    }
+
     /// Whether a finished fix has yet to be committed.
     pub fn uncommitted(&self) -> bool {
         self.harness.pull.fixing.as_ref().is_some_and(|f| f.from.is_some()) && self.status == Status::Idle && !self.last_turn_stopped
@@ -2590,7 +2594,7 @@ fn carve(wall: std::path::PathBuf, keep: &[std::path::PathBuf], walls: &mut Vec<
     }
 }
 
-/// Credentials under the home folder. A fix has no network, but what it reads could end up in the commit the person pushes.
+/// Credentials under the home folder. A fix has no internet, but what it reads could end up in the commit the person pushes.
 pub(crate) const SECRETS: [&str; 17] = [
     ".ssh", ".aws", ".gnupg", ".azure", ".kube", ".docker/config.json", ".config/gcloud", ".config/gh", ".netrc", ".git-credentials",
     ".npmrc", ".cargo/credentials.toml", ".codex/auth.json", ".copilot", ".claude/.credentials.json", ".gemini", "Library/Keychains",

@@ -5,11 +5,12 @@ use std::sync::MutexGuard;
 
 type Pastes = HashMap<String, String>;
 
-const SIZE: egui::Vec2 = egui::vec2(290.0, 320.0);
-const SMALLEST: egui::Vec2 = egui::vec2(260.0, 220.0);
+const SIZE: egui::Vec2 = egui::vec2(330.0, 360.0);
+const SMALLEST: egui::Vec2 = egui::vec2(280.0, 240.0);
 const MARGIN: f32 = 16.0;
-const HEAD: f32 = 32.0;
-const BESIDE_CLOSE: f32 = 16.0;
+const HEAD: f32 = 56.0;
+const BESIDE_CLOSE: f32 = 26.0;
+const TEXT: f32 = 12.5;
 const REFRESH: Duration = Duration::from_millis(100);
 const NOTE_STAYS: Duration = Duration::from_secs(4);
 
@@ -52,6 +53,7 @@ pub(super) struct Popout {
     card: Arc<Mutex<Card>>,
     at: Option<egui::Pos2>,
     moved_to: Option<(f32, f32)>,
+    size: egui::Vec2,
     focused: bool,
     visible: bool,
     acted: bool,
@@ -62,13 +64,14 @@ pub(super) struct Popout {
 
 impl Popout {
     fn follow(&mut self, info: &ViewportInfo, zoom: f32) -> bool {
-        let before = (self.focused, self.visible);
+        let before = (self.focused, self.visible, self.size);
+        self.size = info.inner_rect.map_or(self.size, |inner| inner.size());
         self.focused = info.focused.unwrap_or(false);
         self.visible = info.visible() != Some(false);
         if let Some(outer) = info.outer_rect.filter(|_| self.visible) {
             self.moved_to = Some((outer.min.x * zoom, outer.min.y * zoom));
         }
-        before != (self.focused, self.visible)
+        before != (self.focused, self.visible, self.size)
     }
 }
 
@@ -171,7 +174,7 @@ impl App {
         }
         self.put_popout_away();
         ctx.add_plugin(KeepTextures::default());
-        crate::mac::keep_windows_apart();
+        crate::mac::ready_for_popout();
         let zoom = ctx.zoom_factor();
         let saved = self.core.lock().settings.popout_pos;
         self.popout = Some(Popout {
@@ -179,6 +182,7 @@ impl App {
             card: Arc::default(),
             at: spot(saved, &crate::mac::screens(), SIZE * zoom).map(|(x, y)| egui::pos2(x / zoom, y / zoom)),
             moved_to: None,
+            size: SIZE,
             focused: false,
             visible: true,
             acted: false,
@@ -319,7 +323,8 @@ impl App {
             }
             return;
         }
-        crate::mac::dress_popout(pinned);
+        let (zoom, edge) = (f64::from(ctx.zoom_factor()), p().edge());
+        crate::mac::dress_popout(pinned, 16.0 * zoom, f64::from(HEAD) * zoom - 14.0, [edge.r(), edge.g(), edge.b()]);
         let revision = self.core.revision();
         if popout.revision != revision {
             popout.revision = revision;
@@ -505,11 +510,12 @@ fn draw(ui: &mut Ui, core: &Arc<Core>, id: &str, card: &mut Card) {
     let seen = look_at(&core.lock(), id);
     let Some(seen) = seen else { return };
     let asked = card.asks.len();
-    let margin = Margin { left: 12, right: 12, top: 0, bottom: 12 };
-    egui::CentralPanel::default().frame(Frame::new().fill(p().page).inner_margin(margin)).show(ui, |ui| {
+    let margin = Margin { left: 16, right: 16, top: 0, bottom: 16 };
+    egui::CentralPanel::default().frame(Frame::new().fill(p().ground).inner_margin(margin)).show(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
+        crate::theme::read_regular(ui);
+        ui.style_mut().text_styles.insert(egui::TextStyle::Body, crate::theme::reading(TEXT));
         head(ui, &seen, &mut card.asks);
-        status(ui, &seen.line, &mut card.asks);
         if seen.question.is_none() {
             egui::Panel::bottom("popout-reply").frame(Frame::NONE).show_separator_line(false).show(ui, |ui| reply_box(ui, id, &seen, card));
         }
@@ -528,29 +534,28 @@ fn head(ui: &mut Ui, seen: &Seen, asks: &mut Vec<Ask>) {
     ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), HEAD), Layout::right_to_left(Align::Center), |ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
         let (glyph, words) = if seen.pinned { (icon::PUSH_PIN, "Stays on top") } else { (icon::PUSH_PIN_SLASH, "Normal window") };
-        if toggle_button(ui, glyph, words, "", seen.pinned).clicked() {
+        if icon_button(ui, glyph, words, false, true).on_hover_text(words).clicked() {
             asks.push(Ask::Pin);
+        }
+        if matches!(seen.line, Line::Needs | Line::Failed(_)) && ui.add(secondary_button("Open")).on_hover_text("Open in Leo").clicked() {
+            asks.push(Ask::Open);
         }
         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
             if cfg!(target_os = "macos") {
                 ui.add_space(BESIDE_CLOSE);
             }
             agent_mark(ui, &seen.face, seen.provider, None);
-            let title = egui::Button::new(RichText::new(&seen.title).font(medium(13.5)).color(p().text)).frame(false).truncate();
-            if ui.add(title).on_hover_text("Open in Leo").clicked() {
-                asks.push(Ask::Open);
-            }
+            ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 34.0), Layout::top_down(Align::Min), |ui| {
+                ui.spacing_mut().button_padding = egui::Vec2::ZERO;
+                ui.spacing_mut().interact_size.y = 17.0;
+                let title = egui::Button::new(RichText::new(&seen.title).font(medium(TEXT)).color(p().text)).frame(false).truncate();
+                if ui.add(title).on_hover_text("Open in Leo").clicked() {
+                    asks.push(Ask::Open);
+                }
+                ui.style_mut().text_styles.insert(egui::TextStyle::Body, crate::theme::reading(11.5));
+                ui.horizontal(|ui| line_words(ui, &seen.line));
+            });
         });
-    });
-}
-
-fn status(ui: &mut Ui, line: &Line, asks: &mut Vec<Ask>) {
-    ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 32.0), Layout::right_to_left(Align::Center), |ui| {
-        ui.spacing_mut().item_spacing.x = 8.0;
-        if matches!(line, Line::Needs | Line::Failed(_)) && ui.add(secondary_button("Open")).on_hover_text("Open in Leo").clicked() {
-            asks.push(Ask::Open);
-        }
-        ui.with_layout(Layout::left_to_right(Align::Center), |ui| line_words(ui, line));
     });
 }
 
@@ -591,7 +596,7 @@ fn words(ui: &mut Ui, core: &Arc<Core>, id: &str, seen: &Seen, md: &mut egui_com
             mine(ui);
         }
         if let Some(question) = &seen.question {
-            ui.add(egui::Label::new(RichText::new(question).font(medium(14.0)).color(p().text)).wrap());
+            ui.add(egui::Label::new(RichText::new(question).font(medium(TEXT)).color(p().text)).wrap());
         }
         if let Some((asker, item)) = &seen.asks {
             super::thread::approval_card(ui, core, asker, item, None, false, room);
@@ -621,8 +626,8 @@ fn reply_box(ui: &mut Ui, id: &str, seen: &Seen, card: &mut Card) {
         composer::fold_pastes(ui, &mut card.pastes);
     }
     composer::handle_chip_keys(ui, edit_id, &mut card.draft, &mut card.pastes, composing);
-    ui.add_space(8.0);
-    Frame::new().fill(p().raised).corner_radius(10).inner_margin(Margin { left: 11, right: 6, top: 6, bottom: 6 }).show(ui, |ui| {
+    ui.add_space(12.0);
+    Frame::new().stroke(Stroke::new(1.0, p().edge())).corner_radius(10).inner_margin(Margin { left: 12, right: 6, top: 6, bottom: 6 }).show(ui, |ui| {
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             let width = (ui.available_width() - 34.0).max(40.0);
@@ -630,19 +635,21 @@ fn reply_box(ui: &mut Ui, id: &str, seen: &Seen, card: &mut Card) {
                 ui.set_width(width);
                 let Card { draft, pastes, .. } = &mut *card;
                 let pastes = &*pastes;
+                let air = ((28.0 - ui.fonts_mut(|f| f.row_height(&writing(13.0)))) / 2.0).round() as i8;
                 let mut layouter = |ui: &Ui, text: &dyn egui::TextBuffer, width: f32| {
                     let mut job = composer::draft_layout(text.as_str(), pastes, &HashSet::new(), false, p().text, width);
                     job.keep_trailing_whitespace = true;
+                    job.sections.iter_mut().for_each(|part| part.format.font_id.size = 13.0);
                     ui.fonts_mut(|f| f.layout_job(job))
                 };
                 egui::ScrollArea::vertical().id_salt(("popout-draft", id)).max_height(96.0).min_scrolled_height(28.0).show(ui, |ui| {
                     let edit = egui::TextEdit::multiline(draft)
                         .id(edit_id)
-                        .hint_text(RichText::new("Reply").font(writing(14.0)).color(p().faint))
-                        .font(writing(14.0))
+                        .hint_text(RichText::new("Reply").font(writing(13.0)).color(p().faint))
+                        .font(writing(13.0))
                         .layouter(&mut layouter)
                         .desired_rows(1)
-                        .margin(Margin::symmetric(0, 4))
+                        .margin(Margin::symmetric(0, air))
                         .frame(Frame::NONE)
                         .desired_width(f32::INFINITY);
                     ui.add(edit);
@@ -683,7 +690,7 @@ fn reply_box(ui: &mut Ui, id: &str, seen: &Seen, card: &mut Card) {
     }
     for note in notes {
         ui.add_space(6.0);
-        ui.add(egui::Label::new(RichText::new(note).size(12.5).color(p().faint)).wrap());
+        ui.add(egui::Label::new(RichText::new(note).size(11.5).color(p().faint)).wrap());
     }
 }
 

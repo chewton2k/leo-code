@@ -62,16 +62,18 @@ fn title(deed: &Deed) -> String {
         Deed::Connected => "Change things in connected apps".into(),
         Deed::Command(text) => text.clone(),
         Deed::App(_, action) => readable(action),
+        Deed::Shipped(_) => gate::shipped(deed).map_or_else(String::new, |group| group.title.into()),
     }
 }
 
 fn lines(above: &[Rule], own: &[Rule], asks_first: bool) -> Vec<Line> {
     let mut deeds: Vec<Deed> = Deed::BUILT_IN.to_vec();
     for rule in above.iter().chain(own) {
-        if !deeds.contains(&rule.deed) {
+        if rule.deed.is_own() && !deeds.contains(&rule.deed) {
             deeds.push(rule.deed.clone());
         }
     }
+    deeds.extend(gate::SHIPPED.iter().map(gate::Shipped::deed));
     let line = |deed: Deed| {
         let (mine, theirs) = (gate::said(own, &deed), gate::said(above, &deed));
         let added = mine.is_some() && theirs.is_none() && deed.is_own();
@@ -80,7 +82,12 @@ fn lines(above: &[Rule], own: &[Rule], asks_first: bool) -> Vec<Line> {
     deeds.into_iter().map(line).collect()
 }
 
-fn wanted(text: &str, say: Say) -> Result<String, &'static str> {
+fn start(deed: &Deed, asks_first: bool) -> Option<Say> {
+    let usual = deed.usual(asks_first);
+    (!deed.is_own() && usual == deed.usual(!asks_first)).then_some(usual)
+}
+
+fn wanted(text: &str, say: Say, rules: &[Rule]) -> Result<String, &'static str> {
     let text = text.trim().trim_start_matches("$ ").split_whitespace().collect::<Vec<_>>().join(" ");
     if text.is_empty() {
         return Err("Type a command");
@@ -91,8 +98,10 @@ fn wanted(text: &str, say: Say) -> Result<String, &'static str> {
     if text.contains([';', '|', '&', '<', '>', '`', '$', '(', '\n']) {
         return Err("Add one command at a time");
     }
-    if say == Say::Allow && matches!(gate::judge_command(&text, "/"), Verdict::Block(_)) {
-        return Err("Leo always blocks this one");
+    let blocked = |rules: &[Rule]| matches!(gate::under(&gate::Picks::new(rules, false), || gate::judge_command(&text, "/")), Verdict::Block(_));
+    if say == Say::Allow && blocked(rules) {
+        let open: Vec<Rule> = gate::SHIPPED.iter().filter(|group| group.takes(Say::Allow)).map(|group| Rule { deed: group.deed(), say: Say::Allow }).collect();
+        return Err(if blocked(&open) { "Leo always blocks this one" } else { "This is under Blocked. Move that rule first" });
     }
     Ok(text)
 }
@@ -109,7 +118,7 @@ impl App {
     fn place_rule(&self, deed: &Deed, say: Option<Say>) {
         let (above, _, asks_first) = self.rule_lists();
         let everywhere = self.rules.project.is_empty();
-        let usual = if everywhere { (!deed.is_own() && *deed != Deed::Connected).then(|| deed.usual(asks_first)) } else { gate::said(&above, deed).or_else(|| (!deed.is_own() && *deed != Deed::Connected).then(|| deed.usual(asks_first))) };
+        let usual = gate::said(&above, deed).filter(|_| !everywhere).or_else(|| start(deed, asks_first));
         let say = say.filter(|say| usual != Some(*say));
         self.core.update(|st| {
             let rules = if everywhere { Some(&mut st.settings.rules) } else { st.projects.iter_mut().find(|p| p.id == self.rules.project).map(|p| &mut p.overrides.rules) };
@@ -199,7 +208,7 @@ impl App {
             self.place_rule(&deed, to);
         }
         ui.add_space(24.0);
-        quiet(ui, "Always blocked: sudo, erasing disks, and scripts piped from the internet.", p().faint);
+        quiet(ui, "Codex works inside its own sandbox, so there it asks only to leave it, or when you change a rule here.", p().faint);
         ui.add_space(24.0);
     }
 
@@ -213,20 +222,26 @@ impl App {
         ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), ROW), Layout::right_to_left(Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 10.0;
             let (glyph, ink) = mark(line.say);
-            drop_list(ui, &format!("Move {name}"), (ico(glyph).size(14.0).color(ink), RichText::new(place(line.say)).size(13.0).color(p().text)), |ui| {
-                for (say, place, _) in PLACES {
-                    let (glyph, ink) = mark(say);
-                    if menu_choice(ui, Some(ico(glyph).size(15.0).color(ink).into()), place, "", say == line.say).clicked() {
-                        moved = Some(Some(say));
+            let shipped = gate::shipped(&line.deed);
+            if shipped.is_some_and(gate::Shipped::locked) {
+                ui.add_space(8.0);
+                ui.label(ico(icon::LOCK_SIMPLE).size(14.0).color(p().faint)).on_hover_text("Always blocked. This one can't be changed");
+            } else {
+                drop_list(ui, &format!("Move {name}"), (ico(glyph).size(14.0).color(ink), RichText::new(place(line.say)).size(13.0).color(p().text)), |ui| {
+                    for (say, place, _) in PLACES.into_iter().filter(|(say, ..)| shipped.is_none_or(|group| group.takes(*say))) {
+                        let (glyph, ink) = mark(say);
+                        if menu_choice(ui, Some(ico(glyph).size(15.0).color(ink).into()), place, "", say == line.say).clicked() {
+                            moved = Some(Some(say));
+                        }
                     }
-                }
-                if line.added {
-                    ui.separator();
-                    if menu_item(ui, icon::TRASH, "Remove", "", p().bad).clicked() {
-                        moved = Some(None);
+                    if line.added {
+                        ui.separator();
+                        if menu_item(ui, icon::TRASH, "Remove", "", p().bad).clicked() {
+                            moved = Some(None);
+                        }
                     }
-                }
-            });
+                });
+            }
             let back = if everywhere { "Put it back" } else { "Use the rule for all projects" };
             if line.changed && super::settings::tip_icon_button(ui, icon::ARROW_COUNTER_CLOCKWISE, back, true).clicked() {
                 moved = Some(None);
@@ -235,6 +250,7 @@ impl App {
                 let note = match &line.deed {
                     _ if line.added && !everywhere => "Only this project",
                     Deed::Merge if line.say == Say::Ask => "unless my message asks for it",
+                    Deed::Shipped(_) => shipped.map_or("", |group| group.example),
                     _ => "",
                 };
                 if let Deed::App(app, _) = &line.deed {
@@ -309,7 +325,8 @@ impl App {
         }
         ui.add_space(10.0);
         if add {
-            let deed = if adding.app { adding.act.clone().map(|(app, action)| Deed::App(app, action)).ok_or("") } else { wanted(&adding.text, adding.say).map(Deed::Command) };
+            let (above, own, _) = self.rule_lists();
+            let deed = if adding.app { adding.act.clone().map(|(app, action)| Deed::App(app, action)).ok_or("") } else { wanted(&adding.text, adding.say, &[own, above].concat()).map(Deed::Command) };
             match deed {
                 Ok(deed) => {
                     self.place_rule(&deed, Some(adding.say));
@@ -390,12 +407,39 @@ mod tests {
     }
 
     #[test]
-    fn a_typed_command_is_tidied_or_refused_with_a_reason() {
-        assert_eq!(wanted("  $ docker   push ", Say::Ask), Ok("docker push".into()));
-        for (text, say) in [("", Say::Ask), ("a && b", Say::Block), ("sudo rm", Say::Allow), ("x $(y)", Say::Ask)] {
-            assert!(wanted(text, say).is_err(), "{text}");
+    fn a_shipped_rule_goes_back_to_what_leo_ships() {
+        let dir = crate::core::tests::TestDir::new();
+        let (core, id) = crate::core::tests::thread(&dir);
+        let project = core.lock().thread(&id).unwrap().project.clone();
+        let mut app = App::new(core.clone(), core.store.lock().unwrap(), Default::default());
+        let [root, rebase] = ["root", "rebase"].map(|key| Deed::Shipped(key.into()));
+        let says = |deed: &Deed| gate::said(&core.lock().rules(&project), deed);
+        app.place_rule(&root, Some(Say::Ask));
+        assert_eq!(says(&root), Some(Say::Ask));
+        app.place_rule(&root, Some(Say::Block));
+        assert!(core.lock().settings.rules.is_empty(), "a rule put back where it starts is not kept");
+        for say in [Say::Ask, Say::Allow] {
+            app.place_rule(&rebase, Some(say));
+            assert_eq!(says(&rebase), Some(say), "a pick holds whichever way command approvals are set later");
         }
-        assert!(wanted("sudo", Say::Block).is_ok());
+        app.rules.project = project.clone();
+        app.place_rule(&rebase, Some(Say::Block));
+        assert_eq!(says(&rebase), Some(Say::Block));
+        app.place_rule(&rebase, None);
+        assert_eq!(says(&rebase), Some(Say::Allow), "a project goes back to the rule for all projects");
+    }
+
+    #[test]
+    fn a_typed_command_is_tidied_or_refused_with_a_reason() {
+        assert_eq!(wanted("  $ docker   push ", Say::Ask, &[]), Ok("docker push".into()));
+        for (text, say) in [("", Say::Ask), ("a && b", Say::Block), ("sudo rm", Say::Allow), ("x $(y)", Say::Ask)] {
+            assert!(wanted(text, say, &[]).is_err(), "{text}");
+        }
+        assert!(wanted("sudo", Say::Block, &[]).is_ok());
+        assert_eq!(wanted("sudo ls", Say::Allow, &[]), Err("This is under Blocked. Move that rule first"));
+        assert_eq!(wanted("cp x ~/.ssh/config", Say::Allow, &[]), Err("Leo always blocks this one"));
+        let root = Rule { deed: Deed::Shipped("root".into()), say: Say::Allow };
+        assert!(wanted("sudo ls", Say::Allow, std::slice::from_ref(&root)).is_ok() && wanted("sudo rm -rf ~", Say::Allow, &[root]).is_err());
     }
 
     #[test]
@@ -410,7 +454,7 @@ mod tests {
         let ctx = egui::Context::default();
         crate::theme::install(&ctx);
         for width in [380.0, 800.0] {
-            let input = || egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 1200.0))), ..Default::default() };
+            let input = || egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 3000.0))), ..Default::default() };
             let _ = ctx.run_ui(input(), |ui| app.rules_page(ui));
             let out = ctx.run_ui(input(), |ui| app.rules_page(ui));
             let text: Vec<String> = out.shapes.iter().filter_map(|s| if let egui::Shape::Text(t) = &s.shape { Some(t.galley.text().to_string()) } else { None }).collect();

@@ -747,6 +747,13 @@ fn online(mut config: sdk::rpc::SandboxConfig) -> sdk::rpc::SandboxConfig {
     config
 }
 
+fn serving(mut config: sdk::rpc::SandboxConfig) -> sdk::rpc::SandboxConfig {
+    if let Some(network) = config.user_policy.as_mut().and_then(|p| p.network.as_mut()) {
+        network.allow_local_network = Some(true);
+    }
+    config
+}
+
 async fn billed(client: &Client, session: &Session) -> Result<(), String> {
     let status = client
         .call("session.provider.getSelectedModelUsageStatus", Some(json!({"sessionId":session.id()})))
@@ -817,12 +824,14 @@ impl Host {
         let builtin = TOOLS.iter().chain(OPEN_TOOLS.iter().filter(|_| self.custom)).chain(AGENT_TOOLS.iter().filter(|_| delegates)).map(|tool| format!("builtin:{tool}"));
         let served = if self.servers().is_empty() { format!("mcp:{LEO_RUN}") } else { "mcp:*".into() };
         tools.available_tools = Some(builtin.chain([served]).collect());
+        let foreign = self.core.runs_foreign_code(&self.id);
         let (plan, fixing) = {
             let st = self.core.lock();
-            st.thread(&self.id).map(|t| (st.wall_plan(t, self.core.store.dir()), t.fixing())).unzip()
+            st.thread(&self.id).map(|t| (st.wall_plan(t, self.core.store.dir()), (t.fixing(), t.fix_serves(foreign)))).unzip()
         };
-        let (walls, fixing) = (plan.map(WallPlan::find).unwrap_or_default(), fixing.unwrap_or_default());
-        permissions.sandbox = Some(sandbox(cwd, endpoint.dir(), &walls, &self.core.reach(&self.id), fixing, self.custom, !self.core.temp_closed())?);
+        let (walls, (fixing, serves)) = (plan.map(WallPlan::find).unwrap_or_default(), fixing.unwrap_or_default());
+        let config = sandbox(cwd, endpoint.dir(), &walls, &self.core.reach(&self.id), fixing, self.custom, !self.core.temp_closed())?;
+        permissions.sandbox = Some(if serves { serving(config) } else { config });
         let _ = self.walls.set(walls);
         hooks.handlers = Some(self.clone());
         permissions.on_request = Some(self.clone());
@@ -947,7 +956,8 @@ impl Host {
             input["file_path"] = json!(file);
         }
         let cmd = input["command"].as_str().unwrap_or_default();
-        let verdict = gate::judge_for(&t, tool, &input, gate::Bounds::new(&cwd, &reach).closed(self.core.runs_foreign_code(&self.id)));
+        let bounds = gate::Bounds::new(&cwd, &reach).closed(self.core.runs_foreign_code(&self.id));
+        let verdict = gate::under(&self.core.picks(&self.id), || gate::judge_for(&t, tool, &input, bounds));
         let free = self.core.runs_free(&self.id);
         let known = (tool == "Bash" && !human)
             .then(|| ShellCommand { provider: Provider::Copilot, command: cmd.into(), cwd: cwd.clone(), outside_sandbox: false });
@@ -2453,6 +2463,7 @@ pub(crate) mod tests {
         assert_eq!(network(base(false, true)), json!({"allowOutbound":true,"allowLocalNetwork":true}));
         assert_eq!(network(base(false, false)), json!({"allowOutbound":false,"allowLocalNetwork":false}));
         assert_eq!(network(base(true, false)), json!({"allowOutbound":false,"allowLocalNetwork":false}));
+        assert_eq!(network(serving(base(true, false))), json!({"allowOutbound":false,"allowLocalNetwork":true}));
         let paths = |config, key: &str| serde_json::to_value(config).unwrap()["userPolicy"]["filesystem"][key].to_string();
         let real = gate::resolve(&dir.0);
         let named = |name: &str| json!(real.join(name)).to_string();
