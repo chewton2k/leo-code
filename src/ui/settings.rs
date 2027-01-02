@@ -262,47 +262,114 @@ fn shortened(name: &str) -> String {
     if name.chars().count() <= 20 { name.to_string() } else { name.chars().take(19).chain(['…']).collect() }
 }
 
-fn zoom_slider(ui: &mut Ui, zoom: &mut f32) {
-    ui.spacing_mut().item_spacing.x = 10.0;
-    let shown = percent_slider(ui, "Everything", zoom, 80.0..=150.0).0;
-    ui.add_sized([44.0, 20.0], egui::Label::new(RichText::new(format!("{shown:.0}%")).color(p().muted)));
+const ZOOM: std::ops::RangeInclusive<f32> = 80.0..=150.0;
+const KNOB: f32 = 8.0;
+
+#[derive(Clone, Copy)]
+struct ZoomDrag {
+    middle: f32,
+    offset: f32,
+    track: f32,
+    grab: f32,
+    pointer: f32,
+    scale: f32,
 }
 
-fn percent_slider(ui: &mut Ui, name: &str, value: &mut f32, range: std::ops::RangeInclusive<f32>) -> (f32, bool) {
-    let id = ui.id().with(("percent-slider", name));
-    let pass = ui.ctx().cumulative_pass_nr();
-    let held = ui.data(|d| d.get_temp::<(f32, u64)>(id)).filter(|(_, at)| at + 1 >= pass).map(|(percent, _)| percent);
-    let (low, high) = (*range.start(), *range.end());
-    let mut percent = held.unwrap_or(*value * 100.0).round().clamp(low, high);
+impl ZoomDrag {
+    fn percent(&self) -> f32 {
+        let missed = |percent: f32| {
+            let knob = self.offset + self.track * slider_fraction(percent, &ZOOM);
+            (self.middle + knob * percent / 100.0 + self.grab - self.pointer).abs()
+        };
+        (16..=30).map(|step| 5.0 * step as f32).min_by(|a, b| missed(*a).total_cmp(&missed(*b))).unwrap_or(100.0)
+    }
+}
+
+fn zoom_slider(ui: &mut Ui, zoom: &mut f32) {
+    ui.spacing_mut().item_spacing.x = 10.0;
+    let before = (*zoom * 100.0).round();
+    let mut percent = before;
+    let resp = slider_input(ui, "Everything", &mut percent, ZOOM);
+    let id = resp.id.with("zoom-drag");
+    if !resp.changed() || resp.drag_stopped() {
+        percent = before;
+    }
+    if let Some(at) = resp.interact_pointer_pos().filter(|_| resp.dragged()) {
+        let scale = ui.ctx().zoom_factor();
+        let moved = ui.input(|i| i.events.iter().rev().find_map(|e| if let egui::Event::PointerMoved(at) = e { Some(at.x) } else { None }));
+        let held = if resp.drag_started() { None } else { ui.data(|d| d.get_temp::<ZoomDrag>(id)) };
+        let mut drag = held.unwrap_or_else(|| {
+            let track = slider_track(&resp);
+            let middle = ui.ctx().content_rect().center().x;
+            let off = at.x - egui::lerp(track, slider_fraction(before, &ZOOM));
+            let grab = if off.abs() <= KNOB + 2.0 { off } else { 0.0 };
+            ZoomDrag { middle: middle * scale, offset: track.min - middle, track: track.span(), grab: grab * scale, pointer: at.x * scale, scale }
+        });
+        if let Some(x) = moved {
+            drag.pointer = x * drag.scale;
+        }
+        drag.scale = scale;
+        percent = drag.percent();
+        ui.data_mut(|d| d.insert_temp(id, drag));
+    }
+    paint_slider(ui, &resp, slider_fraction(percent, &ZOOM));
+    if percent != before {
+        *zoom = percent / 100.0;
+    }
+    ui.add_sized([44.0, 20.0], egui::Label::new(RichText::new(format!("{percent:.0}%")).color(p().muted)));
+}
+
+fn volume_slider(ui: &mut Ui, volume: &mut f32) -> bool {
+    let range = 0.0..=100.0;
+    let before = (*volume * 100.0).round();
+    let mut percent = before;
+    let resp = slider_input(ui, "Volume", &mut percent, range.clone());
+    if !resp.changed() {
+        percent = before;
+    }
+    paint_slider(ui, &resp, slider_fraction(percent, &range));
+    if percent != before {
+        *volume = percent / 100.0;
+    }
+    resp.drag_stopped() || resp.changed() && !resp.dragged()
+}
+
+fn slider_fraction(percent: f32, range: &std::ops::RangeInclusive<f32>) -> f32 {
+    ((percent - range.start()) / (range.end() - range.start())).clamp(0.0, 1.0)
+}
+
+fn slider_track(resp: &egui::Response) -> egui::Rangef {
+    resp.rect.x_range().shrink(resp.rect.height() / 2.5)
+}
+
+fn slider_input(ui: &mut Ui, name: &str, percent: &mut f32, range: std::ops::RangeInclusive<f32>) -> egui::Response {
     let resp = ui
         .scope(|ui| {
+            ui.set_opacity(0.0);
             ui.spacing_mut().slider_width = 180.0;
-            ui.spacing_mut().slider_rail_height = 4.0;
-            let visuals = ui.visuals_mut();
-            visuals.selection.bg_fill = p().muted;
-            visuals.widgets.inactive.bg_fill = p().tint;
-            ui.add(egui::Slider::new(&mut percent, range).step_by(5.0).show_value(false).trailing_fill(true))
+            ui.add(egui::Slider::new(percent, range).step_by(5.0).show_value(false).handle_shape(egui::style::HandleShape::Circle))
         })
         .inner;
-    resp.widget_info(|| egui::WidgetInfo::slider(ui.is_enabled(), f64::from(percent), name));
-    let inset = resp.rect.height() / 2.5;
-    let x = egui::lerp(resp.rect.left() + inset..=resp.rect.right() - inset, (percent - low) / (high - low));
-    let knob = egui::pos2(x, resp.rect.center().y);
-    ui.painter().circle_filled(knob, 8.0, p().text);
-    if resp.has_focus() {
-        ui.painter().circle_stroke(knob, 11.0, Stroke::new(2.0, p().text));
-    }
-    let moved = held.is_some() || resp.changed();
-    let shown = if moved { percent } else { *value * 100.0 };
+    resp.widget_info(|| egui::WidgetInfo::slider(ui.is_enabled(), f64::from(*percent), name));
+    resp
+}
+
+fn paint_slider(ui: &Ui, resp: &egui::Response, fraction: f32) {
+    let (track, y) = (slider_track(resp), resp.rect.center().y);
+    let knob = egui::pos2(egui::lerp(track, fraction), y);
+    let rail = egui::Rect::from_x_y_ranges(track, y - 2.0..=y + 2.0);
+    ui.painter().rect_filled(rail, 2, p().tint);
+    ui.painter().rect_filled(rail.with_max_x(knob.x), 2, p().muted);
+    ui.painter().circle_filled(knob, KNOB, p().text);
+    let by_mouse = resp.id.with("by-mouse");
     if resp.dragged() {
-        ui.data_mut(|d| d.insert_temp(id, (percent, pass)));
-    } else {
-        ui.data_mut(|d| d.remove::<(f32, u64)>(id));
-        if moved {
-            *value = percent / 100.0;
-        }
+        ui.data_mut(|d| d.insert_temp(by_mouse, true));
+    } else if !resp.has_focus() || resp.changed() && !resp.drag_stopped() {
+        ui.data_mut(|d| d.remove::<bool>(by_mouse));
     }
-    (shown, moved && !resp.dragged())
+    if resp.has_focus() && ui.data(|d| d.get_temp::<bool>(by_mouse)).is_none() {
+        ui.painter().circle_stroke(knob, KNOB + 3.0, Stroke::new(2.0, p().text));
+    }
 }
 
 fn text_size_box(ui: &mut Ui, size: &mut f32) {
@@ -338,7 +405,7 @@ fn text_size_box(ui: &mut Ui, size: &mut f32) {
 
 const LEAD_MIN: f32 = 220.0;
 
-fn setting_choice(ui: &mut Ui, first: bool, lead: impl FnOnce(&mut Ui), control: impl FnOnce(&mut Ui)) {
+pub(super) fn setting_choice(ui: &mut Ui, first: bool, lead: impl FnOnce(&mut Ui), control: impl FnOnce(&mut Ui)) {
     if !first {
         let r = ui.cursor();
         ui.painter().hline(r.x_range(), r.min.y, Stroke::new(1.0, p().line));
@@ -1678,7 +1745,7 @@ impl App {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 10.0;
                             ui.label(ico(icon::SPEAKER_LOW).color(p().muted));
-                            hear |= percent_slider(ui, "Volume", &mut next.sound_volume, 0.0..=100.0).1;
+                            hear |= volume_slider(ui, &mut next.sound_volume);
                             ui.label(ico(icon::SPEAKER_HIGH).color(p().muted));
                         });
                     },
@@ -3887,40 +3954,94 @@ mod tests {
     }
 
     #[test]
-    fn the_zoom_waits_for_release_and_a_typed_chat_size_stays_in_range() {
+    fn dragging_the_zoom_resizes_live_and_the_knob_stays_under_the_pointer() {
         let ctx = egui::Context::default();
         crate::theme::install(&ctx);
         ctx.all_styles_mut(|s| s.animation_time = 0.0);
-        let frame = |zoom: &mut f32, size: &mut f32, events| {
+        let window = egui::vec2(1400.0, 300.0);
+        let (mut zoom, mut knob) = (1.0_f32, 0.0);
+        let mut frame = |zoom: &mut f32, screen: Option<f32>, button: Option<bool>| {
+            let scale = ctx.zoom_factor();
+            let at = egui::pos2(screen.unwrap_or(0.0) / scale, 10.0);
+            let mut events = Vec::new();
+            if screen.is_some() {
+                events.push(egui::Event::PointerMoved(at));
+            }
+            if let Some(pressed) = button {
+                events.push(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() });
+            }
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, window / scale)), events, ..Default::default() };
+            let _ = ctx.run_ui(input, |ui| {
+                let left = ui.ctx().content_rect().center().x + 100.0;
+                let row = egui::Rect::from_min_size(egui::pos2(left, 0.0), egui::vec2(260.0, 20.0));
+                let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(row).layout(Layout::left_to_right(Align::Center)));
+                zoom_slider(&mut ui, zoom);
+                let inset = row.height() / 2.5;
+                knob = egui::lerp(left + inset..=left + 180.0 - inset, slider_fraction(*zoom * 100.0, &ZOOM)) * ui.ctx().zoom_factor();
+                ui.ctx().set_zoom_factor(*zoom);
+            });
+            knob
+        };
+        frame(&mut zoom, None, None);
+        let start = frame(&mut zoom, None, None);
+        frame(&mut zoom, Some(start), None);
+        frame(&mut zoom, Some(start), Some(true));
+        assert_eq!(zoom, 1.0);
+        let mut last = zoom;
+        for step in 1..=12 {
+            let pointer = start + 10.0 * step as f32;
+            frame(&mut zoom, Some(pointer), None);
+            let live = zoom;
+            assert!(live >= last, "went back from {last} to {live}");
+            for _ in 0..4 {
+                let knob = frame(&mut zoom, None, None);
+                assert_eq!(zoom, live, "moved while the pointer was still");
+                assert!((knob - pointer).abs() < 20.0, "knob at {knob}, pointer at {pointer}");
+            }
+            last = live;
+        }
+        assert!(zoom > 1.15, "{zoom}");
+        frame(&mut zoom, Some(0.0), None);
+        frame(&mut zoom, None, None);
+        assert_eq!(zoom, 0.8);
+        frame(&mut zoom, Some(1390.0), None);
+        frame(&mut zoom, None, Some(false));
+        assert_eq!(zoom, 1.5);
+        frame(&mut zoom, Some(0.0), None);
+        frame(&mut zoom, None, None);
+        assert_eq!(zoom, 1.5);
+        zoom = 0.5;
+        frame(&mut zoom, None, None);
+        frame(&mut zoom, None, None);
+        assert_eq!(zoom, 0.5, "only showing the slider keeps a size set with the keyboard");
+    }
+
+    #[test]
+    fn a_typed_chat_size_stays_in_range() {
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        ctx.all_styles_mut(|s| s.animation_time = 0.0);
+        let frame = |size: &mut f32, events| {
             let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 200.0))), events, ..Default::default() };
             let _ = ctx.run_ui(input, |ui| {
-                ui.horizontal(|ui| zoom_slider(ui, zoom));
                 ui.horizontal(|ui| text_size_box(ui, size));
             });
         };
         let press = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
-        let (mut zoom, mut size) = (1.0, 14.0);
-        frame(&mut zoom, &mut size, vec![]);
-        let (from, to) = (egui::pos2(60.0, 10.0), egui::pos2(300.0, 10.0));
-        frame(&mut zoom, &mut size, vec![egui::Event::PointerMoved(from), press(from, true)]);
-        frame(&mut zoom, &mut size, vec![egui::Event::PointerMoved(to)]);
-        assert_eq!(zoom, 1.0);
-        frame(&mut zoom, &mut size, vec![press(to, false)]);
-        frame(&mut zoom, &mut size, vec![]);
-        assert_eq!(zoom, 1.5);
+        let mut size = 14.0;
+        frame(&mut size, vec![]);
 
-        let number = egui::pos2(25.0, 45.0);
+        let number = egui::pos2(25.0, 15.0);
         for (typed, wanted) in [("19", 19.0), ("400", 24.0), ("2", 11.0), ("abc", 11.0)] {
-            frame(&mut zoom, &mut size, vec![egui::Event::PointerMoved(number), press(number, true)]);
-            frame(&mut zoom, &mut size, vec![press(number, false)]);
-            frame(&mut zoom, &mut size, vec![]);
-            frame(&mut zoom, &mut size, vec![egui::Event::Text(typed.into())]);
+            frame(&mut size, vec![egui::Event::PointerMoved(number), press(number, true)]);
+            frame(&mut size, vec![press(number, false)]);
+            frame(&mut size, vec![]);
+            frame(&mut size, vec![egui::Event::Text(typed.into())]);
             let enter = egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() };
-            frame(&mut zoom, &mut size, vec![enter]);
-            frame(&mut zoom, &mut size, vec![]);
+            frame(&mut size, vec![enter]);
+            frame(&mut size, vec![]);
             assert_eq!(size, wanted, "{typed}");
         }
-        assert_eq!(zoom, 1.5);
     }
 
     #[test]

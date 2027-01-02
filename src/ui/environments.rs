@@ -123,6 +123,28 @@ fn identity(ui: &Ui, rect: egui::Rect, glyph: &str, name: &str, status: &str, do
     text.text(at, egui::Align2::LEFT_CENTER, status, egui::FontId::proportional(12.0), p().faint);
 }
 
+fn opened_body(ui: &mut Ui, fold: egui::Id, key: &str, row: egui::Rect, open: bool, content: impl FnOnce(&mut Ui)) {
+    disclosure_body(ui, fold, open, |ui| {
+        ui.push_id(key, |ui| {
+            let inset = identity_tile(row).right() + 12.0 - ui.max_rect().left();
+            Frame::new().inner_margin(Margin { left: inset as i8, bottom: 8, ..Margin::ZERO }).show(ui, content);
+        });
+    });
+}
+
+fn row_setting(ui: &mut Ui, first: bool, label: &str, note: &str, control: impl FnOnce(&mut Ui)) {
+    super::settings::setting_choice(
+        ui,
+        first,
+        |ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            ui.label(RichText::new(label).color(p().text));
+            quiet(ui, note, p().faint);
+        },
+        control,
+    );
+}
+
 fn action_button(glyph: &str, text: &str, color: Color32) -> egui::Button<'static> {
     egui::Button::new((ico(glyph).color(color), RichText::new(text.to_string()).color(color))).corner_radius(8).min_size(egui::vec2(0.0, 32.0))
 }
@@ -258,41 +280,31 @@ impl App {
                     } else {
                         open
                     };
-                    disclosure_body(ui, fold_id, next_open, |ui| {
-                        ui.push_id(&mac.id, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.add_space(40.0);
-                                ui.vertical(|ui| {
-                                    ui.add_space(4.0);
-                                    let version = if mac.version.is_empty() { "unknown".to_string() } else { format!("v{}", mac.version) };
-                                    let (_, seen) = last_seen(mac.seen, now);
-                                    quiet(ui, &format!("Tailscale name: {} · Version: {version}", mac.host), p().muted);
-                                    quiet(ui, &format!("Access on {}: {} · {seen}", mac.name, mac.level.label()), p().faint);
-                                    ui.add_space(10.0);
-                                    let mut mac_notify = mac.notify;
-                                    switch_row(ui, "Notify me about it", "Approvals, finished and failed runs", &mut mac_notify);
-                                    if mac_notify != mac.notify
-                                        && let Some(remote) = remote
-                                        && let Err(why) = remote.set_mac_notify(&core, &mac.id, mac_notify)
-                                    {
-                                        self.toast_as(Tone::Bad, format!("Could not save the change: {why}"));
-                                    }
-                                    ui.add_space(10.0);
-                                    ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 8.0;
-                                        if reloading(ui, icon::ARROW_COUNTER_CLOCKWISE, matches!(state, MacState::Checking), |ui| ui.add_enabled(ready, action_button(icon::ARROW_COUNTER_CLOCKWISE, "Check status", p().text))).clicked()
-                                            && let Some(remote) = remote
-                                        {
-                                            self.environments.last_refresh = Some(Instant::now());
-                                            remote.refresh_mac_statuses(&core);
-                                        }
-                                        if ui.add(action_button(icon::TRASH, "Remove", p().danger)).clicked() {
-                                            self.environments.removing_mac = Some(mac.id.clone());
-                                        }
-                                    });
-                                    ui.add_space(14.0);
-                                });
-                            });
+                    opened_body(ui, fold_id, &mac.id, rect, next_open, |ui| {
+                        let (_, seen) = last_seen(mac.seen, now);
+                        let version = if mac.version.is_empty() { "version unknown".to_string() } else { format!("v{}", mac.version) };
+                        row_setting(ui, true, "Connection", &format!("{} · {version} · {seen}", mac.host), |ui| {
+                            if reloading(ui, icon::ARROW_COUNTER_CLOCKWISE, matches!(state, MacState::Checking), |ui| ui.add_enabled(ready, action_button(icon::ARROW_COUNTER_CLOCKWISE, "Check status", p().text))).clicked()
+                                && let Some(remote) = remote
+                            {
+                                self.environments.last_refresh = Some(Instant::now());
+                                remote.refresh_mac_statuses(&core);
+                            }
+                        });
+                        let mut mac_notify = mac.notify;
+                        row_setting(ui, false, "Notify me about it", "Approvals, finished and failed runs", |ui| {
+                            switch(ui, "Notify me about it", &mut mac_notify);
+                        });
+                        if mac_notify != mac.notify
+                            && let Some(remote) = remote
+                            && let Err(why) = remote.set_mac_notify(&core, &mac.id, mac_notify)
+                        {
+                            self.toast_as(Tone::Bad, format!("Could not save the change: {why}"));
+                        }
+                        row_setting(ui, false, "Remove this Mac", "Its threads leave Leo here. Nothing on it is deleted.", |ui| {
+                            if ui.add(action_button(icon::TRASH, "Remove", p().danger)).clicked() {
+                                self.environments.removing_mac = Some(mac.id.clone());
+                            }
                         });
                     });
                 }
@@ -338,7 +350,7 @@ impl App {
                     }
                     let caret = egui::pos2(rect.right() - 8.0, rect.center().y);
                     disclosure_caret(ui, egui::Rect::from_center_size(caret, egui::Vec2::splat(16.0)), openness, p().faint, 12.0);
-                    let level = ui.painter().text(caret - egui::vec2(20.0, 0.0), egui::Align2::RIGHT_CENTER, device.level.label(), medium(13.0), p().muted);
+                    let level = ui.painter().text(caret - egui::vec2(20.0, 0.0), egui::Align2::RIGHT_CENTER, device.level.label(), medium(13.0), p().muted.gamma_multiply(1.0 - openness));
                     let (connected, seen) = last_seen(device.seen, now);
                     let kind_label = if device.is_mac() { format!("Mac · {seen}") } else { seen };
                     identity(ui, rect, device_icon(device.is_mac(), &device.name), &device.name, &kind_label, connected.then(|| p().good), level.left() - 12.0);
@@ -348,43 +360,44 @@ impl App {
                     } else {
                         open
                     };
-                    disclosure_body(ui, fold_id, next_open, |ui| {
-                        ui.push_id(&device.id, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.add_space(40.0);
-                                ui.vertical(|ui| {
-                                    ui.add_space(4.0);
-                                    let mut chosen = device.level;
-                                    if choice(ui, &mut chosen, &levels())
-                                        && let Some(remote) = remote
-                                        && let Err(why) = remote.set_level(&core, &device.id, chosen)
-                                    {
-                                        self.toast_as(Tone::Bad, format!("Could not save the change: {why}"));
+                    opened_body(ui, fold_id, &device.id, rect, next_open, |ui| {
+                        let mut chosen = device.level;
+                        row_setting(ui, true, "Access", device.level.note(), |ui| {
+                            let button = drop_button(ui, &format!("Access for {}", device.name), RichText::new(chosen.label()).color(p().text));
+                            egui::Popup::menu(&button).align(egui::RectAlign::BOTTOM_END).show(|ui| {
+                                menu_list(ui);
+                                for (level, label) in levels() {
+                                    if menu_check(ui, label, level == device.level).on_hover_text(level.note()).clicked() {
+                                        chosen = level;
                                     }
-                                    ui.add_space(8.0);
-                                    quiet(ui, device.level.note(), p().faint);
-                                    ui.add_space(12.0);
-                                    if !device.is_mac() && device.level == Level::Approve {
-                                        let mut terminal = device.terminal;
-                                        let row = switch_row(ui, "Terminal", "Run any command on this Mac, as you", &mut terminal);
-                                        self.hot.insert("device-terminal", row.rect);
-                                        if terminal && !device.terminal {
-                                            self.environments.allowing_terminal = Some(device.id.clone());
-                                        } else if !terminal && device.terminal
-                                            && let Some(remote) = remote
-                                            && let Err(why) = remote.set_terminal(&core, &device.id, false)
-                                        {
-                                            self.toast_as(Tone::Bad, format!("Could not save the change: {why}"));
-                                        }
-                                        ui.add_space(12.0);
-                                    }
-                                    let remove = ui.add(action_button(icon::TRASH, "Remove", p().danger));
-                                    if remove.clicked() {
-                                        self.environments.removing_device = Some(device.id.clone());
-                                    }
-                                    ui.add_space(14.0);
-                                });
+                                }
                             });
+                        });
+                        if chosen != device.level
+                            && let Some(remote) = remote
+                            && let Err(why) = remote.set_level(&core, &device.id, chosen)
+                        {
+                            self.toast_as(Tone::Bad, format!("Could not save the change: {why}"));
+                        }
+                        if !device.is_mac() && device.level == Level::Approve {
+                            let mut terminal = device.terminal;
+                            row_setting(ui, false, "Terminal", "Run any command on this Mac, as you", |ui| {
+                                switch(ui, "Terminal", &mut terminal);
+                                self.hot.insert("device-terminal", ui.min_rect());
+                            });
+                            if terminal && !device.terminal {
+                                self.environments.allowing_terminal = Some(device.id.clone());
+                            } else if !terminal && device.terminal
+                                && let Some(remote) = remote
+                                && let Err(why) = remote.set_terminal(&core, &device.id, false)
+                            {
+                                self.toast_as(Tone::Bad, format!("Could not save the change: {why}"));
+                            }
+                        }
+                        row_setting(ui, false, "Remove this device", "It is signed out and has to pair again", |ui| {
+                            if ui.add(action_button(icon::TRASH, "Remove", p().danger)).clicked() {
+                                self.environments.removing_device = Some(device.id.clone());
+                            }
                         });
                     });
                 }
