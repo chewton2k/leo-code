@@ -1,5 +1,6 @@
 use super::details::{counts, name, take};
 use super::*;
+use filters::{Name, Piece};
 use crate::git::RepoState;
 use crate::github::{PullInfo, PullList};
 
@@ -260,46 +261,32 @@ impl App {
         let repos = self.project_repos();
         let shown = self.git_project_id().filter(|_| !(all && !self.repos.narrowed));
         let shown = repos.iter().find(|p| Some(&p.id) == shown.as_ref()).cloned();
-        let label = shown.as_ref().map_or("All repos", |p| p.name.as_str()).to_string();
-        let width = ui.painter().layout_no_wrap(label.clone(), medium(13.0), p().text).size().x.min(180.0) + if shown.is_some() { 64.0 } else { 40.0 };
-        let width = width.min(ui.available_width());
-        ui.allocate_ui(egui::vec2(width, 30.0), |ui| {
-            ui.painter().rect_filled(ui.max_rect(), 8, p().tint);
-            let button = row_of(ui, 30.0, "Choose a repo", false, 0.0, |ui| {
-                if let Some(repo) = &shown {
-                    self.project_badge(ui, repo, 16.0, Sense::hover());
-                }
-                ui.add(egui::Label::new(RichText::new(&label).font(medium(13.0)).color(p().text)).truncate());
-                ui.label(ico(icon::CARET_DOWN).size(12.0).color(p().faint));
-            });
-            self.hot.insert("repo-picker", button.rect);
-            egui::Popup::menu(&button).width(280.0).show(|ui| {
-                menu_rows(ui);
-                ui.set_width(280.0);
-                ui.spacing_mut().item_spacing.y = 1.0;
-                if all && row_of(ui, 32.0, "All repos", shown.is_none(), 0.0, |ui| name(ui, "All repos")).clicked() {
-                    self.repos.narrowed = false;
-                    ui.close();
-                }
-                egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
-                    for repo in &repos {
-                        let on = shown.as_ref().is_some_and(|p| p.id == repo.id);
-                        let row = row_of(ui, 32.0, &repo.name, on, 0.0, |ui| {
-                            self.project_badge(ui, repo, 16.0, Sense::hover());
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if on {
-                                    ui.label(ico(icon::CHECK).size(13.0).color(p().text));
-                                }
-                                ui.with_layout(Layout::left_to_right(Align::Center), |ui| self.repo_line(ui, repo));
-                            });
-                        });
-                        if row.clicked() {
-                            self.pick_repo(&repo.id);
-                            self.repos.narrowed = true;
-                            ui.close();
-                        }
+        let pieces = match &shown {
+            Some(repo) => vec![Piece::Project(Box::new(repo.clone())), Piece::Words(repo.name.clone())],
+            None => vec![Piece::Icon(icon::STACK, p().muted), Piece::Words("All repos".into())],
+        };
+        let button = self.filter_button(ui, Name { label: "Choose a repo", hint: "Choose a repo", drops: true }, &pieces);
+        self.hot.insert("repo-picker", button.rect);
+        egui::Popup::menu(&button).show(|ui| {
+            menu_list(ui);
+            ui.set_width(264.0);
+            if all && menu_choice(ui, Some(ico(icon::STACK).size(15.0).color(p().muted).into()), "All repos", "", shown.is_none()).clicked() {
+                self.repos.narrowed = false;
+                ui.close();
+            }
+            menu_scroll(ui, |ui| {
+                for repo in &repos {
+                    let on = shown.as_ref().is_some_and(|p| p.id == repo.id);
+                    let row = menu_row(ui, &repo.name, on, |ui| {
+                        self.project_badge(ui, repo, 16.0, Sense::hover());
+                        self.repo_line(ui, repo);
+                    });
+                    if row.clicked() {
+                        self.pick_repo(&repo.id);
+                        self.repos.narrowed = true;
+                        ui.close();
                     }
-                });
+                }
             });
         });
     }

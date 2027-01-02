@@ -882,12 +882,15 @@ fn cli_path_field(ui: &mut Ui, provider: Provider, saved: &str, hint: &str) {
     });
 }
 
-fn provider_default(ui: &mut Ui, id: (&str, &str), value: &mut String, selected: String, options: impl IntoIterator<Item = (String, String)>) {
-    egui::ComboBox::from_id_salt(id).width(ui.available_width().min(180.0)).truncate().selected_text(selected).show_ui(ui, |ui| {
-        menu_list(ui);
-        menu_pick(ui, value, String::new(), "CLI default");
+fn provider_default(ui: &mut Ui, provider: Provider, what: &str, value: &mut String, usual: (String, String), options: &[(String, String)]) {
+    let chosen = if value.is_empty() { usual.0 } else { value.clone() };
+    let shown = options.iter().find(|(id, _)| *id == chosen).map_or(if value.is_empty() { usual.1 } else { chosen.clone() }, |(_, label)| label.clone());
+    let name = format!("Default {what} for {}: {shown}", provider.short_label());
+    drop_list(ui, &name, RichText::new(&shown).color(p().text), |ui| {
         for (id, label) in options {
-            menu_pick(ui, value, id, &label);
+            if menu_check(ui, label, *id == chosen).clicked() {
+                *value = id.clone();
+            }
         }
     });
 }
@@ -1530,11 +1533,12 @@ impl App {
                             false,
                             |ui| reset = reset_label(ui, "Default model", "", changed),
                             |ui| {
-                                let selected = models.iter().find(|(id, _)| id == &prefs.model).map_or_else(
-                                    || if prefs.model.is_empty() { "CLI default".into() } else { prefs.model.clone() },
-                                    |(_, label)| label.clone(),
-                                );
-                                provider_default(ui, (provider.name(), "model"), &mut prefs.model, selected, models.clone());
+                                let usual = {
+                                    let st = self.core.lock();
+                                    let id = crate::core::usual_model(&st, provider);
+                                    (id.clone(), crate::core::picked_name(&st, provider, &id))
+                                };
+                                provider_default(ui, provider, "model", &mut prefs.model, usual, &models);
                             },
                         );
                         if reset {
@@ -1550,13 +1554,13 @@ impl App {
                                 false,
                                 |ui| reset = reset_label(ui, "Default effort", "", changed),
                                 |ui| {
-                                    let selected = match prefs.effort.as_str() {
-                                        "" => "CLI default".into(),
-                                        effort if listed.iter().any(|e| e == effort) => effort_label(effort),
-                                        effort => effort.to_string(),
+                                    let usual = {
+                                        let st = self.core.lock();
+                                        let model = if prefs.model.is_empty() { crate::core::usual_model(&st, provider) } else { prefs.model.clone() };
+                                        st.fit_effort(provider, &model, "")
                                     };
-                                    let efforts = listed.iter().map(|effort| (effort.clone(), effort_label(effort)));
-                                    provider_default(ui, (provider.name(), "effort"), &mut prefs.effort, selected, efforts);
+                                    let efforts: Vec<_> = listed.iter().map(|effort| (effort.clone(), effort_label(effort))).collect();
+                                    provider_default(ui, provider, "effort", &mut prefs.effort, (usual.clone(), effort_label(&usual)), &efforts);
                                 },
                             );
                             if reset {

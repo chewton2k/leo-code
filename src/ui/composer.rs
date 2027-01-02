@@ -571,7 +571,7 @@ pub(super) struct Hit {
     tip: String,
 }
 
-const ROW_HEIGHT: f32 = 36.0;
+const ROW_HEIGHT: f32 = MENU_ROW;
 
 fn slash_group(name: &str, source: &str) -> (&'static str, u8) {
     match name {
@@ -1370,7 +1370,7 @@ impl App {
             .order(egui::Order::Foreground)
             .fixed_pos(pos)
             .show(ctx, |ui| {
-                Frame::new().fill(p().raised).stroke(Stroke::new(1.0, p().line)).shadow(pop()).corner_radius(10).inner_margin(6).show(ui, |ui| {
+                Frame::popup(ui.style()).show(ui, |ui| {
                     ui.set_width((above.width() - 12.0).max(200.0));
                     ui.spacing_mut().item_spacing.y = 0.0;
                     let mut heading = None;
@@ -1394,7 +1394,7 @@ impl App {
                                             ui.add(egui::Label::new(RichText::new(&h.name).font(medium(13.0)).color(p().text)).truncate());
                                         });
                                     } else {
-                                        ui.add(egui::Label::new(RichText::new(&h.name).color(p().text)).truncate());
+                                        ui.add(egui::Label::new(RichText::new(&h.name).size(13.0).color(p().text)).truncate());
                                     }
                                     ui.add(egui::Label::new(RichText::new(&h.hint).size(12.0).color(p().muted)).truncate());
                                 });
@@ -2008,7 +2008,7 @@ impl App {
                 .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                 .show(|ui| {
                     menu_list(ui);
-                    let lead = |glyph| Some(ico(glyph).size(14.0).color(p().muted).into());
+                    let lead = |glyph| Some(ico(glyph).size(15.0).color(p().muted).into());
                     if menu_choice(ui, lead(icon::FOLDER), "This folder", "", !self.worktree).on_hover_text("Run directly in the project folder").clicked() {
                         self.pick_copy(false);
                         ui.close();
@@ -2035,33 +2035,41 @@ impl App {
 
     fn project_picker(&mut self, ui: &mut Ui) {
         let own = self.project.clone().unwrap_or_default();
-        let (name, projects) = {
+        let (name, mine, projects) = {
             let st = self.core.lock();
-            let projects: Vec<(String, String)> = st.projects.iter().filter(|p| !p.archived).map(|p| (p.id.clone(), st.full_name(p))).collect();
-            (st.project(&own).map_or_else(|| NO_PROJECT.to_string(), |p| st.full_name(p)), projects)
+            let projects: Vec<(Project, String)> = st.projects.iter().filter(|p| !p.archived).map(|p| (p.clone(), st.full_name(p))).collect();
+            (st.project(&own).map_or_else(|| NO_PROJECT.to_string(), |p| st.full_name(p)), st.project(&own).cloned(), projects)
         };
         let short = if name.chars().count() > 22 { name.chars().take(21).chain(['…']).collect() } else { name.clone() };
-        let glyph = if own.is_empty() { icon::FOLDER_DASHED } else { icon::FOLDER };
-        let content = (ico(glyph).size(14.0).color(p().muted), RichText::new(short).color(p().muted), ico(icon::CARET_DOWN).size(12.0).color(p().muted));
-        let pill = ui.add(egui::Button::new(content).frame_when_inactive(false).corner_radius(8));
+        let badge = egui::Id::new("project-picker-badge");
+        let lead = if mine.is_some() { egui::Atom::custom(badge, egui::Vec2::splat(15.0)) } else { ico(icon::FOLDER_DASHED).size(14.0).color(p().muted).into() };
+        let content = (lead, RichText::new(short).color(p().muted), ico(icon::CARET_DOWN).size(12.0).color(p().muted));
+        let shown = egui::Button::new(content).frame_when_inactive(false).corner_radius(8).atom_ui(ui);
+        if let Some((rect, project)) = shown.rect(badge).zip(mine.as_ref()) {
+            self.project_badge(&mut ui.new_child(egui::UiBuilder::new().max_rect(rect)), project, 15.0, Sense::hover());
+        }
+        let pill = shown.response;
         pill.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("Project: {name}")));
         self.hot.insert("project-picker", pill.rect);
         let pill = pill.on_hover_text(if own.is_empty() { "Works in its own empty folder and always asks first".into() } else { format!("Starts in {name}") });
         let mut picked = None;
         egui::Popup::menu(&pill).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
             menu_list(ui);
-            let lead = |glyph| Some(ico(glyph).size(14.0).color(p().muted).into());
-            egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
-                for (id, name) in &projects {
-                    if menu_choice(ui, lead(icon::FOLDER), name, "", *id == own).clicked() {
-                        picked = Some(id.clone());
+            filters::names(ui, pill.id.with("find"), "Search projects", pill.clicked(), |ui, query| {
+                for (project, name) in projects.iter().filter(|(_, name)| name.to_lowercase().contains(query)) {
+                    let row = menu_row(ui, name, project.id == own, |ui| {
+                        self.project_badge(ui, project, 16.0, Sense::hover());
+                        filters::words(ui, name);
+                    });
+                    if row.clicked() {
+                        picked = Some(project.id.clone());
                     }
                 }
             });
             if !projects.is_empty() {
                 ui.separator();
             }
-            if menu_choice(ui, lead(icon::FOLDER_DASHED), NO_PROJECT, "", own.is_empty()).clicked() {
+            if menu_choice(ui, Some(ico(icon::FOLDER_DASHED).size(15.0).color(p().muted).into()), NO_PROJECT, "", own.is_empty()).clicked() {
                 picked = Some(String::new());
             }
             if picked.is_some() {

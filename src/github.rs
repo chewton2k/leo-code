@@ -813,6 +813,7 @@ pub struct PullCommit {
     pub oid: String,
     pub subject: String,
     pub author: String,
+    pub login: String,
     pub at: Option<i64>,
 }
 
@@ -842,6 +843,7 @@ fn commits(v: &Value) -> Vec<PullCommit> {
                 oid: c["oid"].as_str().filter(|oid| oid.len() >= 7 && oid.chars().all(|c| c.is_ascii_hexdigit()))?.into(),
                 subject: one_line(c["messageHeadline"].as_str().unwrap_or_default(), 120),
                 author: one_line(author["login"].as_str().filter(|l| !l.is_empty()).or(author["name"].as_str()).unwrap_or("ghost"), 80),
+                login: one_line(author["login"].as_str().unwrap_or_default(), 80),
                 at: c["committedDate"].as_str().and_then(parse_iso_utc),
             })
         })

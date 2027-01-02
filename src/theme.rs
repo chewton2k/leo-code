@@ -340,6 +340,10 @@ impl Palette {
         Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), if self.dark { 33 } else { 27 })
     }
 
+    pub fn edge(&self) -> Color32 {
+        self.line.lerp_to_gamma(self.text, 0.06)
+    }
+
     pub fn selected(&self) -> Color32 {
         if self.dark { self.tint.lerp_to_gamma(self.text, 0.13) } else { self.raised }
     }
@@ -394,15 +398,19 @@ pub fn card(fill: Color32) -> egui::Frame {
     egui::Frame::new().fill(fill).corner_radius(14).inner_margin(egui::Margin::symmetric(16, 12))
 }
 
-/// Menu rows: min height 34, padding 10, radius 8. egui resets menu padding, so call this inside the menu.
+pub const MENU_ROW: f32 = 28.0;
+
+/// Menu rows: height 28, padding 8, radius 6. egui resets menu padding, so call this inside the menu.
 pub fn menu_rows(ui: &mut egui::Ui) {
     let s = ui.style_mut();
-    s.spacing.button_padding = egui::vec2(10.0, 6.0);
-    s.spacing.interact_size.y = 34.0;
+    s.spacing.button_padding = egui::vec2(8.0, 4.0);
+    s.spacing.interact_size.y = MENU_ROW;
+    s.spacing.item_spacing.y = 0.0;
+    s.spacing.icon_spacing = 9.0;
     s.spacing.scroll.bar_width = 6.0;
     s.spacing.scroll.interact_handle_opacity = 0.6;
     for w in [&mut s.visuals.widgets.inactive, &mut s.visuals.widgets.hovered, &mut s.visuals.widgets.active, &mut s.visuals.widgets.open] {
-        w.corner_radius = CornerRadius::same(8);
+        w.corner_radius = CornerRadius::same(6);
     }
 }
 
@@ -719,6 +727,7 @@ fn apply(ctx: &egui::Context, light: bool) {
         s.spacing.item_spacing = egui::vec2(8.0, 8.0);
         s.spacing.button_padding = egui::vec2(10.0, 4.0);
         s.spacing.interact_size.y = 28.0;
+        s.spacing.menu_margin = egui::Margin::same(5);
         s.animation_time = BASE;
         // A selectable label senses clicks for text selection and sits above the row it is drawn in,
         // so clicking a row's text did nothing. The transcript turns selection back on for itself.
@@ -727,14 +736,14 @@ fn apply(ctx: &egui::Context, light: bool) {
         *v = if light { egui::Visuals::light() } else { egui::Visuals::dark() };
         v.interact_cursor = Some(egui::CursorIcon::PointingHand);
         v.panel_fill = c.page;
-        v.window_fill = c.raised;
+        v.window_fill = c.page;
         v.extreme_bg_color = c.ground;
         v.code_bg_color = c.code_bg;
         v.faint_bg_color = c.tint;
         v.hyperlink_color = c.link;
         v.selection.bg_fill = c.soft();
         v.selection.stroke = Stroke::new(1.0, c.text);
-        v.window_stroke = Stroke::NONE;
+        v.window_stroke = Stroke::new(1.0, c.edge());
         v.window_shadow = pop();
         v.popup_shadow = pop();
         v.window_corner_radius = CornerRadius::same(14);

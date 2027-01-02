@@ -421,12 +421,10 @@ impl App {
             if !editors.is_empty() {
                 let caret = toggle_button(ui, icon::CARET_DOWN, "Choose an app", "", false);
                 egui::Popup::menu(&caret).show(|ui| {
-                    menu_rows(ui);
-                    ui.set_width(200.0);
-                    ui.spacing_mut().item_spacing.y = 1.0;
+                    menu_list(ui);
                     for app in editors.iter().copied().map(Some).chain([None]) {
                         let title = app.map_or(FINDER, editor_name);
-                        let entry = row_of(ui, ROW, title, app == chosen, 0.0, |ui| {
+                        let entry = menu_row(ui, title, app == chosen, |ui| {
                             self.app_mark(ui, app);
                             name(ui, title);
                         });

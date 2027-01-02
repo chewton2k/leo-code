@@ -112,6 +112,7 @@ Native desktop app (Rust, eframe/egui 0.35, wgpu) that runs and orchestrates Cla
 | `src/ui/tools.rs` | the Tools section in Settings: the shared tools, their form, and what each agent already has |
 | `src/ui/tickets.rs` | the Tickets section in Settings: connecting Linear and Jira |
 | `src/ui/lists.rs` | the Pull requests and Issues pages: their shared list, search, filters, groups and 60-second refresh |
+| `src/ui/filters.rs` | the outlined filter buttons and searchable menus shared by the lists: icons, project logos, faces and label bubbles |
 | `src/ui/captains.rs` | captains: standing threads with a role; sidebar rows, the create form and the edit page |
 | `src/ui/sprites.rs` | pixel-art captain and crew characters |
 | `src/ui/animals.rs` | the pixel portrait for each thread's animal name |

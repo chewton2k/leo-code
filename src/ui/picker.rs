@@ -7,10 +7,10 @@ const LEVELS: f32 = 214.0;
 const BESIDE: f32 = 528.0;
 const GUTTER: f32 = 24.0;
 const ONE_LINE: f32 = 580.0;
-const HEIGHT: f32 = 372.0;
+const HEIGHT: f32 = 340.0;
 const STACKED: f32 = 176.0;
-const LEVEL_ROW: f32 = 32.0;
-const ROW_GAP: f32 = 6.0;
+const LEVEL_ROW: f32 = MENU_ROW;
+const ROW_GAP: f32 = 1.0;
 const RAIL: f32 = 36.0;
 pub(super) const KEYS: [Key; 9] = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8, Key::Num9];
 
@@ -147,7 +147,7 @@ impl App {
             }
         }
         let open = egui::Popup::menu(&chip)
-            .frame(Frame::popup(ui.style()).inner_margin(12))
+            .frame(Frame::popup(ui.style()).inner_margin(8))
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .show(|ui| self.picker_panel(ui, chip.id, approve, busy, allowed))
             .is_some();
@@ -452,7 +452,7 @@ impl App {
                 let favorite = settings.favorite_models.contains(id);
                 let hidden = settings.hidden(*provider, id);
                 let mut star = false;
-                let row = row_of(ui, 32.0, name, selected, 0.0, |ui| {
+                let row = row_of(ui, MENU_ROW, name, selected, 0.0, |ui| {
                     ui.add(provider_logo(*provider, 14.0));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let tip = if hidden { "Hidden in Settings" } else if favorite { "Remove from favorites" } else { "Add to favorites" };

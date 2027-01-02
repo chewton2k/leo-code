@@ -1551,7 +1551,7 @@ impl App {
                                 == Some(&RemoteTarget::NewThread { mac_id: snap.mac.id.clone(), project_id: proj.id.clone() });
                             let mut plus_clicked = false;
                             let mut plus_rect = None;
-                            let prow = sidebar::header_bar(ui, |ui| row_of(ui, self.remote_project_height(), &proj.name, new_selected, 0.0, |ui| {
+                            let prow = row_of(ui, self.remote_project_height(), &proj.name, new_selected, 0.0, |ui| {
                                 ui.spacing_mut().interact_size.y = 20.0;
                                 ui.spacing_mut().item_spacing.x = 4.0;
                                 remote_project_icon(ui, proj, 18.0);
@@ -1575,7 +1575,7 @@ impl App {
                                 }
                                 let (space, _) = ui.allocate_exact_size(egui::vec2(20.0, 24.0), Sense::hover());
                                 disclosure_caret(ui, space, p_openness, p().faint, 12.0);
-                            }));
+                            });
                             if let Some(rect) = plus_rect {
                                 self.hot.insert("remote-new", rect);
                             }
@@ -1594,9 +1594,11 @@ impl App {
                                 self.remote_ui.collapsed_projects.insert(pkey);
                             }
                             if !p_collapsed {
-                                for t in proj_threads {
-                                    self.remote_thread_row(ui, &snap.mac, t, offline);
-                                }
+                                sidebar::hanging(ui, |ui| {
+                                    for t in proj_threads {
+                                        self.remote_thread_row(ui, &snap.mac, t, offline);
+                                    }
+                                });
                             }
                         }
                     }

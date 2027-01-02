@@ -310,10 +310,9 @@ fn mark(ui: &mut Ui, lead: Lead, word: &str, content: impl FnOnce(&mut Ui)) {
     let width = (ui.ctx().content_rect().width() - 40.0).clamp(150.0, 264.0);
     egui::Popup::from_toggle_button_response(&response)
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-        .frame(Frame::popup(&ui.ctx().global_style()).inner_margin(Margin::symmetric(6, 10)))
         .show(|ui| {
+            menu_list(ui);
             ui.set_width(width);
-            ui.spacing_mut().item_spacing.y = 4.0;
             content(ui);
         });
 }
@@ -392,7 +391,7 @@ fn check_rows(ui: &mut Ui, pr: &Pr, cwd: &str, steps: &mut Steps, fix: Option<Op
             let mut open = steps.open.contains(&place);
             let fold = ui.id().with(("check-steps", at));
             let openness = disclosure_openness(ui.ctx(), fold, open);
-            let row = ui.push_id(at, |ui| row_of(ui, 30.0, &name, false, 0.0, |ui| {
+            let row = ui.push_id(at, |ui| row_of(ui, MENU_ROW, &name, false, 0.0, |ui| {
                 ui.label(ico(glyph).size(14.0).color(color));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let (caret, _) = ui.allocate_exact_size(egui::vec2(12.0, 14.0), Sense::hover());
@@ -499,7 +498,7 @@ fn reviewers_mark(ui: &mut Ui, pull: &PullInfo) {
     mark(ui, lead, word, |ui| reviewer_rows(ui, pull));
 }
 
-const PERSON: f32 = 32.0;
+const PERSON: f32 = MENU_ROW;
 
 fn people_rows(ui: &mut Ui, rows: impl FnOnce(&mut Ui)) {
     const SHOWN: f32 = 6.0;
@@ -516,10 +515,11 @@ fn reviewer_rows(ui: &mut Ui, pull: &PullInfo) {
             ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 ui.add_space(8.0);
-                ui.label(ico(glyph).size(14.0).color(color)).on_hover_text(word);
+                ui.label(ico(glyph).size(14.0).color(color));
+                ui.label(RichText::new(word).size(12.0).color(p().faint));
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                     ui.add_space(8.0);
-                    person(ui, &reviewer.login, login_face(&reviewer.login).as_deref(), 18.0);
+                    person(ui, &reviewer.login, login_face(&reviewer.login).as_deref(), 16.0);
                     ui.add(egui::Label::new(RichText::new(github::one_line(&reviewer.login, 40)).size(13.0).color(p().text)).truncate());
                 });
             });
@@ -541,7 +541,7 @@ fn people_list(ui: &mut Ui, pull: &PullInfo) -> Option<String> {
     people_rows(ui, |ui| {
         for who in all {
             let response = row_of(ui, PERSON, who, false, 0.0, |ui| {
-                person(ui, who, login_face(who).as_deref(), 18.0);
+                person(ui, who, login_face(who).as_deref(), 16.0);
                 ui.add(egui::Label::new(RichText::new(who).size(13.0).color(p().text)).truncate().selectable(false));
             });
             if response.clicked() {
@@ -956,7 +956,7 @@ mod tests {
         };
         let (two, six, nine) = (shown(2), shown(6), shown(9));
         assert_eq!((two.x, six.x, nine.x), (264.0, 264.0, 264.0));
-        assert!((two.y - 68.0).abs() < 1.0 && six.y > 200.0 && nine.y - six.y < 5.0, "{two} {six} {nine}");
+        assert!((two.y - 60.0).abs() < 1.0 && six.y > 180.0 && nine.y - six.y < 5.0, "{two} {six} {nine}");
     }
 
     #[test]

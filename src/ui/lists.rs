@@ -1,7 +1,8 @@
 use super::*;
 use crate::git::CheckState;
 use crate::github::{self, Entry, Found, Listed, Shelf};
-use std::collections::BTreeSet;
+use filters::{Name, Piece};
+use std::collections::{BTreeMap, BTreeSet};
 
 const EVERY: Duration = Duration::from_secs(60);
 const AFTER_FAILURE: Duration = Duration::from_secs(8);
@@ -10,7 +11,6 @@ const SPLIT: f32 = 900.0;
 const WORDS: f32 = 640.0;
 const ROW: f32 = 56.0;
 const HEAD: f32 = 34.0;
-const TOOL: f32 = 36.0;
 const PAD: f32 = 12.0;
 const START_WIDTH: f32 = 136.0;
 const FOUND: usize = 6;
@@ -36,13 +36,10 @@ enum View {
     Merged,
     Closed,
     ForYou,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum Facet {
-    State,
-    Label,
-    Author,
+    Ready,
+    Failing,
+    Running,
+    Conflicts,
 }
 
 #[derive(Default)]
@@ -60,7 +57,8 @@ struct Page {
     sort: Sort,
     view: View,
     repo: Option<String>,
-    picked: BTreeSet<(Facet, String)>,
+    labels: BTreeSet<String>,
+    people: BTreeSet<String>,
     shelves: [Fetch; 3],
 }
 
@@ -72,10 +70,25 @@ pub(super) struct Lists {
     pub(super) opened: Option<(String, String)>,
 }
 
+const READY: &str = "Ready to merge";
+const FAILING: &str = "Checks failing";
+const RUNNING: &str = "Checks running";
+const CONFLICTS: &str = "Conflicts";
+
 impl View {
     fn all(pull: bool) -> &'static [(View, &'static str)] {
         if pull {
-            &[(View::Open, "Open"), (View::Draft, "Draft"), (View::Merged, "Merged"), (View::Closed, "Closed"), (View::ForYou, "Needs your review")]
+            &[
+                (View::Open, "Open"),
+                (View::Draft, "Draft"),
+                (View::Merged, "Merged"),
+                (View::Closed, "Closed"),
+                (View::ForYou, "Needs your review"),
+                (View::Ready, READY),
+                (View::Failing, FAILING),
+                (View::Running, RUNNING),
+                (View::Conflicts, CONFLICTS),
+            ]
         } else {
             &[(View::Open, "Open"), (View::Closed, "Closed"), (View::ForYou, "Assigned to you")]
         }
@@ -89,8 +102,30 @@ impl View {
         }
     }
 
-    fn keeps(self, row: &Listed) -> bool {
+    fn mark(self, pull: bool) -> (&'static str, Color32) {
         match self {
+            View::Open if !pull => (icon::RADIO_BUTTON, p().good),
+            View::Closed if !pull => (icon::CHECK_CIRCLE, p().merged),
+            View::ForYou if !pull => (icon::USER, p().muted),
+            View::Open => pull_mark("OPEN", false),
+            View::Draft => pull_mark("OPEN", true),
+            View::Merged => pull_mark("MERGED", false),
+            View::Closed => pull_mark("CLOSED", false),
+            View::ForYou => (icon::EYE, p().muted),
+            View::Ready => (icon::CHECK_CIRCLE, p().good),
+            View::Failing => (icon::X_CIRCLE, p().bad),
+            View::Running => (icon::CLOCK, p().orange),
+            View::Conflicts => (icon::WARNING, p().bad),
+        }
+    }
+
+    fn keeps(self, row: &Listed) -> bool {
+        let stands = |word: &str| standing(row).is_some_and(|(.., now)| now == word);
+        match self {
+            View::Ready => stands(READY),
+            View::Failing => stands(FAILING),
+            View::Running => stands(RUNNING),
+            View::Conflicts => stands(CONFLICTS),
             View::Draft => row.pr.draft,
             View::ForYou => row.asked && !(row.pull && row.mine),
             _ => true,
@@ -99,6 +134,15 @@ impl View {
 }
 
 impl Sort {
+    fn glyph(self) -> &'static str {
+        match self {
+            Sort::Updated => icon::CLOCK,
+            Sort::Newest => icon::CALENDAR_PLUS,
+            Sort::Oldest => icon::CALENDAR_BLANK,
+            Sort::Biggest => icon::SORT_DESCENDING,
+        }
+    }
+
     fn all(pull: bool) -> [(Sort, &'static str); 4] {
         [(Sort::Updated, "Recently updated"), (Sort::Newest, "Newest"), (Sort::Oldest, "Oldest"), (Sort::Biggest, if pull { "Most lines changed" } else { "Most comments" })]
     }
@@ -135,12 +179,12 @@ pub(super) fn standing(row: &Listed) -> Option<(&'static str, Color32, &'static 
     }
     Some(match () {
         () if pr.state != "OPEN" => return None,
-        () if pr.conflicting => (icon::WARNING, p().bad, "Conflicts"),
+        () if pr.conflicting => (icon::WARNING, p().bad, CONFLICTS),
         () if pr.draft => (crate::theme::PULL_DRAFT, p().faint, "Draft"),
-        () if pr.count(CheckState::Failed) > 0 => (icon::X_CIRCLE, p().bad, "Checks failing"),
-        () if pr.count(CheckState::Pending) > 0 => (icon::CLOCK, p().orange, "Checks running"),
+        () if pr.count(CheckState::Failed) > 0 => (icon::X_CIRCLE, p().bad, FAILING),
+        () if pr.count(CheckState::Pending) > 0 => (icon::CLOCK, p().orange, RUNNING),
         () if row.asked && !row.mine => (icon::EYE, p().muted, "Your review"),
-        () if pr.can_merge() => (icon::CHECK_CIRCLE, p().good, "Ready to merge"),
+        () if pr.can_merge() => (icon::CHECK_CIRCLE, p().good, READY),
         () if !pr.checks.is_empty() => (icon::CHECK_CIRCLE, p().good, "Checks passing"),
         () => return None,
     })
@@ -184,24 +228,23 @@ fn fits(row: &Listed, terms: &[String]) -> bool {
     })
 }
 
-fn chosen(row: &Listed, picked: &BTreeSet<(Facet, String)>) -> bool {
-    [Facet::State, Facet::Label, Facet::Author].into_iter().all(|facet| {
-        let mut wanted = picked.iter().filter(|(f, _)| *f == facet).map(|(_, value)| value.as_str()).peekable();
-        wanted.peek().is_none()
-            || wanted.any(|value| match facet {
-                Facet::State => standing(row).is_some_and(|(.., word)| word == value),
-                Facet::Label => row.labels.iter().any(|(name, _)| name == value),
-                Facet::Author => row.author == value,
-            })
-    })
+fn chosen(row: &Listed, labels: &BTreeSet<String>, people: &BTreeSet<String>) -> bool {
+    (labels.is_empty() || row.labels.iter().any(|(name, _)| labels.contains(name))) && (people.is_empty() || people.contains(&row.author))
 }
 
-fn facets(rows: &[Listed]) -> [(Facet, &'static str, BTreeSet<String>); 3] {
-    [
-        (Facet::State, "State", rows.iter().filter_map(|r| standing(r).map(|(.., word)| word.to_string())).collect()),
-        (Facet::Label, "Label", rows.iter().flat_map(|r| r.labels.iter().map(|(name, _)| name.clone())).collect()),
-        (Facet::Author, "Author", rows.iter().map(|r| r.author.clone()).collect()),
-    ]
+fn labels_in(rows: &[Listed]) -> BTreeMap<String, [u8; 3]> {
+    rows.iter().flat_map(|row| row.labels.iter().cloned()).collect()
+}
+
+fn people_in(rows: &[Listed]) -> Vec<(String, Option<String>)> {
+    let mut people: Vec<_> = rows.iter().map(|row| (row.author.clone(), face_of(row))).collect();
+    people.sort_by_key(|(login, _)| login.to_lowercase());
+    people.dedup_by(|a, b| a.0 == b.0);
+    people
+}
+
+fn face_of(row: &Listed) -> Option<String> {
+    row.face.clone().or_else(|| login_face(&row.author))
 }
 
 fn cut(ui: &Ui, words: &str, font: egui::FontId, ink: Color32, width: f32) -> Arc<egui::Galley> {
@@ -219,19 +262,6 @@ fn put(ui: &Ui, left: f32, y: f32, galley: Arc<egui::Galley>) -> f32 {
 fn put_icon(ui: &Ui, center: egui::Pos2, glyph: &str, size: f32, ink: Color32) {
     let galley = ui.painter().layout_no_wrap(glyph.to_owned(), icon_font(size), ink);
     ui.painter().galley(egui::pos2(center.x - galley.size().x / 2.0, center.y - galley.mesh_bounds.center().y), galley, ink);
-}
-
-fn tool(ui: &mut Ui, glyph: &str, word: Option<&str>, hint: &str, on: bool) -> egui::Response {
-    let icon = ico(glyph).size(15.0).color(if on { p().text } else { p().muted });
-    let button = match word {
-        Some(word) => egui::Button::new((icon, RichText::new(word).font(medium(13.0)).color(p().text))),
-        None => egui::Button::new(icon),
-    };
-    let button = button.stroke(Stroke::NONE).corner_radius(10).min_size(egui::vec2(TOOL, TOOL)).frame_when_inactive(on);
-    let response = ui.add(if on { button.fill(p().soft()) } else { button });
-    ui.painter().rect_stroke(response.rect, 10, Stroke::new(1.0, p().line), egui::StrokeKind::Inside);
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, response.enabled(), hint));
-    response.on_hover_text(hint)
 }
 
 fn group_head(ui: &mut Ui, glyph: &str, name: &str, count: usize) {
@@ -262,7 +292,7 @@ fn rows_loading(ui: &mut Ui) {
     }
 }
 
-fn paint_row(ui: &mut Ui, row: &Listed, mark: Option<&Mark>, sort: Sort, now: i64, rect: egui::Rect, offers_start: bool) -> bool {
+fn paint_row(ui: &mut Ui, row: &Listed, home: Option<(&mut App, &Project, &str)>, mark: Option<&Mark>, sort: Sort, now: i64, rect: egui::Rect, offers_start: bool) -> bool {
     let (first, second) = (rect.top() + 19.0, rect.top() + 39.0);
     let (left, text) = (rect.left() + PAD, rect.left() + PAD + 26.0);
     let mut ends = [rect.right() - PAD; 2];
@@ -306,23 +336,20 @@ fn paint_row(ui: &mut Ui, row: &Listed, mark: Option<&Mark>, sort: Sort, now: i6
         agent_mark(&mut ui.new_child(egui::UiBuilder::new().max_rect(at)), who, *provider, None).on_hover_text(thread);
     }
     let picture = egui::Rect::from_center_size(egui::pos2(text + 8.0, second), egui::Vec2::splat(16.0));
-    let face = row.face.clone().or_else(|| login_face(&row.author));
-    person(&mut ui.new_child(egui::UiBuilder::new().max_rect(picture)), &row.author, face.as_deref(), 16.0);
+    person(&mut ui.new_child(egui::UiBuilder::new().max_rect(picture)), &row.author, face_of(row).as_deref(), 16.0);
     let mut end = text + 22.0;
-    for words in [&row.author, &row.repo] {
-        if ends[1] - end >= 28.0 {
-            end = put(ui, end, second, cut(ui, words, egui::FontId::proportional(12.0), p().muted, (ends[1] - end).min(220.0))) + 8.0;
+    let say = |ui: &Ui, end: f32, words: &str| if ends[1] - end < 28.0 { end } else { put(ui, end, second, cut(ui, words, egui::FontId::proportional(12.0), p().muted, (ends[1] - end).min(220.0))) + 9.0 };
+    end = say(ui, end, &row.author);
+    match home.filter(|_| ends[1] - end >= 50.0) {
+        Some((app, project, name)) => {
+            let badge = egui::Rect::from_center_size(egui::pos2(end + 7.0, second), egui::Vec2::splat(14.0));
+            app.project_badge(&mut ui.new_child(egui::UiBuilder::new().max_rect(badge)), project, 14.0, Sense::hover());
+            end = say(ui, end + 20.0, name);
         }
+        None => end = say(ui, end, &row.repo),
     }
     for (name, rgb) in &row.labels {
-        let ink = label_color(*rgb);
-        let galley = cut(ui, name, medium(11.0), ink, 130.0);
-        let chip = egui::Rect::from_min_size(egui::pos2(end, second - 8.5), egui::vec2(galley.size().x + 10.0, 17.0));
-        if chip.right() > ends[1] {
-            break;
-        }
-        ui.painter().rect_filled(chip, 5, ink.gamma_multiply(0.13));
-        put(ui, chip.left() + 5.0, second, galley);
+        let Some(chip) = filters::chip(ui, end, second, name, label_color(*rgb), ends[1] - end) else { break };
         end = chip.right() + 5.0;
     }
     shortened
@@ -431,93 +458,162 @@ impl App {
         homes.clone().find(|id| self.project.as_ref() == Some(id)).or_else(|| homes.next()).cloned()
     }
 
+    fn list_homes(&self) -> Vec<(String, Project, String)> {
+        let st = self.core.lock();
+        let mut homes: Vec<(String, Project, String)> = self.lists.homes.iter()
+            .filter_map(|(id, url)| Some((github::repo_of(url)?, st.project(id)?)))
+            .map(|((_, owner, name), project)| (format!("{owner}/{name}"), project.clone(), st.full_name(project)))
+            .collect();
+        homes.sort_by_key(|(repo, _, name)| (name.to_lowercase(), repo.to_lowercase()));
+        let mut seen = BTreeSet::new();
+        homes.retain(|(repo, ..)| seen.insert(repo.to_lowercase()));
+        homes
+    }
+
     fn list_tools(&mut self, ui: &mut Ui, pull: bool) {
-        let words = ui.available_width() >= WORDS;
-        let mut names: Vec<String> = self.lists.homes.iter().filter_map(|(_, url)| github::repo_of(url)).map(|(_, owner, name)| format!("{owner}/{name}")).collect();
-        names.sort_by_key(|name| name.to_lowercase());
-        names.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
-        let mut refresh = false;
-        let page = &mut self.lists.pages[usize::from(pull)];
+        let roomy = ui.available_width() >= WORDS;
+        let homes = self.list_homes();
+        let mut page = std::mem::take(&mut self.lists.pages[usize::from(pull)]);
         let fetch = &page.shelves[page.view.shelf() as usize];
+        let rows = fetch.found.as_ref().map(|found| found.rows.as_slice()).unwrap_or_default();
+        let (labels, people) = (labels_in(rows), people_in(rows));
+        let idle = fetch.job.is_none();
         let stay = egui::PopupCloseBehavior::CloseOnClickOutside;
-        ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), TOOL), Layout::right_to_left(Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
-            let idle = fetch.job.is_none();
-            refresh = reloading(ui, icon::ARROWS_CLOCKWISE, !idle, |ui| ui.add_enabled_ui(idle, |ui| tool(ui, icon::ARROWS_CLOCKWISE, None, if idle { "Refresh" } else { "Refreshing" }, false)).inner).clicked();
+        let plain = |glyph: &'static str| Piece::Icon(glyph, p().muted);
+        let worded = |mut pieces: Vec<Piece>, words: &str| {
+            if roomy {
+                pieces.push(Piece::Words(words.to_owned()));
+            }
+            pieces
+        };
+        let more = |pieces: &mut Vec<Piece>, count: usize| {
+            if count > 1 {
+                pieces.push(Piece::Words(if roomy { format!("{count} picked") } else { count.to_string() }));
+            }
+        };
+        let mut refresh = false;
+        ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), filters::HEIGHT), Layout::right_to_left(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let hint = if idle { "Refresh" } else { "Refreshing" };
+            refresh = reloading(ui, icon::ARROWS_CLOCKWISE, !idle, |ui| {
+                let name = Name { label: hint, hint, drops: false };
+                ui.add_enabled_ui(idle, |ui| self.filter_button(ui, name, &[plain(icon::ARROWS_CLOCKWISE)])).inner
+            }).clicked();
 
-            let short = page.repo.as_deref().map_or("All", |name| name.rsplit('/').next().unwrap_or(name));
-            let short = github::one_line(short, 18);
-            let button = tool(ui, icon::GITHUB_LOGO, words.then_some(&short), "Repository", page.repo.is_some());
-            self.hot.insert("list-repo", button.rect);
-            egui::Popup::menu(&button).show(|ui| {
-                menu_rows(ui);
-                ui.set_min_width(220.0);
-                if menu_check(ui, "All repositories", page.repo.is_none()).clicked() {
-                    page.repo = None;
-                }
-                egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
-                    for name in &names {
-                        if menu_check(ui, name, page.repo.as_ref() == Some(name)).clicked() {
-                            page.repo = Some(name.clone());
-                        }
-                    }
-                });
-            });
-
-            let shown = View::all(pull).iter().find(|(view, _)| *view == page.view).map_or("Open", |(_, name)| name);
-            let button = tool(ui, icon::BOOKMARK_SIMPLE, words.then_some(if page.view == View::Open { "Views" } else { shown }), "Views", page.view != View::Open);
-            self.hot.insert("list-views", button.rect);
-            egui::Popup::menu(&button).show(|ui| {
-                menu_rows(ui);
-                ui.set_min_width(190.0);
-                for (view, name) in View::all(pull) {
-                    if menu_check(ui, name, page.view == *view).clicked() {
-                        page.view = *view;
-                    }
-                }
-            });
-
-            let label = if page.picked.is_empty() { "Filters".to_string() } else { format!("Filters {}", page.picked.len()) };
-            let button = tool(ui, icon::FUNNEL_SIMPLE, words.then_some(&label), "Filters", !page.picked.is_empty());
-            self.hot.insert("list-filters", button.rect);
-            let rows = fetch.found.as_ref().map(|f| f.rows.as_slice()).unwrap_or_default();
-            egui::Popup::menu(&button).close_behavior(stay).show(|ui| {
-                menu_rows(ui);
-                ui.set_width(230.0);
-                if ui.add_enabled(!page.picked.is_empty(), egui::Button::new("Clear filters")).clicked() {
-                    page.picked.clear();
-                }
-                egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
-                    for (facet, title, mut values) in facets(rows) {
-                        values.extend(page.picked.iter().filter(|(f, _)| *f == facet).map(|(_, value)| value.clone()));
-                        if values.is_empty() {
-                            continue;
-                        }
-                        menu_heading(ui, title);
-                        for value in values {
-                            let key = (facet, value);
-                            if menu_check(ui, &github::one_line(&key.1, 26), page.picked.contains(&key)).clicked() && !page.picked.remove(&key) {
-                                page.picked.insert(key);
-                            }
-                        }
-                    }
-                });
-            });
-
-            let button = tool(ui, icon::ARROWS_DOWN_UP, words.then_some("Sort"), "Sort", page.sort != Sort::Updated);
+            let sorted = Sort::all(pull).into_iter().find(|(sort, _)| *sort == page.sort).map_or("", |(_, name)| name);
+            let ink = if page.sort == Sort::Updated { p().muted } else { p().text };
+            let button = self.filter_button(ui, Name { label: "Sort", hint: &format!("Sort: {}", sorted.to_lowercase()), drops: false }, &[Piece::Icon(icon::ARROWS_DOWN_UP, ink)]);
             self.hot.insert("list-sort", button.rect);
             egui::Popup::menu(&button).show(|ui| {
-                menu_rows(ui);
-                ui.set_min_width(190.0);
+                menu_list(ui);
                 for (sort, name) in Sort::all(pull) {
-                    if menu_check(ui, name, page.sort == sort).clicked() {
+                    if menu_choice(ui, Some(ico(sort.glyph()).size(15.0).color(p().muted).into()), name, "", page.sort == sort).clicked() {
                         page.sort = sort;
                     }
                 }
             });
-            let hint = if pull { "Search pull requests, or label:bug" } else { "Search issues, or label:bug" };
+
+            let ink_of = |name: &str| labels.get(name).map_or(p().muted, |rgb| label_color(*rgb));
+            let mut pieces = match page.labels.first() {
+                Some(first) => vec![Piece::Chip(first.clone(), ink_of(first))],
+                None => worded(vec![plain(icon::TAG)], "Label"),
+            };
+            more(&mut pieces, page.labels.len());
+            let button = self.filter_button(ui, Name { label: "Label", hint: "Filter by label", drops: true }, &pieces);
+            self.hot.insert("list-labels", button.rect);
+            egui::Popup::menu(&button).close_behavior(stay).show(|ui| {
+                menu_list(ui);
+                filters::names(ui, button.id.with("find"), "Search labels", button.clicked(), |ui, query| {
+                    if query.is_empty() && menu_choice(ui, Some(ico(icon::TAG).size(15.0).color(p().muted).into()), "Any label", "", page.labels.is_empty()).clicked() {
+                        page.labels.clear();
+                    }
+                    for name in labels.keys().chain(page.labels.clone().iter().filter(|name| !labels.contains_key(*name))).filter(|name| name.to_lowercase().contains(query)) {
+                        let row = menu_row(ui, name, page.labels.contains(name), |ui| {
+                            let at = ui.max_rect();
+                            filters::chip(ui, at.left(), at.center().y, name, ink_of(name), f32::INFINITY);
+                        });
+                        if row.clicked() {
+                            filters::flip(&mut page.labels, name);
+                        }
+                    }
+                });
+            });
+
+            let face = |login: &String| (login.clone(), people.iter().find(|(who, _)| who == login).map_or_else(|| login_face(login), |(_, face)| face.clone()));
+            let mut pieces = match page.people.first() {
+                Some(first) if page.people.len() == 1 => worded(vec![Piece::Faces(vec![face(first)])], first),
+                Some(_) => vec![Piece::Faces(page.people.iter().take(3).map(face).collect())],
+                None => worded(vec![plain(icon::USER)], "Author"),
+            };
+            more(&mut pieces, page.people.len());
+            let button = self.filter_button(ui, Name { label: "Author", hint: "Filter by author", drops: true }, &pieces);
+            self.hot.insert("list-people", button.rect);
+            egui::Popup::menu(&button).close_behavior(stay).show(|ui| {
+                menu_list(ui);
+                filters::names(ui, button.id.with("find"), "Search authors", button.clicked(), |ui, query| {
+                    if query.is_empty() && menu_choice(ui, Some(ico(icon::USERS).size(15.0).color(p().muted).into()), "Anyone", "", page.people.is_empty()).clicked() {
+                        page.people.clear();
+                    }
+                    let gone: Vec<_> = page.people.iter().filter(|who| !people.iter().any(|(login, _)| login == *who)).map(face).collect();
+                    for (login, face) in people.iter().chain(&gone).filter(|(login, _)| login.to_lowercase().contains(query)) {
+                        let row = menu_row(ui, login, page.people.contains(login), |ui| {
+                            person(ui, login, face.as_deref(), 16.0);
+                            filters::words(ui, login);
+                        });
+                        if row.clicked() {
+                            filters::flip(&mut page.people, login);
+                        }
+                    }
+                });
+            });
+
+            let picked = page.repo.as_ref().and_then(|repo| homes.iter().find(|(name, ..)| name.eq_ignore_ascii_case(repo)));
+            let pieces = match picked {
+                Some((_, project, name)) => worded(vec![Piece::Project(Box::new(project.clone()))], name),
+                None => worded(vec![plain(icon::STACK)], "Project"),
+            };
+            let button = self.filter_button(ui, Name { label: "Project", hint: "Filter by project", drops: true }, &pieces);
+            self.hot.insert("list-repo", button.rect);
+            egui::Popup::menu(&button).close_behavior(stay).show(|ui| {
+                menu_list(ui);
+                filters::names(ui, button.id.with("find"), "Search projects", button.clicked(), |ui, query| {
+                    if query.is_empty() && menu_choice(ui, Some(ico(icon::STACK).size(15.0).color(p().muted).into()), "All projects", "", page.repo.is_none()).clicked() {
+                        page.repo = None;
+                        ui.close();
+                    }
+                    for (repo, project, name) in homes.iter().filter(|(repo, _, name)| name.to_lowercase().contains(query) || repo.to_lowercase().contains(query)) {
+                        let row = menu_row(ui, name, page.repo.as_ref().is_some_and(|picked| picked.eq_ignore_ascii_case(repo)), |ui| {
+                            self.project_badge(ui, project, 16.0, Sense::hover());
+                            filters::words(ui, name);
+                        });
+                        if row.on_hover_text(repo).clicked() {
+                            page.repo = Some(repo.clone());
+                            ui.close();
+                        }
+                    }
+                });
+            });
+
+            let (glyph, ink) = page.view.mark(pull);
+            let shown = View::all(pull).iter().find(|(view, _)| *view == page.view).map_or("Open", |(_, name)| name);
+            let button = self.filter_button(ui, Name { label: "Status", hint: "Filter by status", drops: true }, &worded(vec![Piece::Icon(glyph, ink)], shown));
+            self.hot.insert("list-views", button.rect);
+            egui::Popup::menu(&button).show(|ui| {
+                menu_list(ui);
+                for (view, name) in View::all(pull) {
+                    if *view == View::ForYou {
+                        ui.separator();
+                    }
+                    let (glyph, ink) = view.mark(pull);
+                    if menu_choice(ui, Some(ico(glyph).size(15.0).color(ink).into()), name, "", page.view == *view).clicked() {
+                        page.view = *view;
+                    }
+                }
+            });
+            let hint = if pull { "Search pull requests" } else { "Search issues" };
             search_bar(ui, egui::Id::new(("list-search", pull)), &mut page.query, hint);
         });
+        self.lists.pages[usize::from(pull)] = page;
         if refresh {
             self.refresh_list(ui.ctx(), pull, true);
         }
@@ -630,12 +726,12 @@ impl App {
             }
             return;
         };
-        let narrowed = page.view != View::Open || page.repo.is_some() || !page.picked.is_empty() || !page.query.trim().is_empty();
+        let narrowed = page.view != View::Open || page.repo.is_some() || !page.labels.is_empty() || !page.people.is_empty() || !page.query.trim().is_empty();
         let (terms, sort) = (terms(&page.query), page.sort);
         let mut rows: Vec<&Listed> = found.rows.iter()
             .filter(|row| self.lists.homes.iter().any(|(_, home)| github::same_repo(home, &row.pr.url)))
             .filter(|row| page.repo.as_ref().is_none_or(|repo| repo.eq_ignore_ascii_case(&row.repo)))
-            .filter(|row| page.view.keeps(row) && chosen(row, &page.picked) && fits(row, &terms))
+            .filter(|row| page.view.keeps(row) && chosen(row, &page.labels, &page.people) && fits(row, &terms))
             .collect();
         rows.sort_by_key(|row| (group_of(row), sort.key(row)));
         let unlisted = found.unlisted;
@@ -645,6 +741,7 @@ impl App {
             empty_state(ui, icon::GITHUB_LOGO, "No GitHub repositories", &format!("Open a project with a GitHub remote to see its {what}."), None);
         } else {
             let marks = self.list_marks(ui, pull);
+            let homes = self.list_homes();
             let now = crate::core::unix_now();
             for (at, (glyph, name)) in groups(pull).into_iter().enumerate() {
                 let members: Vec<_> = rows.iter().filter(|row| group_of(row) == at).collect();
@@ -662,7 +759,8 @@ impl App {
                     let mut shortened = false;
                     if ui.is_rect_visible(rect) {
                         let offers = !pull && hovered;
-                        shortened = paint_row(ui, row, marks.get(&row.pr.url.to_lowercase()), sort, now, rect, offers);
+                        let home = homes.iter().find(|(repo, ..)| repo.eq_ignore_ascii_case(&row.repo));
+                        shortened = paint_row(ui, row, home.map(|(_, project, name)| (&mut *self, project, name.as_str())), marks.get(&row.pr.url.to_lowercase()), sort, now, rect, offers);
                         if i + 1 < members.len() {
                             ui.painter().hline(rect.left() + PAD..=rect.right() - PAD, rect.bottom(), Stroke::new(1.0, p().line));
                         }
@@ -675,19 +773,17 @@ impl App {
                         }
                     }
                     response.context_menu(|ui| {
-                        menu_rows(ui);
-                        ui.set_width(204.0);
-                        ui.spacing_mut().item_spacing.y = 1.0;
+                        menu_list(ui);
+                        if menu_item(ui, icon::PLAY, "Start a thread", "", p().text).clicked() {
+                            start = Some((**row).clone());
+                            ui.close();
+                        }
                         if menu_item(ui, icon::GITHUB_LOGO, "Open on GitHub", "", p().text).clicked() {
                             ui.ctx().open_url(egui::OpenUrl::new_tab(&row.pr.url));
                             ui.close();
                         }
                         if menu_item(ui, icon::LINK, "Copy link", "", p().text).clicked() {
                             ui.ctx().copy_text(row.pr.url.clone());
-                            ui.close();
-                        }
-                        if menu_item(ui, icon::PLAY, "Start a thread", "", p().text).clicked() {
-                            start = Some((**row).clone());
                             ui.close();
                         }
                     });

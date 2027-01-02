@@ -12,6 +12,13 @@ pub(super) const REMOVE: &str = "sidebar-remove-project";
 pub(super) const FILTER_EDIT: &str = "sidebar-filter-edit";
 /// Below this height the menu scrolls with the threads and usage takes one line, or no thread would fit.
 const SHORT_WINDOW: f32 = 640.0;
+const HANGS: f32 = 24.0;
+
+pub(super) fn hanging(ui: &mut Ui, rows: impl FnOnce(&mut Ui)) {
+    let rect = Frame::new().inner_margin(Margin { left: HANGS as i8, ..Margin::ZERO }).show(ui, rows).response.rect;
+    ui.painter().vline(rect.left() + HANGS - 7.0, rect.y_range(), Stroke::new(1.0, p().line));
+}
+
 const SETTLED_HEIGHT: f32 = 34.0;
 
 pub(super) struct SidebarList {
@@ -430,13 +437,6 @@ pub(super) fn thread_card(ui: &mut Ui, face: &(String, String), provider: Provid
     });
 }
 
-pub(super) fn header_bar(ui: &mut Ui, row: impl FnOnce(&mut Ui) -> egui::Response) -> egui::Response {
-    let fill = ui.painter().add(egui::Shape::Noop);
-    let row = row(ui);
-    ui.painter().set(fill, egui::Shape::rect_filled(row.rect, 8, p().wash));
-    row
-}
-
 fn bar_cell(ui: &mut Ui, name: &str, on: bool) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(egui::Vec2::splat(BAR_CELL), Sense::click());
     resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, on, name));
@@ -624,28 +624,26 @@ impl App {
         let button = button.on_hover_text("Sort and display");
         self.hot.insert("sidebar-view", button.rect);
         egui::Popup::menu(&button).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
-            menu_rows(ui);
-            ui.set_min_width(220.0);
+            menu_list(ui);
+            ui.set_width(212.0);
             let saved = self.core.lock().settings.clone();
             let mut next = saved.clone();
             menu_heading(ui, "Sort threads by");
-            for (sort, label) in [
-                (SidebarSort::Recent, "Recent activity"),
-                (SidebarSort::Created, "Newest created"),
-                (SidebarSort::Alphabetical, "Alphabetical"),
-                (SidebarSort::Status, "Status (needs you first)"),
-                (SidebarSort::Manual, "Your order"),
+            for (sort, glyph, label) in [
+                (SidebarSort::Recent, icon::CLOCK, "Recent activity"),
+                (SidebarSort::Created, icon::CALENDAR_PLUS, "Newest created"),
+                (SidebarSort::Alphabetical, icon::SORT_ASCENDING, "Alphabetical"),
+                (SidebarSort::Status, icon::HAND, "Needs you first"),
+                (SidebarSort::Manual, icon::LIST, "Your order"),
             ] {
-                if menu_check(ui, label, next.sidebar_sort == sort).clicked() {
+                if menu_choice(ui, Some(ico(glyph).size(15.0).color(p().muted).into()), label, "", next.sidebar_sort == sort).clicked() {
                     next.sidebar_sort = sort;
                 }
             }
             ui.separator();
             menu_heading(ui, "Show on each row");
             for (label, on) in [("Status word", &mut next.row_status), ("Plan progress", &mut next.row_plan), ("Worktree branch", &mut next.row_branch)] {
-                if menu_check(ui, label, *on).clicked() {
-                    *on = !*on;
-                }
+                menu_switch(ui, label, on);
             }
             if next != saved {
                 self.core.save_settings(next);
@@ -1261,7 +1259,6 @@ impl App {
         let (proj, inside, folded) = (section.project, section.inside, section.folded);
         let none = proj.id.is_empty();
         let selected_project = self.project.as_deref() == Some(&proj.id);
-        let barred = !inside && self.bar.is_none();
         let project_rename_id = egui::Id::new(PROJECT_RENAME);
         let project_edit_id = project_rename_id.with(&proj.id);
         let mut draft = ui
@@ -1353,7 +1350,7 @@ impl App {
             });
             header = Some((caret, badge, label, more));
         });
-        let row = if barred { header_bar(ui, draw) } else { draw(ui) };
+        let row = draw(ui);
         let Some((caret, badge, label, more)) = header else { return };
         ui.set_opacity(opacity);
         let within = if none { NO_PROJECT.into() } else { proj.parent.clone().filter(|_| inside).unwrap_or_default() };
@@ -1399,7 +1396,7 @@ impl App {
             self.rename_project_row(ui.ctx(), &proj.id);
         }
         let proj_open = filtering || !collapsed.contains(&proj.id);
-        disclosure_body(ui, fold_id, proj_open, |ui| {
+        let mut body = |ui: &mut Ui| {
             let archived_leads = list.threads.iter().filter(|t| t.project == proj.id && t.parent.is_none() && !t.is_side_chat() && t.archived).count();
             let bare = !section.had_threads && (inside || !section.repos.is_empty());
             if section.pinned.is_empty() && section.folders.is_empty() && section.loose.is_empty() && !bare {
@@ -1437,7 +1434,8 @@ impl App {
             for repo in &section.repos {
                 self.project_section(ui, repo, list, filtering, collapsed);
             }
-        });
+        };
+        disclosure_body(ui, fold_id, proj_open, |ui| if inside { body(ui) } else { hanging(ui, body) });
         let bottom = ui.min_rect().bottom();
         if let Some(slot) = self.slots.get_mut(slot) {
             slot.rect.max.y = bottom.max(slot.head.bottom());

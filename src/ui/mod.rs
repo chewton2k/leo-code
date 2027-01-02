@@ -30,6 +30,7 @@ mod drafts;
 mod draw;
 mod drawing;
 mod environments;
+mod filters;
 mod git_history;
 mod history;
 pub(crate) use drawing::diagram_svg;

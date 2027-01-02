@@ -417,8 +417,8 @@ fn entry(pull: &PullInfo) -> github::Entry {
 fn review_word(state: &str) -> (&'static str, Color32, &'static str) {
     match state {
         "APPROVED" => (icon::CHECK_CIRCLE, p().good, "Approved"),
-        "CHANGES_REQUESTED" => (icon::WARNING_CIRCLE, p().warn, "Changes requested"),
-        "REQUESTED" => (icon::CLOCK, p().faint, "Review requested"),
+        "CHANGES_REQUESTED" => (icon::WARNING_CIRCLE, p().warn, "Wants changes"),
+        "REQUESTED" => (icon::CLOCK, p().faint, "Waiting"),
         _ => (icon::CHAT_CIRCLE_TEXT, p().muted, "Commented"),
     }
 }
@@ -461,30 +461,18 @@ fn detail_meta(ui: &mut Ui, pull: &PullInfo, wide: bool) {
     }
 }
 
-fn commit_row(ui: &mut Ui, on: bool, subject: &str, hash: &str, rest: &str) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 50.0), Sense::click());
-    response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, on, format!("{subject} {hash}")));
-    let fill = if response.hovered() || response.has_focus() { p().wash } else { Color32::TRANSPARENT };
-    ui.painter().rect_filled(rect, 8, fill);
-    if response.has_focus() {
-        ui.painter().rect_stroke(rect, 8, Stroke::new(2.0, p().text), egui::StrokeKind::Inside);
-    }
-    let inner = rect.shrink2(egui::vec2(10.0, 7.0));
-    if on {
-        ui.painter().text(egui::pos2(inner.left() + 7.0, inner.top() + 9.0), egui::Align2::CENTER_CENTER, icon::CHECK, icon_font(13.0), p().text);
-    }
-    let words = egui::Rect::from_min_max(egui::pos2(inner.left() + 24.0, inner.top()), inner.max);
-    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(words).layout(Layout::top_down(Align::Min)));
-    child.spacing_mut().item_spacing = egui::vec2(0.0, 1.0);
-    child.add(egui::Label::new(RichText::new(subject).size(13.0).color(p().text)).truncate().selectable(false));
-    child.horizontal(|ui| {
-        if !hash.is_empty() {
-            ui.add(egui::Label::new(RichText::new(hash).font(mono(11.5)).color(p().muted)).selectable(false));
-        }
-        let rest = if hash.is_empty() || rest.is_empty() { rest.to_string() } else { format!(" · {rest}") };
-        ui.add(egui::Label::new(RichText::new(rest).size(12.0).color(p().muted)).truncate().selectable(false));
+fn commit_row(ui: &mut Ui, on: bool, commit: &github::PullCommit, age: &str) -> egui::Response {
+    let short = &commit.oid[..commit.oid.len().min(7)];
+    let row = menu_row(ui, &format!("{} {short}", commit.subject), on, |ui| {
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.label(RichText::new(age).size(12.0).color(p().faint));
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                person(ui, &commit.author, login_face(&commit.login).as_deref(), 16.0);
+                filters::words(ui, &commit.subject);
+            });
+        });
     });
-    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    row.on_hover_text(format!("{short} · {}", commit.author))
 }
 
 fn head_line(ui: &mut Ui, who: &str, age: Option<String>, actions: impl FnOnce(&mut Ui)) {
@@ -2034,46 +2022,26 @@ impl Detail {
         let count = pull.commits.len();
         let current = self.commit.as_ref().map(|c| c.oid.clone());
         let mut picked = current.clone();
-        let (title, extra) = match &current {
-            Some(oid) => {
-                let subject = pull.commits.iter().find(|c| c.oid == *oid).map_or("", |c| c.subject.as_str());
-                (subject.to_string(), RichText::new(short(oid)).font(mono(11.5)).color(p().faint))
+        let words = |text: &str| RichText::new(text).size(13.0).color(p().text).atom_shrink(true);
+        let faint = |text: String| RichText::new(text).size(12.0).color(p().faint);
+        let glyph = ico(icon::GIT_COMMIT).size(15.0).color(p().muted);
+        let chosen = current.as_ref().and_then(|oid| pull.commits.iter().find(|c| c.oid == *oid));
+        let title = chosen.map_or("All commits", |commit| commit.subject.as_str());
+        let side = chosen.map_or_else(|| count.to_string(), |commit| short(&commit.oid));
+        drop_list(ui, &format!("Commits shown: {title}"), (glyph, words(title), faint(side)), |ui| {
+            ui.set_width((ui.ctx().content_rect().width() - 40.0).clamp(200.0, 340.0));
+            let total = if count == 1 { "1 commit".to_string() } else { format!("{count} commits") };
+            if menu_choice(ui, Some(ico(icon::STACK).size(15.0).color(p().muted).into()), "All commits", &total, current.is_none()).clicked() {
+                picked = None;
             }
-            None => ("All commits".into(), RichText::new(count.to_string()).size(12.5).color(p().faint)),
-        };
-        let trigger = egui::Button::new((RichText::new(&title).size(13.0).color(p().text).atom_shrink(true), extra, ico(icon::CARET_DOWN).size(12.0).color(p().faint)))
-            .truncate()
-            .frame_when_inactive(false)
-            .corner_radius(8)
-            .min_size(egui::vec2(0.0, 28.0));
-        let response = ui
-            .scope(|ui| {
-                ui.spacing_mut().button_padding.x = 8.0;
-                ui.add(trigger)
-            })
-            .inner
-            .on_hover_cursor(egui::CursorIcon::PointingHand);
-        response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, true, format!("Commits shown: {title}")));
-        egui::Popup::menu(&response).frame(egui::Frame::popup(&ui.ctx().global_style()).inner_margin(6)).show(|ui| {
-            let width = (ui.ctx().content_rect().width() - 40.0).clamp(200.0, 380.0);
-            ui.set_width(width);
-            ui.spacing_mut().item_spacing.y = 2.0;
-            egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
-                let total = if count == 1 { "1 commit".to_string() } else { format!("{count} commits") };
-                if commit_row(ui, current.is_none(), "All commits", "", &total).clicked() {
-                    picked = None;
+            ui.separator();
+            let now = crate::core::unix_now();
+            for commit in pull.commits.iter().rev() {
+                let age = commit.at.map(|at| compact_age(now, at)).unwrap_or_default();
+                if commit_row(ui, current.as_deref() == Some(commit.oid.as_str()), commit, &age).clicked() {
+                    picked = Some(commit.oid.clone());
                 }
-                ui.separator();
-                let now = crate::core::unix_now();
-                for commit in pull.commits.iter().rev() {
-                    let age = commit.at.map(|at| compact_age(now, at)).unwrap_or_default();
-                    let rest = [commit.author.as_str(), age.as_str()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
-                    let on = current.as_deref() == Some(commit.oid.as_str());
-                    if commit_row(ui, on, &commit.subject, &short(&commit.oid), &rest).clicked() {
-                        picked = Some(commit.oid.clone());
-                    }
-                }
-            });
+            }
         });
         if picked != current {
             self.commit = picked.map(|oid| CommitDiff { oid, job: None, diff: None });

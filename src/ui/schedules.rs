@@ -290,16 +290,7 @@ fn form_row(ui: &mut Ui, first: bool, name: &str, note: &str, control: impl FnOn
 }
 
 fn dropdown(ui: &mut Ui, name: &str, chosen: &str, rows: impl FnOnce(&mut Ui)) {
-    let button = Button::new((RichText::new(chosen).color(p().text), ico(icon::CARET_DOWN).size(12.0).color(p().faint)))
-        .truncate()
-        .frame_when_inactive(false)
-        .corner_radius(8);
-    let response = ui.add(button);
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, true, format!("{name}: {chosen}")));
-    egui::Popup::menu(&response).show(|ui| {
-        menu_list(ui);
-        egui::ScrollArea::vertical().max_height(240.0).show(ui, rows);
-    });
+    drop_list(ui, &format!("{name}: {chosen}"), RichText::new(chosen).color(p().text), rows);
 }
 
 fn day_chips(ui: &mut Ui, days: &mut u8) {
