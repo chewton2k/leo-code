@@ -2358,7 +2358,6 @@ impl App {
             d.insert_temp(cache_id, rows);
             d.insert_temp(egui::Id::new((READING, &t.id)), reading);
         });
-        self.changed_card(ui, t);
         self.plan_offer_card(ui, t);
         self.working_row(ui, t);
         if let Some(id) = prompt {

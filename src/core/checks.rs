@@ -88,8 +88,10 @@ fn earlier_bases(items: &[Item]) -> Vec<String> {
     bases
 }
 
-fn first_change(dir: &str, bases: &[String]) -> Option<Vec<FileChange>> {
-    bases.iter().filter_map(|base| crate::git::changed_since(dir, base).ok()).find(|files| !files.is_empty())
+fn first_change(dir: &str, look: Look, bases: &[String]) -> Option<Vec<FileChange>> {
+    let own_branch = || crate::git::current_branch(dir).is_some_and(|b| Some(b) != crate::git::default_branch(dir));
+    let fork = if look == Look::Review && own_branch() { crate::git::merge_base(dir).ok() } else { None };
+    fork.iter().chain(bases).filter_map(|base| crate::git::changed_since(dir, base).ok()).find(|files| !files.is_empty())
 }
 
 fn says_no(text: &str) -> (bool, bool) {
@@ -478,7 +480,7 @@ impl Core {
     fn judge_work(self: &Arc<Self>, thread: &str, turn: u64, plan: &Checks, again: bool, run: u64) -> Option<String> {
         let mut job = self.job(thread, turn, plan)?;
         let files = job.base.as_ref().and_then(|base| crate::git::changed_since(&job.dir, base).ok());
-        let trivial = files.as_ref().map_or(!job.edited, |files| files.iter().all(|f| is_doc(&f.path)) || only_wording(files));
+        let trivial = files.as_ref().map_or(!job.edited, |files| files.iter().all(|f| is_doc(&f.path) || f.header.iter().any(|l| l.starts_with("Binary files "))) || only_wording(files));
         let asked = job.last.as_ref().filter(|last| matches!(&last.kind, Kind::Check { tries, .. } if tries.asked)).map(|last| last.id.clone());
         if trivial && let Some(asked) = &asked {
             self.keep_tests(thread, asked, job.own.as_ref());
@@ -655,7 +657,7 @@ impl Core {
         };
         self.checking.lock().unwrap().get_mut(thread).filter(|live| live.run == run)?.item = check.clone();
         let on = || self.holds_check(thread, run) && !self.closing.load(Ordering::Acquire) && self.still(thread, turn) && !fix_in(&self.lock(), &dir);
-        let done = match first_change(&dir, &bases) {
+        let done = match first_change(&dir, look, &bases) {
             Some(files) => self.look(thread, &check, by, look, &files, &asked, &raised, &on),
             None => Err("There is no change left to review.".into()),
         };
@@ -711,7 +713,7 @@ impl Core {
             let by = any_reviewer(&st, &plan, t).ok_or("no other agent is set up to review")?;
             (t.turn, by, thread_dir(&st, t), bases, request(now), raised, prior, own_tests(&t.items, t.provider))
         };
-        let files = first_change(&dir, &bases).ok_or("there is no change to review in this thread")?;
+        let files = first_change(&dir, look, &bases).ok_or("there is no change to review in this thread")?;
         let tree = crate::git::snapshot(&dir, Duration::from_secs(20)).unwrap_or_default();
         let mut check = Item::new(Kind::Check { state: Checked::Skipped, ms: 0, then: None, tries: Tries { tree: tree.clone(), asked: true, ..Default::default() } }, "");
         check.detail = NO_TESTS.into();
@@ -1564,13 +1566,49 @@ mod tests {
     }
 
     #[test]
+    fn another_review_reads_the_whole_branch() {
+        let b = Bench::reviewed(vec![comments(&[]), comments(&[])]);
+        let git = |args: &[&str]| assert!(Command::new("git").args(["-c", "user.name=a", "-c", "user.email=a@a"]).args(args).current_dir(&b.repo).status().unwrap().success());
+        git(&["checkout", "-qB", "main"]);
+        git(&["add", "."]);
+        git(&["commit", "-qm", "start"]);
+        git(&["checkout", "-qb", "cart"]);
+        std::fs::write(b.repo.join("cart.js"), "let cart = 1").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-qm", "cart"]);
+        let read = || {
+            let st = b.core.lock();
+            let items = &st.thread(&b.id).unwrap().items;
+            items.iter().rev().find(|i| matches!(i.kind, Kind::Review { .. })).unwrap().review().files.iter().map(|f| f.path.clone()).collect::<Vec<_>>()
+        };
+        b.turn("rename it", "let begin = 1", None);
+        b.settled();
+        assert_eq!(read(), ["a.js"], "the automatic review reads what this request changed");
+
+        b.begin("do another round of review");
+        b.core.agent_review(&b.id, Look::Review, soon()).unwrap();
+        assert_eq!(read(), ["a.js", "cart.js"]);
+    }
+
+    #[test]
+    fn a_change_of_only_binary_files_is_not_checked() {
+        let b = Bench::reviewed(vec![comments(&[])]);
+        b.begin("clean up");
+        std::fs::write(b.repo.join("a.pyc"), [0u8, 1, 2, 0]).unwrap();
+        b.finish("", None);
+        b.settled();
+        assert_eq!((b.row(), b.left()), (None, 1));
+    }
+
+    #[test]
     fn threads_that_are_not_the_persons_own_work_have_no_reviews() {
         let b = Bench::reviewed(vec![comments(&[("high", "Empty cart")]), comments(&[])]);
         b.turn("add a cart", "let cart = 1", None);
         b.until("the comment goes back", |t| t.busy());
         b.finish("let cart = 2", None);
         b.settled();
-        let changes: [(&str, fn(&mut Thread)); 5] = [
+        type Change = fn(&mut Thread);
+        let changes: [(&str, Change); 5] = [
             ("worker", |t| t.parent = Some("lead".into())),
             ("scout", |t| t.scout = true),
             ("walled", |t| t.walled = true),

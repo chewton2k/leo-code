@@ -31,7 +31,7 @@ Native desktop app (Rust, eframe/egui 0.35, wgpu) that runs and orchestrates Cla
 | `src/core/review.rs` | the read-only second review by the other provider: how it is run, and its findings |
 | `src/core/review_guide.txt` | what every reviewer checks and how it rates a finding; thread and pull request reviews share it |
 | `src/core/opinion.rs` | the plan card: when it shows, and the other provider checking a plan before building |
-| `src/core/checks.rs` | the one check after a turn that changed code: reading the tests the agent ran (or running the person's command), the other provider's review, sending problems back while each round leaves fewer review points, and the single row that shows it all |
+| `src/core/checks.rs` | the one check after a turn that changed code: reading the tests the agent ran (or running the person's command), the other provider's one review per request, sending problems back, another review or a look at the fixes when the person asks (`own_work` says which threads may), and the single row that shows it all |
 | `src/core/tally.rs` | how many tests passed and failed, read from a test run's output |
 | `src/core/plan.rs` | each day's share of a provider's weekly plan, estimated per thread |
 | `src/core/suggest.rs` | a likely next message after a reply: when one may be shown, asking for it, and what text is refused |
@@ -41,6 +41,7 @@ Native desktop app (Rust, eframe/egui 0.35, wgpu) that runs and orchestrates Cla
 | `src/core/copies.rs` | where a new separate copy starts, and removing a thread's separate copy: what counts as finished, the project's clean-up command, and how it is reported |
 | `src/core/schedule.rs` | scheduled runs: when each is next due, firing it once, and its thread |
 | `src/core/pulls.rs` | watches a thread's pull request: fetching the base branch and asking for conflict resolution, fixing failed checks up to a cap, committing each fix, pushing it when the person clicks Push, merging when ready; whether a folder's Git hooks may run (`ship_hooks`) |
+| `src/core/agent_pulls.rs` | the pull request tools an agent has in `leo_run`: reading, opening, and merging when the person's message asked |
 | `src/core/moves.rs` | moving a thread to another project, what keeps it where it is, and undoing the move |
 | `src/core/programs.rs` | the agents' own programs: how each was installed, its newest version, updating it, and holding new turns meanwhile |
 | `src/core/provider.rs` | what differs by provider: send, steer, answer, interrupt, ending processes, reset times, the model a task moves to |
@@ -52,7 +53,7 @@ Native desktop app (Rust, eframe/egui 0.35, wgpu) that runs and orchestrates Cla
 | `src/copilot.rs` | GitHub Copilot through `copilot-sdk`, one `copilot --server --stdio` per turn; its pre-tool hook is the gate |
 | `src/mcp.rs` | loopback MCP endpoint with one Code Mode tool `leo_run` (QuickJS sandbox), tier routing, delegation limits |
 | `src/memory.rs` | bounded per-project memory, per-lead swarm blackboard, each captain's note log and summary tree, secret filter, outcome-based routing trajectories |
-| `src/gate.rs` | the gate on every agent action: Block (agent told why), Ask (person decides) or Allow |
+| `src/gate.rs` | the gate on every agent action: Block (agent told why), Ask (person decides) or Allow; whether a message asked to merge |
 | `src/viewed.rs` | the files a person ticked as viewed: a key made from a file's diff, and the saved ticks |
 | `src/git_log.rs` | the Git history tab's data: commits, refs, each commit's state, and the lane layout |
 | `src/tools.rs` | tools (MCP servers) added once for every agent: who gets them, each provider's shape, the trial call |
@@ -90,7 +91,7 @@ Native desktop app (Rust, eframe/egui 0.35, wgpu) that runs and orchestrates Cla
 | `src/ui/history.rs` | settled and archived threads, searchable |
 | `src/ui/avatar.rs` | a project's own icon from its folder, a lettered tile, or a stack of blocks for a project that holds several repos |
 | `src/ui/thread.rs` | header, transcript, approvals, child cards |
-| `src/ui/checks.rs` | the check's row in a chat and what it opens to, goal rounds, and the files changed card |
+| `src/ui/checks.rs` | the check's row in a chat and what it opens to, the row for a pull request an agent opened, and goal rounds |
 | `src/ui/visit.rs` | where a thread opens, and the line above what came while you were away |
 | `src/ui/composer.rs` | composer |
 | `src/ui/drafts.rs` | message drafts kept after quitting, and the question before a secret key is sent |

@@ -3375,7 +3375,7 @@ mod tests {
         set_reply_style(&mut p, true, true);
         assert_eq!(p["developerInstructions"], TERSE_REPLIES);
         set_reply_style(&mut p, false, false);
-        assert_eq!(p["developerInstructions"], SHOW_FILES, "a lead is told it can show pictures");
+        assert_eq!(p["developerInstructions"], format!("{SHOW_FILES}\n{OWN_TOOLS}"), "a lead is told what the app can do");
     }
 
     #[test]

@@ -2123,8 +2123,10 @@ README.md: 300
 ```
 Use `type: split` for parts of a total and `type: line` for change over time. For several values per row add `series: App, Tests` and write `Jan: 900, 400`. The app also draws ```mermaid blocks. Use both only in replies, never in files or pull requests.";
 
+pub const OWN_TOOLS: &str = "To open, read or merge a pull request, use leo.pr in the leo_run tool instead of git push, gh or a skill. When the person asks for another review or to check the fixes, use leo.review in leo_run instead of reviewing it yourself or with a skill. Ignore this if leo_run does not list them.";
+
 pub fn system_hints(terse: bool, worker: bool) -> Option<String> {
-    let hints: Vec<&str> = [terse.then_some(TERSE_REPLIES), (!worker).then_some(SHOW_FILES)].into_iter().flatten().collect();
+    let hints: Vec<&str> = [terse.then_some(TERSE_REPLIES), (!worker).then_some(SHOW_FILES), (!worker).then_some(OWN_TOOLS)].into_iter().flatten().collect();
     (!hints.is_empty()).then(|| hints.join("\n"))
 }
 

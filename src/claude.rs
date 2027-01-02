@@ -1977,8 +1977,8 @@ pub(crate) mod tests {
         assert!(on.windows(2).any(|w| w == ["--append-system-prompt", TERSE_REPLIES]));
         let off = args(&worker(), &Settings { terse_replies: false, ..Settings::default() }, None, None, &Fence::default(), false);
         assert!(!off.contains(&"--append-system-prompt".to_string()));
-        assert_eq!(system_hints(false, false).as_deref(), Some(SHOW_FILES));
-        assert_eq!(system_hints(true, false), Some(format!("{TERSE_REPLIES}\n{SHOW_FILES}")));
+        assert_eq!(system_hints(false, false).as_deref(), Some(format!("{SHOW_FILES}\n{OWN_TOOLS}").as_str()));
+        assert_eq!(system_hints(true, false), Some(format!("{TERSE_REPLIES}\n{SHOW_FILES}\n{OWN_TOOLS}")));
     }
 
     #[test]

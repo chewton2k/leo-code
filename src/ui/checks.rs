@@ -261,10 +261,10 @@ pub(super) fn show(ui: &mut Ui, id: egui::Id, row: &Row, open: bool, shown: impl
                     let (caret, _) = ui.allocate_exact_size(egui::vec2(14.0, 18.0), Sense::hover());
                     disclosure_caret(ui, caret, openness, p().faint, 13.0);
                 }
-                if let Some(act) = row.act {
-                    if ui.add(secondary_button(&row.label)).clicked() {
-                        pressed = Some(Press::Act(act));
-                    }
+                if let Some(act) = row.act
+                    && ui.add(secondary_button(&row.label)).clicked()
+                {
+                    pressed = Some(Press::Act(act));
                 }
             },
             |ui| {
@@ -374,33 +374,6 @@ impl App {
             self.open_pull(url.to_string());
         }
     }
-
-    pub(super) fn changed_card(&mut self, ui: &mut Ui, t: &Thread) {
-        let Some(changed) = t.harness.changed.filter(|c| c.turn == t.turn && !t.busy() && !self.in_side_chat) else { return };
-        card(p().raised).shadow(lift()).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.set_min_height(28.0);
-                ui.spacing_mut().item_spacing.x = 8.0;
-                ui.label(ico(icon::GIT_DIFF).color(p().muted));
-                let files = if changed.files == 1 { "1 file changed".into() } else { format!("{} files changed", changed.files) };
-                ui.label(RichText::new(files).font(medium(13.5)).color(p().text));
-                if changed.added + changed.removed > 0 {
-                    ui.label(RichText::new(format!("+{}", changed.added)).font(mono(12.0)).color(p().added()));
-                    ui.label(RichText::new(format!("−{}", changed.removed)).font(mono(12.0)).color(p().removed()));
-                }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let review = ui.add(secondary_button("Review"));
-                    self.hot.insert("turn-review", review.rect);
-                    if review.clicked() {
-                        self.editor.tab = super::changes::RightTab::Changes;
-                        self.show_changes = true;
-                    }
-                });
-            });
-        });
-    }
-
 }
 
 #[cfg(test)]

@@ -126,7 +126,7 @@ impl App {
                     ui.set_width(ui.available_width());
                     ui.spacing_mut().item_spacing.y = if flat { 6.0 } else { 1.0 };
                     let titled = matches!(section, Section::Git | Section::Agent | Section::Task);
-                    let (header, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), if titled { 18.0 } else { 10.0 }), Sense::hover());
+                    let (header, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), if titled { 18.0 } else { 0.0 }), Sense::hover());
                     let start = header.left_center() + egui::vec2(8.0, 0.0);
                     let open = section != Section::Task || !self.core.lock().settings.task_collapsed;
                     if section == Section::Task {
@@ -151,8 +151,8 @@ impl App {
                     if !lifted && !(flat && centres.is_empty()) {
                         ui.painter().hline(header.x_range().shrink(8.0), header.top() - 8.0, Stroke::new(1.0, p().line));
                     }
-                    let at = if titled { header.right_center() - egui::vec2(16.0, 0.0) } else { header.center() };
-                    grip = egui::Rect::from_center_size(at, egui::vec2(24.0, header.height()));
+                    let (at, tall) = if titled { (header.right_center() - egui::vec2(16.0, 0.0), 18.0) } else { (header.center() - egui::vec2(0.0, 2.0), 10.0) };
+                    grip = egui::Rect::from_center_size(at, egui::vec2(24.0, tall));
                     ui.add_space(if titled { 6.0 } else { 0.0 });
                     match section {
                         Section::Workspace => self.folder_rows(ui),

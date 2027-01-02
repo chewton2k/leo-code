@@ -667,8 +667,13 @@ fn find_deletion(args: &[&str], project: Bounds, cwd: Option<&Path>) -> Verdict 
     // From the project root, only a name or path filter that nothing widens keeps it from deleting everything.
     // A pattern narrows only if it names something (`*` does not) and is not the history (`.git`).
     let names = |p: &&str| p.chars().any(|c| c.is_alphanumeric()) && !p.contains(".git");
-    let narrowed = args.windows(2).any(|w| matches!(w[0], "-name" | "-iname" | "-path" | "-ipath") && names(&w[1]))
-        && !args.iter().any(|w| matches!(*w, "-o" | "-or" | "!" | "-not" | ","));
+    let test = |w: &str| matches!(w, "-name" | "-iname" | "-path" | "-ipath");
+    let mut kept = args.to_vec();
+    while let Some(at) = kept.windows(3).position(|w| matches!(w[0], "!" | "-not") && test(w[1])) {
+        kept.drain(at..at + 3);
+    }
+    let narrowed = kept.windows(2).any(|w| test(w[0]) && names(&w[1]))
+        && !kept.iter().any(|w| matches!(*w, "-o" | "-or" | "!" | "-not" | ","));
     let floor = if (whole || !explicit) && !narrowed { ask } else { Verdict::Allow };
     // Without a start path find searches ".". Unrecognized leading options can supply other paths.
     if !explicit && (!local(".") || !matches!(words.peek(), Some(&("-delete" | "-exec" | "-execdir" | "-name" | "-iname" |
@@ -945,8 +950,17 @@ pub fn judge_command<'a>(cmd: &str, project: impl Into<Bounds<'a>>) -> Verdict {
     judge_command_in(cmd, project, Some(Path::new(project.own)))
 }
 
+fn from_top<'a>(cmd: &'a str, cwd: Option<&Path>) -> std::borrow::Cow<'a, str> {
+    let at_top = |dir: &Path| dir.join(".git").is_file() || std::fs::read_to_string(dir.join(".git/config")).is_ok_and(|config| !config.to_lowercase().contains("worktree"));
+    match ["cd \"$(git rev-parse --show-toplevel)\"", "cd $(git rev-parse --show-toplevel)"].iter().find_map(|cd| cmd.trim_start().strip_prefix(cd)) {
+        Some(rest) if rest.starts_with([' ', ';', '\n']) && cwd.is_some_and(at_top) => format!("cd .{rest}").into(),
+        _ => cmd.into(),
+    }
+}
+
 pub(crate) fn judge_command_in<'a>(cmd: &str, project: impl Into<Bounds<'a>>, cwd: Option<&Path>) -> Verdict {
     let project = project.into();
+    let cmd = &*from_top(cmd, cwd);
     let documents = documents(cmd);
     let programs = documents.programs.iter().map(|code| judge_inline(code, documents.python, project, cwd));
     let expanded = documents.expanded.iter().flat_map(|body| substitutions(body)).map(|inner| judge_text(inner, project, cwd));
@@ -1292,6 +1306,25 @@ fn judge_text(cmd: &str, project: Bounds, cwd: Option<&Path>) -> Verdict {
     readings(cmd).fold(judge_line(cmd, project, cwd), |verdict, bare| verdict.max(judge_line(&bare, project, cwd)))
 }
 
+fn past_git(part: &str) -> String {
+    if command_name(part) != "find" {
+        return part.into();
+    }
+    let (mut search, run) = part.split_at(part.find(" -exec").into_iter().chain(part.find(" -ok")).min().unwrap_or(part.len()));
+    let mut out = String::new();
+    while let Some((before, after)) = search.split_once("/.git/*") {
+        let skip = ["'", "\""].iter().find_map(|quote| {
+            let kept = before.strip_suffix('.').or_else(|| before.strip_suffix('*'))?.strip_suffix(quote)?.strip_suffix("-path ")?;
+            let kept = ["-not ", "! ", "\\! "].iter().find_map(|not| kept.strip_suffix(not)).filter(|kept| kept.ends_with(' '))?;
+            Some((kept, after.strip_prefix(quote).filter(|after| after.is_empty() || after.starts_with(' '))?))
+        });
+        let Some((kept, after)) = skip else { return part.into() };
+        out.push_str(kept);
+        search = after;
+    }
+    out + search + run
+}
+
 fn judge_line(cmd: &str, project: Bounds, cwd: Option<&Path>) -> Verdict {
     // leo's compaction wrapper is judged as the command inside it.
     if let Some(inner) = crate::compact::unwrap(cmd) {
@@ -1303,7 +1336,7 @@ fn judge_line(cmd: &str, project: Bounds, cwd: Option<&Path>) -> Verdict {
     let (mut verdict, mut here, mut moved) = (own, cwd.map(Path::to_owned), false);
     for (part, sure) in steps(cmd) {
         let to = if sure && !moved { entered(part, here.as_deref()) } else { None };
-        verdict = verdict.max(segment(part, project, &mut here, readers || read_only(part)));
+        verdict = verdict.max(segment(&past_git(part), project, &mut here, readers || read_only(part)));
         here = to.or(here);
         moved |= matches!(command_name(part).as_str(), "rm" | "rmdir" | "mv" | "ln" | "find" | "git");
     }
@@ -2043,7 +2076,7 @@ pub(crate) fn asked_to_merge(t: &Thread) -> bool {
     let mine = |i: &&crate::state::Item| {
         i.kind == crate::state::Kind::User && i.detail != crate::core::AUTO_DETAIL && !i.text.starts_with("[leo]") && !i.text.starts_with(crate::core::REVIEW_FIX)
     };
-    t.items[from..].iter().filter(mine).filter_map(|i| wants_merge(&crate::github::shown(&i.text))).last().unwrap_or(false)
+    t.items[from..].iter().filter(mine).filter_map(|i| wants_merge(&crate::github::shown(&i.text))).next_back().unwrap_or(false)
 }
 
 fn wants_merge(text: &str) -> Option<bool> {
@@ -2293,6 +2326,26 @@ mod tests {
             assert!(guarded.contains(&real.join(path)), "{path}: {guarded:?}");
         }
         assert!(!guarded.iter().any(|p| p.ends_with("README.md") || p.ends_with("docs")), "{guarded:?}");
+    }
+
+    #[test]
+    fn a_step_to_the_top_of_the_project_is_followed() {
+        let dir = crate::core::tests::TestDir::new();
+        let (repo, plain) = (dir.0.join("repo"), dir.0.join("repo/src"));
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(&plain).unwrap();
+        std::fs::write(repo.join(".git/config"), "[core]\n\tbare = false\n").unwrap();
+        let (alike, own) = (|cmd: &str| judge_command(cmd, repo.to_str().unwrap()), |cmd: &str| judge_command(cmd, plain.to_str().unwrap()));
+        for rest in ["rm -rf __pycache__ && git diff", "rm -rf src", "rm -rf ../other", "rm -rf /", "sudo ls"] {
+            let named = format!("cd {} && {rest}", repo.display());
+            for cd in ["cd \"$(git rev-parse --show-toplevel)\"", "cd $(git rev-parse --show-toplevel)"] {
+                assert_eq!(alike(&format!("{cd} && {rest}")), alike(&named), "{rest}");
+            }
+        }
+        assert_eq!(alike("cd \"$(git rev-parse --show-toplevel)\" && rm -rf __pycache__"), Verdict::Allow);
+        assert_ne!(own("cd \"$(git rev-parse --show-toplevel)\" && rm -rf __pycache__"), Verdict::Allow, "the top is above this project");
+        std::fs::write(repo.join(".git/config"), "[core]\n\tworktree = /elsewhere\n").unwrap();
+        assert_ne!(alike("cd \"$(git rev-parse --show-toplevel)\" && rm -rf __pycache__"), Verdict::Allow);
     }
 
     #[test]
@@ -3048,7 +3101,15 @@ date; whoami; pwd; df -h ."##;
             ("rm -rf node_modules ./.pytest_cache", "allow"),
             ("rm -rf -- __pycache__", "allow"),
             ("rm notes.txt", "allow"),
-            ("find . -name __pycache__ -not -path './.git/*' -exec rm -rf {} +", "ask"),
+            ("find . -name __pycache__ -not -path './.git/*' -exec rm -rf {} +", "allow"),
+            ("find . ! -path './.git/*' -name '*.pyc' -delete", "allow"),
+            ("find . -not -path './.git/*' -delete", "ask"),
+            ("find . -not -path \"*/.git/*\" -name '*.pyc' -delete", "allow"),
+            ("find . -path './.git/*' -name '*.lock' -delete", "ask"),
+            ("find . -name a -exec tee -not -path './.git/*' \\;", "ask"),
+            ("find . -name '*.pyc' -not -path './.git/*' -exec rm -rf .git/hooks {} +", "ask"),
+            ("find . -name __pycache__ -not -path ./keep -o -true -exec rm -rf {} +", "ask"),
+            ("find . -not -name keep -not -name -path -delete", "ask"),
             ("find . -name __pycache__ -exec rm -rf {} +", "allow"),
             ("cp x .git/?ooks/pre-commit", "ask"),
             ("cp x .git/[h]ooks/pre-commit", "ask"),
