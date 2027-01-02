@@ -275,6 +275,58 @@ pub(super) fn handle_chip_keys(
     changed
 }
 
+pub(super) fn picture_name(path: &Path) -> String {
+    let ext = path.extension().unwrap_or_default().to_string_lossy().to_lowercase();
+    match path.file_stem().and_then(|stem| uuid::Uuid::parse_str(stem.to_str()?).ok()) {
+        Some(_) => format!("image.{ext}"),
+        None => path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned(),
+    }
+}
+
+fn picture_chip<'a>(draft: &str, pastes: &'a HashMap<String, String>, path: &Path) -> Option<&'a String> {
+    pastes.iter().find(|(chip, full)| chip.starts_with(icon::IMAGE) && Path::new(full) == path && cited(draft, pastes, chip).is_some()).map(|(chip, _)| chip)
+}
+
+fn name_picture(draft: &mut String, pastes: &mut HashMap<String, String>, at: usize, path: &Path) -> usize {
+    if picture_chip(draft, pastes, path).is_some() {
+        return at;
+    }
+    let name = picture_name(path);
+    let (stem, ext) = name.rsplit_once('.').unwrap_or((&name, ""));
+    let chip = (1..)
+        .map(|k| if k == 1 { format!("{} {name}", icon::IMAGE) } else { format!("{} {stem} {k}.{ext}", icon::IMAGE) })
+        .find(|chip| cited(draft, pastes, chip).is_none())
+        .unwrap_or_default();
+    let at = chip_ranges(draft, pastes).into_iter().find(|&(_, _, start, end, _)| start < at && at < end).map_or(at, |chip| chip.3);
+    let split = byte_at_char(draft, at);
+    let lead = if draft[..split].chars().next_back().is_none_or(char::is_whitespace) { "" } else { " " };
+    let tail = if draft[split..].starts_with(char::is_whitespace) { "" } else { " " };
+    let placed = format!("{lead}{chip}{tail}");
+    draft.insert_str(split, &placed);
+    pastes.insert(chip, path.to_string_lossy().into_owned());
+    at + placed.chars().count()
+}
+
+fn unname_picture(draft: &mut String, pastes: &mut HashMap<String, String>, path: &Path) {
+    let Some(chip) = picture_chip(draft, pastes, path).cloned() else { return };
+    if let Some(at) = cited(draft, pastes, &chip) {
+        let end = at + chip.len();
+        draft.replace_range(at..end + usize::from(draft[end..].starts_with(' ')), "");
+    }
+    pastes.remove(&chip);
+}
+
+pub(super) fn command_first(draft: &mut String, pastes: &HashMap<String, String>) {
+    let mut end = 0;
+    while let Some((len, _)) = draft[end..].starts_with(icon::IMAGE).then(|| chip_at(draft, end, pastes)).flatten() {
+        end += len;
+        end += draft[end..].len() - draft[end..].trim_start().len();
+    }
+    if end > 0 && draft[end..].starts_with('/') {
+        *draft = format!("{} {}", draft[end..].trim_end(), draft[..end].trim());
+    }
+}
+
 fn chip_at<'a>(text: &str, at: usize, pastes: &'a HashMap<String, String>) -> Option<(usize, &'a str)> {
     let rest = &text[at..];
     if rest.starts_with(icon::QUOTES) {
@@ -286,6 +338,10 @@ fn chip_at<'a>(text: &str, at: usize, pastes: &'a HashMap<String, String>) -> Op
             }
         }
         return best;
+    }
+    if rest.starts_with(icon::IMAGE) {
+        let chip = pastes.keys().filter(|key| key.starts_with(icon::IMAGE) && rest.starts_with(key.as_str())).max_by_key(|key| key.len())?;
+        return Some((chip.len(), chip[icon::IMAGE.len()..].trim_start()));
     }
     if rest.starts_with("[Pasted ") {
         let end = rest.find(']')? + 1;
@@ -369,15 +425,17 @@ static PASTED: Mutex<Vec<(String, PathBuf)>> = Mutex::new(Vec::new());
 
 pub(super) fn take_pasted(owner: &str) -> Vec<PathBuf> {
     let mut pasted = PASTED.lock().unwrap_or_else(|e| e.into_inner());
-    pasted.extract_if(.., |(to, _)| to == owner).map(|(_, path)| path).collect()
+    let mine: Vec<PathBuf> = pasted.extract_if(.., |(to, _)| to == owner).map(|(_, path)| path).collect();
+    drop(pasted);
+    let waiting = images().get(owner).cloned().unwrap_or_default();
+    mine.into_iter().filter(|path| !is_image(path) || waiting.contains(path)).collect()
 }
 
 pub(super) fn paste_file(owner: String, path: PathBuf) {
     if is_image(&path) {
-        add_image(&owner, path);
-    } else {
-        PASTED.lock().unwrap_or_else(|e| e.into_inner()).push((owner, path));
+        add_image(&owner, path.clone());
     }
+    PASTED.lock().unwrap_or_else(|e| e.into_inner()).push((owner, path));
 }
 
 pub(super) fn add_image(owner: &str, path: PathBuf) {
@@ -442,8 +500,10 @@ pub(super) enum ImagePreview {
 pub(super) const FILE_CAP: u64 = 50 * 1024 * 1024;
 
 pub(super) static DECODING: Mutex<()> = Mutex::new(());
-const CHIP_PIXELS: u32 = 96;
+const CHIP_PIXELS: u32 = 256;
 const TILE_PIXELS: u32 = 640;
+const PICTURE: f32 = 60.0;
+const PICTURE_EDGE: f32 = 8.0;
 
 pub(super) fn decode_preview(path: &Path, max: u32) -> Option<egui::ColorImage> {
     let _decoding = DECODING.lock().unwrap_or_else(|e| e.into_inner());
@@ -675,13 +735,13 @@ pub(super) fn draft_layout(
     let mut i = 0;
     let mut plain_start = 0;
     while i < text.len() {
-        if text[i..].starts_with(icon::QUOTES)
+        if let Some(glyph) = [icon::QUOTES, icon::IMAGE].into_iter().find(|glyph| text[i..].starts_with(glyph))
             && let Some((len, _)) = chip_at(text, i, pastes)
         {
             if plain_start < i {
                 append_skill_spans(&mut job, &text[plain_start..i], names, allow_leading && plain_start == 0, &font, ink);
             }
-            let glyph_len = icon::QUOTES.len();
+            let glyph_len = glyph.len();
             job.append(&text[i..i + glyph_len], 0.0, egui::TextFormat::simple(icon_f.clone(), p().link));
             job.append(&text[i + glyph_len..i + len], 0.0, egui::TextFormat::simple(font.clone(), p().link));
             i += len;
@@ -1068,6 +1128,9 @@ impl App {
         let root = self.menu_scope(t).0;
         for path in files {
             if is_image(&path) {
+                let at = self.cursor(ctx, edit_id);
+                let at = name_picture(&mut self.draft, &mut self.pastes, at, &path);
+                cursor_to(ctx, edit_id, at);
                 add_image(&owner, path);
                 continue;
             }
@@ -1082,6 +1145,9 @@ impl App {
     pub(super) fn attach_to_side(&mut self, ctx: &egui::Context, owner: &str, root: &str, edit_id: egui::Id, files: Vec<PathBuf>) {
         for path in files {
             if is_image(&path) {
+                let at = cursor_in(ctx, edit_id, &self.side_draft);
+                let at = name_picture(&mut self.side_draft, &mut self.side_pastes, at, &path);
+                cursor_to(ctx, edit_id, at);
                 add_image(owner, path);
                 continue;
             }
@@ -1110,6 +1176,11 @@ impl App {
                         if let Some(draft) = images().get_mut(owner) {
                             draft.retain(|p| p != &path);
                         }
+                        if owner.starts_with("side:") {
+                            unname_picture(&mut self.side_draft, &mut self.side_pastes, &path);
+                        } else {
+                            unname_picture(&mut self.draft, &mut self.pastes, &path);
+                        }
                         self.image_previews.remove(&(path, CHIP_PIXELS));
                         if edit_id == draft_id().with(owner) && owner.starts_with("side:") {
                             self.side_focus_composer = true;
@@ -1127,7 +1198,7 @@ impl App {
         let active_pastes: Vec<String> = chip_ranges(&self.draft, &self.pastes)
             .into_iter()
             .map(|(_, _, _, _, key)| key)
-            .filter(|key| !key.starts_with(icon::QUOTES))
+            .filter(|key| key.starts_with('['))
             .collect();
         let has_picked = self.picked().is_some();
         if paths.is_empty() && active_pastes.is_empty() && !has_picked {
@@ -1162,6 +1233,7 @@ impl App {
             if let Some(draft) = images().get_mut(owner) {
                 draft.retain(|p| p != &path);
             }
+            unname_picture(&mut self.draft, &mut self.pastes, &path);
             self.image_previews.remove(&(path, CHIP_PIXELS));
             self.focus_composer = true;
         }
@@ -1173,7 +1245,7 @@ impl App {
     }
 
     fn image_chip(&mut self, ui: &mut Ui, owner: &str, path: &Path) -> bool {
-        let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned();
+        let name = picture_name(path);
         let preview = self.image_previews.entry((path.to_owned(), CHIP_PIXELS)).or_insert_with(|| {
             let path = path.to_owned();
             ImagePreview::Loading(spawn_job(ui.ctx(), move || decode_preview(&path, CHIP_PIXELS)))
@@ -1188,31 +1260,42 @@ impl App {
             ImagePreview::Ready(Some(texture)) => Some(egui::load::SizedTexture::from_handle(texture)),
             _ => None,
         };
-        let (chip, removed) = chip(
-            ui,
-            |ui| {
-                match texture {
-                    Some(picture) => ui.add(egui::Image::from_texture(picture).fit_to_exact_size(egui::vec2(24.0, 16.0)).corner_radius(3)),
-                    None => ui.label(ico(icon::FILE).size(12.5).color(p().muted)),
-                };
-            },
-            &name,
-            p().muted,
-            &format!("Remove {name}"),
-        );
-        self.hot.insert("picture-chip", chip.rect);
-        if chip.on_hover_text(&name).clicked() {
+        let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(PICTURE + PICTURE_EDGE), Sense::hover());
+        let tile = egui::Rect::from_min_max(rect.min + egui::vec2(0.0, PICTURE_EDGE), rect.max - egui::vec2(PICTURE_EDGE, 0.0));
+        let resp = ui.interact(tile, ui.id().with(("picture", path)), Sense::click());
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &name));
+        ui.painter().rect_filled(tile, 10, p().tint);
+        match texture {
+            Some(picture) => {
+                let shown = egui::Vec2::splat(picture.size.min_elem()) / picture.size;
+                let part = egui::Rect::from_center_size(egui::pos2(0.5, 0.5), shown);
+                egui::Image::from_texture(picture).uv(part).corner_radius(10).paint_at(ui, tile);
+            }
+            None => _ = ui.painter().text(tile.center(), egui::Align2::CENTER_CENTER, icon::IMAGE, icon_font(18.0), p().muted),
+        }
+        let edge = if resp.has_focus() { Stroke::new(2.0, p().text) } else { Stroke::new(1.0, p().line) };
+        ui.painter().rect_stroke(tile, 10, edge, egui::StrokeKind::Inside);
+        let corner = egui::Rect::from_center_size(tile.right_top() + egui::vec2(-2.0, 2.0), egui::Vec2::splat(20.0));
+        let remove = ui.interact(corner, ui.id().with(("remove-picture", path)), Sense::click());
+        ui.painter().rect_filled(corner, 7, p().raised);
+        ui.painter().rect_filled(corner, 7, row_fill(ui, &remove, false));
+        ui.painter().rect_stroke(corner, 7, if remove.has_focus() { Stroke::new(2.0, p().text) } else { Stroke::new(1.0, p().line) }, egui::StrokeKind::Inside);
+        ui.painter().text(corner.center(), egui::Align2::CENTER_CENTER, icon::X, icon_font(11.0), p().text);
+        let label = format!("Remove {name}");
+        remove.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &label));
+        self.hot.insert("picture-chip", tile);
+        if resp.on_hover_text(&name).clicked() {
             self.draw_on(ui.ctx(), owner, path);
         }
-        removed
+        remove.on_hover_text(label).clicked()
     }
 
     pub(super) fn image_tile(&mut self, ui: &mut Ui, path: &Path, removable: bool) -> bool {
         let size = egui::vec2(68.0, 68.0);
         let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-        let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
+        let name = picture_name(path);
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &name));
-        let resp = resp.on_hover_text(name.as_ref());
+        let resp = resp.on_hover_text(&name);
         ui.painter().rect_filled(rect, 8, p().tint);
         let preview = self.image_previews.entry((path.to_owned(), TILE_PIXELS)).or_insert_with(|| {
             let path = path.to_owned();
@@ -1221,7 +1304,7 @@ impl App {
         if let ImagePreview::Loading(job) = preview {
             let loaded = job.lock().unwrap().take();
             if let Some(image) = loaded {
-                *preview = ImagePreview::Ready(image.map(|image| ui.ctx().load_texture(name.as_ref(), image, egui::TextureOptions::LINEAR)));
+                *preview = ImagePreview::Ready(image.map(|image| ui.ctx().load_texture(&name, image, egui::TextureOptions::LINEAR)));
             }
         }
         let texture = if let ImagePreview::Ready(Some(texture)) = preview {
@@ -1852,7 +1935,9 @@ impl App {
             let room = ui.available_width() - reserved;
             if room >= 44.0 {
                 if room >= 140.0 {
+                    ui.add_space(4.0);
                     ui.label(RichText::new(words).size(12.0).color(p().faint));
+                    ui.add_space(2.0);
                 }
                 keycap(ui, key);
             }
@@ -2945,6 +3030,29 @@ mod tests {
         assert!(!has_images(Some(&project)));
         assert_eq!(take_images(Some(&thread)), [shot]);
         assert!(!has_images(Some(&thread)));
+    }
+
+    #[test]
+    fn a_pasted_picture_is_named_where_the_cursor_was() {
+        let (mut draft, mut pastes) = (String::from("make  darker"), HashMap::new());
+        let pasted = [1u128, 2].map(|n| PathBuf::from(format!("/data/attachments/{}.PNG", uuid::Uuid::from_u128(n))));
+        let at = name_picture(&mut draft, &mut pastes, 5, &pasted[0]);
+        assert_eq!(expand_pastes(&draft, &pastes), "make image.png darker");
+        assert_eq!(draft.chars().skip(at).collect::<String>(), " darker");
+        let end = draft.chars().count();
+        name_picture(&mut draft, &mut pastes, end, &pasted[1]);
+        assert_eq!(name_picture(&mut draft, &mut pastes, 0, &pasted[1]), 0);
+        let end = draft.chars().count();
+        name_picture(&mut draft, &mut pastes, end, Path::new("/home/Plan v2.jpg"));
+        assert_eq!(expand_pastes(&draft, &pastes), "make image.png darker image 2.png Plan v2.jpg ");
+        unname_picture(&mut draft, &mut pastes, &pasted[0]);
+        assert_eq!(expand_pastes(draft.trim(), &pastes), "make darker image 2.png Plan v2.jpg");
+
+        let (mut draft, mut pastes) = (String::new(), HashMap::new());
+        name_picture(&mut draft, &mut pastes, 0, &pasted[0]);
+        draft.push_str("/fix the button");
+        command_first(&mut draft, &pastes);
+        assert_eq!(expand_pastes(&draft, &pastes), "/fix the button image.png");
     }
 
     #[test]

@@ -1027,6 +1027,7 @@ impl App {
         if self.send_link(false) {
             return;
         }
+        composer::command_first(&mut self.draft, &self.pastes);
         let text = composer::expand_pastes(self.draft.trim(), &self.pastes);
         if text.is_empty() && !composer::has_images(self.draft_key()) {
             return;
@@ -2038,7 +2039,7 @@ impl eframe::App for App {
                         composer::PASTING.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                         std::thread::spawn(move || {
                             match crate::store::Store::save_attachment(&dir, &bytes) {
-                                Ok(path) => composer::add_image(&owner, path),
+                                Ok(path) => composer::paste_file(owner, path),
                                 Err(err) => eprintln!("leo: could not save pasted image: {err}"),
                             }
                             composer::PASTING.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);

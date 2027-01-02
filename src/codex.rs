@@ -1949,7 +1949,7 @@ fn apply(core: &Arc<Core>, srv: &Server, id: &str, number: u64, ev: Ev) {
             let (verdict, stopping) = {
                 let st = core.lock();
                 let t = st.thread(id);
-                let verdict = t.map_or(crate::gate::Verdict::Allow, |t| crate::gate::settle(crate::gate::judge_for(t, &name, &Value::Null, ""), free).max(crate::gate::publish_guard(t, &name, "")).max(crate::gate::merge_guard(t, free, &name, "")).max(crate::gate::fix_guard(t, &name, &Value::Null, "")));
+                let verdict = t.map_or(crate::gate::Verdict::Allow, |t| crate::gate::settle(crate::gate::judge_for(t, &name, &Value::Null, ""), free).max(crate::gate::publish_guard(t, &name, "")).max(crate::gate::merge_guard(t, free, &name, detail.split_once('\n').map_or("", |(_, input)| input))).max(crate::gate::fix_guard(t, &name, &Value::Null, "")));
                 (verdict, t.is_none_or(|t| t.status == Status::Stopping))
             };
             match verdict {

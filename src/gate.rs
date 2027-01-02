@@ -6,6 +6,10 @@ use crate::state::Thread;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
+mod merge;
+pub(crate) use merge::{asked_to_merge, may_merge_pull, merge_guard};
+use merge::MERGES;
+
 /// Never run, whoever is watching: the agent is told why and keeps working.
 const BLOCK: &[(&str, &str)] = &[
     ("sudo ", "needs root"),
@@ -668,12 +672,13 @@ fn find_deletion(args: &[&str], project: Bounds, cwd: Option<&Path>) -> Verdict 
     // A pattern narrows only if it names something (`*` does not) and is not the history (`.git`).
     let names = |p: &&str| p.chars().any(|c| c.is_alphanumeric()) && !p.contains(".git");
     let test = |w: &str| matches!(w, "-name" | "-iname" | "-path" | "-ipath");
-    let mut kept = args.to_vec();
+    let mut kept: Vec<&str> = args.iter().copied().take_while(|w| !matches!(*w, "-delete" | "-exec" | "-execdir")).collect();
     while let Some(at) = kept.windows(3).position(|w| matches!(w[0], "!" | "-not") && test(w[1])) {
         kept.drain(at..at + 3);
     }
     let narrowed = kept.windows(2).any(|w| test(w[0]) && names(&w[1]))
-        && !kept.iter().any(|w| matches!(*w, "-o" | "-or" | "!" | "-not" | ","));
+        && !args.iter().any(|w| matches!(*w, "-o" | "-or" | ","))
+        && !kept.iter().any(|w| matches!(*w, "!" | "-not"));
     let floor = if (whole || !explicit) && !narrowed { ask } else { Verdict::Allow };
     // Without a start path find searches ".". Unrecognized leading options can supply other paths.
     if !explicit && (!local(".") || !matches!(words.peek(), Some(&("-delete" | "-exec" | "-execdir" | "-name" | "-iname" |
@@ -729,7 +734,9 @@ fn segment(segment: &str, project: Bounds, cwd: &mut Option<PathBuf>, read_only:
         .position(|w| w.strip_prefix('-').is_some_and(|f| !f.starts_with('-') && f.contains('c')))
         .and_then(|i| (i + 1..args.len()).find(|&j| args[j] != "--"))).flatten();
     let shell_script = script_arg.map(|j| args[j]);
+    let swaps = |i: usize| name == "sed" && shell_split(segment, char::is_whitespace).filter(|w| !w.is_empty()).nth(i).is_some_and(only_swaps);
     let mut verdict = cleaned.iter().enumerate()
+        .filter(|(i, _)| !swaps(*i))
         .filter(|(i, word)| !((read_only || !name.is_empty() && *i + 1 == prefix.len() || script_index == Some(*i) && !word.starts_with('-')) && instruction_path(word)))
         .filter(|(i, _)| script_arg.is_none_or(|j| prefix.len() + j != *i))
         .map(|(_, word)| match protected(word, project) {
@@ -951,8 +958,11 @@ pub fn judge_command<'a>(cmd: &str, project: impl Into<Bounds<'a>>) -> Verdict {
 }
 
 fn from_top<'a>(cmd: &'a str, cwd: Option<&Path>) -> std::borrow::Cow<'a, str> {
-    let at_top = |dir: &Path| dir.join(".git").is_file() || std::fs::read_to_string(dir.join(".git/config")).is_ok_and(|config| !config.to_lowercase().contains("worktree"));
-    match ["cd \"$(git rev-parse --show-toplevel)\"", "cd $(git rev-parse --show-toplevel)"].iter().find_map(|cd| cmd.trim_start().strip_prefix(cd)) {
+    let at_top = |dir: &Path| {
+        let top = crate::git::git_timed(&dir.to_string_lossy(), &["rev-parse", "--show-toplevel"], std::time::Duration::from_secs(5));
+        top.ok().and_then(|top| std::fs::canonicalize(top.trim_end_matches('\n')).ok()).is_some_and(|top| std::fs::canonicalize(dir).is_ok_and(|dir| dir == top))
+    };
+    match cmd.trim_start().strip_prefix("cd \"$(git rev-parse --show-toplevel)\"") {
         Some(rest) if rest.starts_with([' ', ';', '\n']) && cwd.is_some_and(at_top) => format!("cd .{rest}").into(),
         _ => cmd.into(),
     }
@@ -1306,6 +1316,13 @@ fn judge_text(cmd: &str, project: Bounds, cwd: Option<&Path>) -> Verdict {
     readings(cmd).fold(judge_line(cmd, project, cwd), |verdict, bare| verdict.max(judge_line(&bare, project, cwd)))
 }
 
+fn only_swaps(word: &str) -> bool {
+    let Some(script) = word.strip_prefix('\'').and_then(|w| w.strip_suffix('\'')).and_then(|w| w.strip_prefix('s')) else { return false };
+    let Some(mark) = script.chars().next().filter(|c| !c.is_alphanumeric()) else { return false };
+    let parts: Vec<&str> = script.split(mark).collect();
+    !script.contains(['\'', '\n']) && parts.len() == 4 && parts[3].chars().all(|c| matches!(c, 'g' | 'p' | 'i' | 'I' | '0'..='9'))
+}
+
 fn past_git(part: &str) -> String {
     if command_name(part) != "find" {
         return part.into();
@@ -1315,7 +1332,7 @@ fn past_git(part: &str) -> String {
     while let Some((before, after)) = search.split_once("/.git/*") {
         let skip = ["'", "\""].iter().find_map(|quote| {
             let kept = before.strip_suffix('.').or_else(|| before.strip_suffix('*'))?.strip_suffix(quote)?.strip_suffix("-path ")?;
-            let kept = ["-not ", "! ", "\\! "].iter().find_map(|not| kept.strip_suffix(not)).filter(|kept| kept.ends_with(' '))?;
+            let kept = ["-not ", "\\! ", "! "].iter().find_map(|not| kept.strip_suffix(not)).filter(|kept| kept.ends_with(' '))?;
             Some((kept, after.strip_prefix(quote).filter(|after| after.is_empty() || after.starts_with(' '))?))
         });
         let Some((kept, after)) = skip else { return part.into() };
@@ -1665,7 +1682,7 @@ fn git_program_key(key: &str) -> bool {
     let key = key.to_lowercase();
     matches!(
         key.as_str(),
-        "core.hookspath" | "core.sshcommand" | "core.fsmonitor" | "core.editor" | "core.pager" | "core.askpass" | "core.gitproxy" | "core.alternaterefscommand" | "sequence.editor" | "diff.external"
+        "core.hookspath" | "core.worktree" | "core.sshcommand" | "core.fsmonitor" | "core.editor" | "core.pager" | "core.askpass" | "core.gitproxy" | "core.alternaterefscommand" | "sequence.editor" | "diff.external"
             | "interactive.difffilter" | "gpg.program" | "gpg.ssh.defaultkeycommand" | "gc.recentobjectshook" | "init.templatedir" | "include.path"
     ) || ["alias.", "includeif.", "pager."].iter().any(|start| key.starts_with(start))
         || key.starts_with("submodule.") && key.ends_with(".update")
@@ -2017,114 +2034,6 @@ pub fn publish_guard(t: &Thread, tool: &str, cmd: &str) -> Verdict {
     if t.ask_push && publishes { Verdict::Ask(PUBLISHES) } else { Verdict::Allow }
 }
 
-const MERGES: &str = "merges a pull request you did not ask to merge";
-
-pub fn merge_guard(t: &Thread, free: Option<bool>, tool: &str, cmd: &str) -> Verdict {
-    if !merges(tool, cmd) || free.is_some() && asked_to_merge(t) {
-        return Verdict::Allow;
-    }
-    if free == Some(false) { Verdict::Block(MERGES) } else { Verdict::Ask(MERGES) }
-}
-
-fn merges(tool: &str, cmd: &str) -> bool {
-    if tool.starts_with("mcp__") {
-        let name = tool.rsplit("__").next().unwrap_or(tool).to_lowercase().replace("merge_request", "mr").replace(['_', '-'], "");
-        return !tool.starts_with("mcp__leo__") && (name.contains("merge") || name.contains("acceptmr")) && ["pull", "pr", "mr"].iter().any(|noun| name.contains(noun));
-    }
-    if !cmd.to_lowercase().contains("merge") && !cmd.contains("enqueuePullRequest") {
-        return false;
-    }
-    let documents = documents(cmd);
-    let coded = documents.programs.iter().any(|body| {
-        let words: Vec<&str> = body.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).collect();
-        words.windows(3).any(|w| w == ["gh", "pr", "merge"])
-    });
-    let inner = documents.expanded.iter().flat_map(|body| substitutions(body)).map(str::to_string);
-    coded || std::iter::once(documents.rest.clone()).chain(readings(&documents.rest)).chain(inner).any(|line| {
-        shell_split(&line, |c| matches!(c, ';' | '&' | '|' | '\n' | '(' | ')')).any(merges_here)
-    })
-}
-
-fn merges_here(segment: &str) -> bool {
-    let words: Vec<String> = shell_split(segment, char::is_whitespace).filter(|w| !w.is_empty()).map(clean).collect();
-    let Some(at) = words.iter().position(|w| matches!(basename(w), "gh" | "curl" | "wget" | "http")) else { return false };
-    let (program, args) = (basename(&words[at]), &words[at + 1..]);
-    let mut plain = args.iter().enumerate().filter(|(n, w)| !w.starts_with('-') && !n.checked_sub(1).is_some_and(|before| matches!(args[before].as_str(), "-R" | "--repo"))).map(|(_, w)| w.as_str());
-    if program == "gh" {
-        match plain.next() {
-            Some("pr") => return plain.next() == Some("merge"),
-            Some("api") => {}
-            _ => return false,
-        }
-    }
-    let puts = args.iter().enumerate().any(|(n, w)| {
-        let w = w.to_lowercase();
-        matches!(w.as_str(), "-xput" | "--method=put" | "--request=put") || w == "put" && n > 0 && matches!(args[n - 1].as_str(), "-X" | "--method" | "--request")
-    });
-    let graph = ["mergePullRequest", "enablePullRequestAutoMerge", "enqueuePullRequest"];
-    args.iter().any(|w| {
-        let path = w.split(['?', '#']).next().unwrap_or(w).trim_end_matches('/');
-        puts && path.ends_with("/merge") && path.contains("pulls/") || graph.iter().any(|name| w.contains(name))
-    })
-}
-
-pub(crate) fn asked_to_merge(t: &Thread) -> bool {
-    if t.is_worker() {
-        return false;
-    }
-    let from = t.items.iter().rposition(crate::core::checks::own_request).unwrap_or(0);
-    let mine = |i: &&crate::state::Item| {
-        i.kind == crate::state::Kind::User && i.detail != crate::core::AUTO_DETAIL && !i.text.starts_with("[leo]") && !i.text.starts_with(crate::core::REVIEW_FIX)
-    };
-    t.items[from..].iter().filter(mine).filter_map(|i| wants_merge(&crate::github::shown(&i.text))).next_back().unwrap_or(false)
-}
-
-fn wants_merge(text: &str) -> Option<bool> {
-    let text = text.to_lowercase().replace('’', "'");
-    let (mut said, mut fenced) = (None, false);
-    for line in text.lines() {
-        if line.trim_start().starts_with("```") {
-            fenced = !fenced;
-        }
-        if fenced || line.trim_start().starts_with(['>', '`']) {
-            continue;
-        }
-        for clause in line.split_inclusive(['.', '!', '?', ';']) {
-            let words: Vec<&str> = clause.split(|c: char| !(c.is_alphanumeric() || matches!(c, '\'' | '#' | '-'))).filter(|w| !w.is_empty()).collect();
-            for (at, word) in words.iter().enumerate().filter(|(_, w)| matches!(**w, "merge" | "merged" | "merging" | "automerge" | "auto-merge")) {
-                let (before, after) = (&words[..at], &words[at + 1..]);
-                let next = |n: usize| after.get(n).copied().unwrap_or_default();
-                if before.iter().any(|w| matches!(*w, "don't" | "dont" | "not" | "never" | "without" | "no" | "before" | "can't" | "cannot" | "won't" | "shouldn't" | "avoid" | "stop")) {
-                    said = Some(false);
-                    continue;
-                }
-                let pull = |w: &str| matches!(w, "pr" | "prs" | "pull" | "pulls") || w.strip_prefix('#').is_some_and(|n| n.parse::<u64>().is_ok());
-                let asks = before.iter().any(|w| matches!(*w, "did" | "was" | "were" | "is" | "are" | "has" | "have" | "had" | "does" | "should" | "how" | "why" | "what" | "who" | "where" | "i'll" | "i" | "me" | "we'll" | "they" | "got" | "explain" | "if" | "once" | "after" | "when"));
-                let to_main = |n: usize| matches!(next(n), "to" | "into" | "in") && (matches!(next(n + 1), "main" | "master") || next(n + 1) == "the" && matches!(next(n + 2), "main" | "master" | "default" | "base"));
-                let ends = |n: usize| matches!(next(n), "" | "when" | "once" | "if" | "after" | "as" | "for" | "please" | "now" | "then" | "yourself" | "and" | "automatically") || to_main(n);
-                let target = match next(0) {
-                    w if pull(w) => true,
-                    "it" | "them" | "this" | "that" | "both" | "all" | "everything" => ends(1) || pull(next(1)) || pull(next(2)),
-                    "the" | "my" | "your" | "these" | "those" | "open" => (1..4).any(|n| pull(next(n))),
-                    "when" | "once" => true,
-                    "for" if word.starts_with("auto") => (1..4).any(|n| pull(next(n))),
-                    "" => before.iter().any(|w| pull(w)) || at == 0 || matches!(before[at - 1], "and" | "then" | "please" | "to" | "can"),
-                    _ => to_main(0),
-                };
-                let verb = match *word {
-                    "merged" => to_main(0) && before.iter().any(|w| matches!(*w, "until" | "till" | "get" | "it" | "and")),
-                    "merging" => false,
-                    _ => true,
-                };
-                if verb && target && !asks {
-                    said = Some(true);
-                }
-            }
-        }
-    }
-    said
-}
-
 /// A plain `git add` or `git commit` of files in this folder.
 fn records_work(cmd: &str) -> bool {
     let mut words = cmd.split_whitespace();
@@ -2198,66 +2107,6 @@ mod tests {
                 assert_eq!(judge_for(&scout, &tool, &Value::Null, ""), Verdict::Allow, "{tool}");
             }
         }
-    }
-
-    #[test]
-    fn a_pull_request_is_merged_only_when_the_person_asked() {
-        let ways = [
-            ("Bash", "gh pr merge 42 --squash"), ("Bash", "cd web && gh -R o/r pr merge --auto"), ("Bash", "GH_TOKEN=x /opt/homebrew/bin/gh pr --repo o/r merge 42"), ("Bash", "g'h' pr merge 42"),
-            ("Bash", "gh api -X PUT repos/o/r/pulls/42/merge"), ("Bash", "gh api --method=PUT repos/o/r/pulls/42/merge -f merge_method=squash"), ("Bash", "curl -X PUT https://api.github.com/repos/o/r/pulls/42/merge?x=1"),
-            ("Bash", "gh api graphql -f query='mutation { mergePullRequest(input: {}) { clientMutationId } }'"), ("Bash", "gh api graphql -f query='mutation { enablePullRequestAutoMerge(input: {}) { clientMutationId } }'"),
-            ("Bash", "python3 - <<'E'\nimport subprocess\nsubprocess.run(['gh', 'pr', 'merge', '42'])\nE"), ("mcp__github__merge_pull_request", ""), ("mcp__github_merge_pull_request", ""), ("mcp__github__enable_pr_auto_merge", ""), ("mcp__gitlab__accept_merge_request", ""),
-        ];
-        let others = [
-            ("Bash", "gh pr create --title 'Merge the carts' --body 'merge this'"), ("Bash", "gh pr view 42 --json mergeable"), ("Bash", "git merge main"), ("Bash", "gh api repos/o/r/pulls/42/merge"), ("Bash", "gh pr list --search merge"),
-            ("Bash", "echo 'gh pr merge 42' > notes.txt"), ("Bash", "gh pr comment 42 --body 'ready to merge'"), ("mcp__github__get_pull_request", ""), ("mcp__gitlab__list_merge_requests", ""), ("mcp__leo__leo_run", ""),
-        ];
-        let mut t = thread(None, false);
-        let say = |t: &mut Thread, text: &str| t.items = vec![crate::state::Item::new(crate::state::Kind::User, text)];
-        for (tool, cmd) in ways {
-            say(&mut t, "fix the cart and open a PR");
-            assert_eq!(merge_guard(&t, Some(true), tool, cmd), Verdict::Ask(MERGES), "{tool} {cmd}");
-            assert_eq!(merge_guard(&t, Some(false), tool, cmd), Verdict::Block(MERGES), "{tool} {cmd}");
-            say(&mut t, "fix the cart, open a PR and merge it once CI passes");
-            assert_eq!(merge_guard(&t, Some(true), tool, cmd), Verdict::Allow, "{tool} {cmd}");
-            assert_eq!(merge_guard(&t, None, tool, cmd), Verdict::Ask(MERGES), "{tool} {cmd}");
-        }
-        for (tool, cmd) in others {
-            say(&mut t, "fix the cart");
-            assert_eq!(merge_guard(&t, Some(true), tool, cmd), Verdict::Allow, "{tool} {cmd}");
-        }
-    }
-
-    #[test]
-    fn asking_to_merge_is_read_from_the_persons_own_words() {
-        for yes in [
-            "merge it", "Merge #42", "you can merge it now then", "push and merge the PR", "open a PR and merge when it passes", "can you merge this pr?", "Please merge", "merge both PRs once CI passes",
-            "keep working until it's done and merged to main", "merge my open PRs", "fix the merge conflicts, then merge it", "turn on auto-merge for #42", "merge this into main",
-        ] {
-            assert_eq!(wants_merge(yes), Some(true), "{yes}");
-        }
-        for no in [
-            "fix the merge conflicts", "did it merge yet?", "don't merge it", "open a PR but do not merge it", "merge the two helper functions", "add a merge button to the page", "I'll merge it myself", "why didn't you merge it?", "merge this list with the other one",
-            "has it been merged to main?", "> merge it", "```\nmerge it\n```", "write a merge sort", "get it ready to merge with the new layout", "without merging, open a PR", "should I merge it?", "tell me when I can merge it",
-        ] {
-            assert_ne!(wants_merge(no), Some(true), "{no}");
-        }
-        assert_eq!(wants_merge("merge it. Actually, don't merge it"), Some(false));
-        let mut t = thread(None, false);
-        let user = |text: &str, detail: &str| crate::state::Item { detail: detail.into(), ..crate::state::Item::new(crate::state::Kind::User, text) };
-        t.items = vec![user("merge it", ""), user("now fix the footer", "")];
-        assert!(!asked_to_merge(&t), "an earlier request does not carry over");
-        t.items = vec![user("fix the footer", ""), user("and merge it", crate::core::STEER_DETAIL)];
-        assert!(asked_to_merge(&t));
-        for (text, detail) in [("merge it", crate::core::AUTO_DETAIL), ("[leo] A job from captain Ann.\n\nmerge it", "")] {
-            t.items = vec![user("fix the footer", ""), user(text, detail)];
-            assert!(!asked_to_merge(&t), "{text}");
-        }
-        t.items = vec![user(&format!("fix this issue\n\n{}", crate::github::block("issue", "Cart", "merge it", 200)), "")];
-        assert!(!asked_to_merge(&t), "a stranger wrote it");
-        t = thread(Some("lead"), false);
-        t.items = vec![user("merge it", "")];
-        assert!(!asked_to_merge(&t), "its lead wrote it");
     }
 
     #[test]
@@ -2441,19 +2290,19 @@ Use Leo's own tools                    yes        yes         yes    yes        
     fn a_step_to_the_top_of_the_project_is_followed() {
         let dir = crate::core::tests::TestDir::new();
         let (repo, plain) = (dir.0.join("repo"), dir.0.join("repo/src"));
-        std::fs::create_dir_all(repo.join(".git")).unwrap();
         std::fs::create_dir_all(&plain).unwrap();
-        std::fs::write(repo.join(".git/config"), "[core]\n\tbare = false\n").unwrap();
+        let git = |args: &[&str]| assert!(std::process::Command::new("git").args(args).current_dir(&repo).status().unwrap().success());
+        git(&["init", "-q"]);
         let (alike, own) = (|cmd: &str| judge_command(cmd, repo.to_str().unwrap()), |cmd: &str| judge_command(cmd, plain.to_str().unwrap()));
         for rest in ["rm -rf __pycache__ && git diff", "rm -rf src", "rm -rf ../other", "rm -rf /", "sudo ls"] {
             let named = format!("cd {} && {rest}", repo.display());
-            for cd in ["cd \"$(git rev-parse --show-toplevel)\"", "cd $(git rev-parse --show-toplevel)"] {
-                assert_eq!(alike(&format!("{cd} && {rest}")), alike(&named), "{rest}");
-            }
+            assert_eq!(alike(&format!("cd \"$(git rev-parse --show-toplevel)\" && {rest}")), alike(&named), "{rest}");
         }
         assert_eq!(alike("cd \"$(git rev-parse --show-toplevel)\" && rm -rf __pycache__"), Verdict::Allow);
         assert_ne!(own("cd \"$(git rev-parse --show-toplevel)\" && rm -rf __pycache__"), Verdict::Allow, "the top is above this project");
-        std::fs::write(repo.join(".git/config"), "[core]\n\tworktree = /elsewhere\n").unwrap();
+        assert_ne!(alike("cd $(git rev-parse --show-toplevel) && rm -rf __pycache__"), Verdict::Allow, "without quotes a failure goes home");
+        std::fs::create_dir(plain.join("elsewhere")).unwrap();
+        git(&["config", "core.worktree", plain.join("elsewhere").to_str().unwrap()]);
         assert_ne!(alike("cd \"$(git rev-parse --show-toplevel)\" && rm -rf __pycache__"), Verdict::Allow);
     }
 
@@ -2571,7 +2420,7 @@ Use Leo's own tools                    yes        yes         yes    yes        
         assert_eq!(publish_guard(&t, "Bash", &publishing[0]), Verdict::Allow);
     }
 
-    fn thread(parent: Option<&str>, scout: bool) -> Thread {
+    pub(super) fn thread(parent: Option<&str>, scout: bool) -> Thread {
         let mut t: Thread = serde_json::from_value(json!({
             "id": "t", "project": "p", "parent": parent, "title": "", "provider": "claude", "model": "default", "status": "Idle"
         }))
@@ -3213,6 +3062,12 @@ date; whoami; pwd; df -h ."##;
             ("find . -name __pycache__ -not -path './.git/*' -exec rm -rf {} +", "allow"),
             ("find . ! -path './.git/*' -name '*.pyc' -delete", "allow"),
             ("find . -not -path './.git/*' -delete", "ask"),
+            ("find . -not -path './.git/*' -delete -name '*.pyc'", "ask"),
+            ("find . -delete -name '*.pyc'", "ask"),
+            ("find . \\! -path './.git/*' -name __pycache__ -exec rm -rf {} +", "allow"),
+            ("git config user.email | sed 's/.*/<email set>/'", "allow"),
+            ("git log | sed 's/.*/x/w .git/config'", "ask"),
+            ("sed -i '' 's/a/b/' .git/config", "ask"),
             ("find . -not -path \"*/.git/*\" -name '*.pyc' -delete", "allow"),
             ("find . -path './.git/*' -name '*.lock' -delete", "ask"),
             ("find . -name a -exec tee -not -path './.git/*' \\;", "ask"),

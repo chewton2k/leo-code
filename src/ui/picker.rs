@@ -105,7 +105,7 @@ impl App {
                 Some(true) if self.project.as_deref().is_some_and(|id| !st.project_asks(id)) => Some("Runs freely"),
                 _ => thread.and_then(|t| st.approval_word(t)),
             };
-            (model_label(&st, &self.model), st.settings.codex.enabled, st.settings.agy.enabled, word, thread.is_some_and(Thread::busy))
+            (crate::core::picked_name(&st, self.provider, &self.model), st.settings.codex.enabled, st.settings.agy.enabled, word, thread.is_some_and(Thread::busy))
         };
         if self.model == AUTO && agy_enabled && !self.draft.is_empty() {
             crate::agy::refresh_for_auto(&self.core);

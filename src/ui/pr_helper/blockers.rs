@@ -499,16 +499,28 @@ fn reviewers_mark(ui: &mut Ui, pull: &PullInfo) {
     mark(ui, lead, word, |ui| reviewer_rows(ui, pull));
 }
 
+const PERSON: f32 = 32.0;
+
+fn people_rows(ui: &mut Ui, rows: impl FnOnce(&mut Ui)) {
+    const SHOWN: f32 = 6.0;
+    let tall = SHOWN * (PERSON + ui.spacing().item_spacing.y);
+    slim_bar(ui);
+    egui::ScrollArea::vertical().max_height(tall).min_scrolled_height(tall).auto_shrink([false, true]).show(ui, rows);
+}
+
 fn reviewer_rows(ui: &mut Ui, pull: &PullInfo) {
-    egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+    people_rows(ui, |ui| {
         for reviewer in &pull.reviewers {
             let (glyph, color, word) = review_word(&reviewer.state);
-            Frame::new().inner_margin(Margin::symmetric(8, 5)).show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
+            let size = egui::vec2(ui.available_width(), PERSON);
+            ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.add_space(8.0);
+                ui.label(ico(glyph).size(14.0).color(color)).on_hover_text(word);
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    ui.add_space(8.0);
                     person(ui, &reviewer.login, login_face(&reviewer.login).as_deref(), 18.0);
                     ui.add(egui::Label::new(RichText::new(github::one_line(&reviewer.login, 40)).size(13.0).color(p().text)).truncate());
-                    ui.label(ico(glyph).size(14.0).color(color)).on_hover_text(word);
                 });
             });
         }
@@ -526,9 +538,9 @@ fn people_list(ui: &mut Ui, pull: &PullInfo) -> Option<String> {
         return None;
     }
     let mut picked = None;
-    egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+    people_rows(ui, |ui| {
         for who in all {
-            let response = row_of(ui, 32.0, who, false, 0.0, |ui| {
+            let response = row_of(ui, PERSON, who, false, 0.0, |ui| {
                 person(ui, who, login_face(who).as_deref(), 18.0);
                 ui.add(egui::Label::new(RichText::new(who).size(13.0).color(p().text)).truncate().selectable(false));
             });
@@ -922,6 +934,30 @@ fn fixable(pull: &PullInfo) -> (bool, Vec<u64>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_reviewers_menu_fills_its_width_and_scrolls_past_six_people() {
+        let shown = |count: usize| {
+            let reviewers = (0..count).map(|n| crate::github::Reviewer { login: format!("person-{n}"), state: "REQUESTED".into(), ..Default::default() }).collect();
+            let pull = PullInfo { reviewers, ..Default::default() };
+            let (ctx, mut size) = (egui::Context::default(), egui::Vec2::ZERO);
+            crate::theme::install(&ctx);
+            for _ in 0..3 {
+                let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 400.0))), ..Default::default() };
+                let _ = ctx.run_ui(input, |ui| {
+                    let low = egui::Rect::from_min_size(egui::pos2(20.0, 20.0), egui::vec2(264.0, 50.0));
+                    size = ui.scope_builder(egui::UiBuilder::new().max_rect(low), |ui| {
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        reviewer_rows(ui, &pull);
+                    }).response.rect.size();
+                });
+            }
+            size
+        };
+        let (two, six, nine) = (shown(2), shown(6), shown(9));
+        assert_eq!((two.x, six.x, nine.x), (264.0, 264.0, 264.0));
+        assert!((two.y - 68.0).abs() < 1.0 && six.y > 200.0 && nine.y - six.y < 5.0, "{two} {six} {nine}");
+    }
 
     #[test]
     fn steps_stay_while_a_check_is_unchanged_and_a_failed_reread_keeps_them() {

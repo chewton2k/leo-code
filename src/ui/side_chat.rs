@@ -78,6 +78,7 @@ impl App {
             return;
         }
         let Some(source) = self.thread.clone() else { return };
+        composer::command_first(&mut self.side_draft, &self.side_pastes);
         let text = composer::expand_pastes(self.side_draft.trim(), &self.side_pastes);
         let owner = side_draft_key(&source);
         if text.is_empty() && !composer::has_images(Some(&owner)) {
@@ -275,7 +276,7 @@ impl App {
             });
 
         let scroll_salt = ("side-transcript", side_id.as_deref().unwrap_or(source_id.as_str()));
-        let (scroll, _) = super::thread::transcript_area(ui, scroll_salt, true, |ui| {
+        let (scroll, _) = super::thread::page_scroll(ui, scroll_salt, true, |ui| {
             Frame::new().inner_margin(Margin::symmetric(14, 12)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 match side_thread {

@@ -589,6 +589,9 @@ fn line_metrics(font: &mut [u8], fields: &[(usize, i16)]) {
     }
 }
 
+pub const PULL_CLOSED: &str = "\u{f8a1}";
+pub const PULL_DRAFT: &str = "\u{f8a2}";
+
 pub const INTER: [&[u8]; 2] = [include_bytes!("../assets/fonts/Inter-Regular.ttf"), include_bytes!("../assets/fonts/Inter-Medium.ttf")];
 
 pub fn install(ctx: &egui::Context) {

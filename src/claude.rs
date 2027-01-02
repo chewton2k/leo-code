@@ -894,7 +894,7 @@ fn handle(core: &Arc<Core>, id: &str, proc: &Proc, v: &Value) {
                 let left = input["command"].as_str().filter(|_| input["dangerouslyDisableSandbox"] == true && proc.foreign);
                 let verdict = verdict.max(left.map_or(crate::gate::Verdict::Allow, |cmd| crate::gate::foreign_guard(true, free, cmd, &cwd)));
                 let verdict = verdict.max(crate::gate::publish_guard(&who, &name, input["command"].as_str().unwrap_or_default())).max(crate::gate::fix_guard(&who, &name, &input, &cwd));
-                let verdict = verdict.max(core.merge_verdict(id, free, &name, input["command"].as_str().unwrap_or_default()));
+                let verdict = verdict.max(core.merge_verdict(id, free, &name, &input));
                 let shell = input["command"].as_str().filter(|cmd| name == "Bash" && !cmd.trim().is_empty() && matches!(verdict, crate::gate::Verdict::Ask(_)))
                     .map(|cmd| crate::state::ShellCommand {
                         provider: Provider::Claude, command: cmd.into(), cwd, outside_sandbox: input["dangerouslyDisableSandbox"] == true,

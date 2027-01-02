@@ -337,10 +337,9 @@ impl App {
         let number = url.rsplit('/').next().unwrap_or_default();
         match &brief.pr {
             Some(pr) => {
-                let (glyph, color) = match pr.state.as_str() {
-                    "MERGED" => (icon::GIT_MERGE, p().merged),
-                    "CLOSED" => (icon::GIT_PULL_REQUEST, p().bad),
-                    _ => (icon::GIT_PULL_REQUEST, p().muted),
+                let (glyph, color) = match pull_mark(&pr.state, pr.draft) {
+                    (glyph, _) if pr.state == "OPEN" => (glyph, p().muted),
+                    mark => mark,
                 };
                 (format!("#{number} {}", pr.title), glyph, color, summary(pr))
             }

@@ -118,11 +118,11 @@ impl Sort {
 }
 
 pub(super) fn state_icon(row: &Listed) -> (&'static str, Color32, &'static str) {
+    let (glyph, color) = pull_mark(&row.pr.state, row.pr.draft);
     match (row.pull, row.pr.state.as_str()) {
-        (true, "MERGED") => (icon::GIT_MERGE, p().merged, "Merged"),
-        (true, "CLOSED") => (icon::X_CIRCLE, p().bad, "Closed"),
-        (true, _) if row.pr.draft => (icon::CIRCLE_DASHED, p().faint, "Draft"),
-        (true, _) => (icon::GIT_PULL_REQUEST, p().good, "Open"),
+        (true, "MERGED") => (glyph, color, "Merged"),
+        (true, "CLOSED") => (glyph, color, "Closed"),
+        (true, _) => (glyph, color, if row.pr.draft { "Draft" } else { "Open" }),
         (false, "CLOSED") => (icon::CHECK_CIRCLE, p().merged, "Closed"),
         (false, _) => (icon::RADIO_BUTTON, p().good, "Open"),
     }
@@ -136,7 +136,7 @@ pub(super) fn standing(row: &Listed) -> Option<(&'static str, Color32, &'static 
     Some(match () {
         () if pr.state != "OPEN" => return None,
         () if pr.conflicting => (icon::WARNING, p().bad, "Conflicts"),
-        () if pr.draft => (icon::CIRCLE_DASHED, p().faint, "Draft"),
+        () if pr.draft => (crate::theme::PULL_DRAFT, p().faint, "Draft"),
         () if pr.count(CheckState::Failed) > 0 => (icon::X_CIRCLE, p().bad, "Checks failing"),
         () if pr.count(CheckState::Pending) > 0 => (icon::CLOCK, p().orange, "Checks running"),
         () if row.asked && !row.mine => (icon::EYE, p().muted, "Your review"),
@@ -551,7 +551,7 @@ impl App {
             self.list_tools(ui, pull);
             ui.add_space(8.0);
         });
-        egui::ScrollArea::vertical().id_salt(("list", pull)).auto_shrink(false).show(&mut ui, |ui| {
+        super::thread::page_scroll(&mut ui, ("list", pull), false, |ui| {
             column_in(ui, 0.0, WIDTH, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 self.list_rows(ui, pull);

@@ -94,6 +94,7 @@ fn cache_share(prev: Option<u64>, input: u64, cached: u64) -> (Option<u64>, Opti
 pub(crate) const STEER_DETAIL: &str = "steer";
 /// Marks a user item leo wrote itself (a nudge, goal iteration or check), drawn as a muted row.
 pub(crate) const AUTO_DETAIL: &str = "auto";
+pub(crate) const UNHOOKED: &str = "Git hooks were skipped, because a fix nobody has read or a fork could have changed them";
 pub(crate) const OPENED: &str = "Opened #";
 pub(crate) const CHECK_FIX: &str = "[leo] Found while checking your change.";
 const UNHEARD_DETAIL: &str = "unheard";
@@ -1185,7 +1186,7 @@ impl Core {
         self.update(|st| {
             let Some(t) = st.thread_mut_if(thread, |t| !t.loaded) else { return };
             t.items = items;
-            let tidied = tidy_switches(t);
+            let tidied = tidy_switches(t) | checks::settle_unfinished(t);
             t.loaded = true;
             t.touched = Some(std::time::Instant::now());
             if tidied {
@@ -1227,7 +1228,7 @@ impl Core {
         let busy_parents: Vec<String> = st.threads.iter().filter(|t| t.busy()).filter_map(|t| t.parent.clone()).collect();
         for t in &mut st.threads {
             let idle_long = t.touched.is_none_or(|at| at.elapsed() >= idle);
-            if t.loaded && !t.busy() && idle_long && focus.as_deref() != Some(&t.id) && !kept.contains(&t.id) && !busy_parents.contains(&t.id) && t.harness.awaiting.is_empty() && self.store.forget(&t.id) {
+            if t.loaded && !t.busy() && idle_long && focus.as_deref() != Some(&t.id) && !kept.contains(&t.id) && !busy_parents.contains(&t.id) && t.harness.awaiting.is_empty() && !self.checking.lock().unwrap().contains_key(&t.id) && self.store.forget(&t.id) {
                 t.items = Vec::new();
                 t.loaded = false;
             }
@@ -2051,8 +2052,9 @@ impl Core {
         (!(foreign && freed)).then_some(attended && !foreign)
     }
 
-    pub(crate) fn merge_verdict(&self, thread: &str, free: Option<bool>, tool: &str, cmd: &str) -> crate::gate::Verdict {
-        self.lock().thread(thread).map_or(crate::gate::Verdict::Allow, |t| crate::gate::merge_guard(t, free, tool, cmd))
+    pub(crate) fn merge_verdict(&self, thread: &str, free: Option<bool>, tool: &str, input: &Value) -> crate::gate::Verdict {
+        let cmd = if tool.starts_with("mcp__") { input.to_string() } else { input["command"].as_str().unwrap_or_default().to_string() };
+        self.lock().thread(thread).map_or(crate::gate::Verdict::Allow, |t| crate::gate::merge_guard(t, free, tool, &cmd))
     }
 
     pub fn set_approvals(&self, thread: &str, approvals: Option<bool>) -> bool {
@@ -4264,6 +4266,16 @@ fn auto_model(st: &State, provider: Provider) -> String {
     }
 }
 
+pub(crate) fn usual_model(st: &State, provider: Provider) -> String {
+    let listed = provider::Listed { codex_live: &Default::default(), codex: &st.codex_models, agy: &st.agy_models };
+    provider::fallback_model(provider, false, crate::mcp::DEFAULT_TIER, &st.settings, listed).0
+}
+
+pub(crate) fn picked_name(st: &State, provider: Provider, model: &str) -> String {
+    let model = if model == "default" && provider == Provider::Codex { usual_model(st, provider) } else { model.into() };
+    if model == "default" { provider.short_label().into() } else { crate::state::model_label(st, &model) }
+}
+
 /// The window that leaves the provider nearly or fully used: what is left and when it resets.
 fn running_out(st: &State, provider: Provider) -> Option<(f64, Option<i64>)> {
     if provider == Provider::Copilot {
@@ -5209,6 +5221,16 @@ fn sweep(procs: &[(u32, String)]) {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn a_model_is_always_shown_by_name() {
+        let mut st = State::default();
+        assert_eq!((usual_model(&st, Provider::Claude), picked_name(&st, Provider::Codex, "default")), ("claude-opus-5-6".into(), "Codex".into()));
+        st.codex_models = vec![("gpt-5".into(), "GPT-5".into())];
+        assert_eq!((picked_name(&st, Provider::Codex, "default"), picked_name(&st, Provider::Claude, "default")), ("GPT-5".into(), "Claude".into()));
+        st.settings.claude.model = "claude-haiku-5-5".into();
+        assert_eq!(usual_model(&st, Provider::Claude), "claude-haiku-5-5");
+    }
 
     #[test]
     fn usage_limit_phrases_cover_plan_failures_and_throttling() {
@@ -6510,7 +6532,7 @@ pub(crate) mod tests {
             ("an unread fix", |core, _, _, path| core.update(|st| { st.unread_fixes.insert(path.to_string()); })),
             ("a pin", |core, _, id, _| core.edit(id, |t| t.pinned = true)),
             ("an undecided pair", |core, _, id, _| core.edit(id, |t| t.pair = Some("pair".into()))),
-            ("running checks", |core, _, id, _| { core.checking.lock().unwrap().insert(id.to_string(), super::checks::Live { run: 0, item: String::new(), doing: String::new() }); }),
+            ("running checks", |core, _, id, _| { core.checking.lock().unwrap().insert(id.to_string(), super::checks::Live { run: 0, item: String::new(), doing: String::new(), cancelled: false }); }),
             ("a schedule", |core, _, id, _| core.update(|st| {
                 let task = json!({"id": "s", "name": "s", "project": st.projects[0].id, "prompt": "go", "enabled": true, "cadence": Cadence::Hours(1), "provider": "codex", "model": "default", "target": id});
                 st.schedules.push(serde_json::from_value(task).unwrap());

@@ -55,7 +55,7 @@ const HIGHLIGHT_CAP: usize = 20_000;
 const QUOTE_LINES: usize = 12;
 pub(super) const PROMPT_SLACK: f32 = 24.0;
 
-pub(super) fn transcript_area(
+pub(super) fn page_scroll(
     ui: &mut Ui,
     salt: impl egui::AsIdSalt,
     from_end: bool,
@@ -583,7 +583,7 @@ impl App {
         };
         let mut clicked_link = None;
         let started = thread.is_some_and(|t| !t.loaded || !t.items.is_empty() || t.busy());
-        let (scroll, resized) = transcript_area(ui, ("transcript", thread_id, started), started, |ui| {
+        let (scroll, resized) = page_scroll(ui, ("transcript", thread_id, started), started, |ui| {
             column_beside(ui, covered, |ui| {
                 ui.add_space(24.0);
                 let cmd_start = ui.ctx().output(|o| o.commands.len());
@@ -1443,11 +1443,9 @@ impl App {
                         }
                         if let Some(pr) = self.branch_pr().filter(|_| ui.available_width() > 300.0 && !self.picks_repo()) {
                             let label = format!("#{}", pr.number);
-                            let (glyph, color) = match pr.state.as_str() {
-                                "MERGED" => (icon::GIT_MERGE, p().merged),
-                                "CLOSED" => (icon::GIT_PULL_REQUEST, p().bad),
-                                _ if pr.draft => (icon::GIT_PULL_REQUEST, p().faint),
-                                _ => (icon::GIT_PULL_REQUEST, p().link),
+                            let (glyph, color) = match pull_mark(&pr.state, pr.draft) {
+                                (glyph, _) if pr.state == "OPEN" && !pr.draft => (glyph, p().link),
+                                mark => mark,
                             };
                             let btn = egui::Button::new((ico(glyph).size(13.0).color(color), RichText::new(&label).font(medium(12.0)).color(color)))
                                 .fill(color.gamma_multiply(0.12))
@@ -5359,10 +5357,10 @@ mod tests {
             frame(1340.0, vec![]);
         }
         let wide = frame(1340.0, vec![]);
-        locate(&wide, "Default");
+        locate(&wide, "Claude");
         frame(380.0, vec![]);
         let narrow = frame(380.0, vec![]);
-        assert!(locate(&narrow, "Default").x < locate(&narrow, icon::ARROW_UP).x);
+        assert!(locate(&narrow, "Claude").x < locate(&narrow, icon::ARROW_UP).x);
         for (width, button, expected) in [
             (1340.0, icon::DOTS_THREE, "Agents"),
             (1340.0, "Agents", "Previous agents"),

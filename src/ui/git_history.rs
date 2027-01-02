@@ -280,8 +280,8 @@ fn chips_of(graph: &Graph, i: usize) -> Vec<Chip> {
     let named = info.number.filter(|_| info.status == Status::Main || own.is_some());
     if let Some(number) = named {
         let (glyph, color, text, tip) = match own.map(|p| (p.state.as_str(), p.draft)) {
-            Some(("OPEN", draft)) => (icon::GIT_PULL_REQUEST, if draft { p().faint } else { p().good }, format!("#{number}"), if draft { "Draft pull request" } else { "Open pull request" }),
-            Some(("CLOSED", _)) => (icon::GIT_PULL_REQUEST, p().bad, format!("#{number} closed"), "Pull request closed without merging"),
+            Some(("OPEN", draft)) => (pull_mark("OPEN", draft).0, pull_mark("OPEN", draft).1, format!("#{number}"), if draft { "Draft pull request" } else { "Open pull request" }),
+            Some(("CLOSED", _)) => (crate::theme::PULL_CLOSED, p().bad, format!("#{number} closed"), "Pull request closed without merging"),
             _ => (icon::GIT_MERGE, p().merged, format!("#{number}"), "Merged pull request"),
         };
         chips.insert(chips.len().min(1), Chip { glyph, text, color, border: color, filled: false, tip: tip.into() });

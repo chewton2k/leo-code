@@ -2733,7 +2733,7 @@ mod tests {
             }).collect::<Vec<_>>()
         };
         let shown = labels();
-        for word in ["84", "New", "⇧⌘N"] {
+        for word in ["84", "New", "⇧", "⌘", "N"] {
             assert!(shown.iter().any(|s| s == word), "{word}: {shown:?}");
         }
         core.edit(&id, |t| {

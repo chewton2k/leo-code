@@ -357,7 +357,7 @@ impl App {
         }
         let homes = self.beside_homes(&ctx);
         let mut link = None;
-        let (scroll, _) = thread::transcript_area(ui, ("beside-transcript", &t.id), true, |ui| {
+        let (scroll, _) = thread::page_scroll(ui, ("beside-transcript", &t.id), true, |ui| {
             Frame::new().inner_margin(Margin::symmetric(14, 12)).show(ui, |ui| {
                 column_beside(ui, 0.0, |ui| {
                     let start = ctx.output(|o| o.commands.len());

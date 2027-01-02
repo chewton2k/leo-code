@@ -60,6 +60,8 @@ pub struct Finding {
     pub suggestion: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kept: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fixed: bool,
 }
 
 pub(crate) const REVIEW_FIX: &str = "Fix this review finding";
@@ -656,7 +658,7 @@ fn review_data(reply: &str, files: &[FileChange]) -> Option<ReviewData> {
     let anchor = |file: &FileChange, idx: usize, note: String, severity: Severity, title: String, suggestion: Option<String>| {
         let (old, new) = file.nums[idx];
         let text = file.lines[idx].get(1..).unwrap_or("").trim().to_owned();
-        Finding { path: file.path.clone(), line: if new > 0 { new } else { old }, new_side: new > 0, text, note, severity, title, suggestion, kept: None }
+        Finding { path: file.path.clone(), line: if new > 0 { new } else { old }, new_side: new > 0, text, note, severity, title, suggestion, kept: None, fixed: false }
     };
     let numbered = |f: &FileChange| (0..f.lines.len().min(f.nums.len())).filter(|&i| f.nums[i] != (0, 0)).collect::<Vec<_>>();
     let comments: Vec<Finding> = raw_comments

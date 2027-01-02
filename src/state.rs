@@ -251,6 +251,16 @@ pub struct Tries {
     pub answered: bool,
     pub asked: bool,
     pub look: Option<Look>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub before: Option<Box<Before>>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Before {
+    pub then: Option<Provider>,
+    pub look: Option<Look>,
+    pub review: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]

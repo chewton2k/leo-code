@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 const HEIGHT: f32 = 34.0;
 const STEADY: f64 = 0.4;
-const UNHOOKED: &str = "Git hooks were skipped, because a fix nobody has read or a fork could have changed them";
+use crate::core::UNHOOKED;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Way {

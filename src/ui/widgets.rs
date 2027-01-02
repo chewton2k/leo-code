@@ -282,13 +282,48 @@ pub(super) fn status_color(t: &Thread) -> Color32 {
     }
 }
 
+pub(super) fn pull_mark(state: &str, draft: bool) -> (&'static str, Color32) {
+    match state {
+        "MERGED" => (icon::GIT_MERGE, p().merged),
+        "CLOSED" => (crate::theme::PULL_CLOSED, p().bad),
+        _ if draft => (crate::theme::PULL_DRAFT, p().faint),
+        _ => (icon::GIT_PULL_REQUEST, p().good),
+    }
+}
+
 pub(super) fn keycap(ui: &mut Ui, s: &str) {
-    let galley = ui.painter().layout_no_wrap(s.to_string(), medium(12.0), p().faint);
-    let (rect, _) = ui.allocate_exact_size(galley.size() + egui::vec2(12.0, 4.0), Sense::hover());
+    let keys = key_parts(ui, s, medium(12.0), p().faint);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(keys_width(&keys) + 12.0, 20.0), Sense::hover());
     ui.painter().rect_stroke(rect, 5, Stroke::new(1.0, p().line), egui::StrokeKind::Inside);
-    // Centre the ink, not the line box: symbols from fallback fonts sit high or low in it.
-    let pos = egui::pos2(rect.center().x - galley.size().x / 2.0, rect.center().y - galley.mesh_bounds.center().y);
-    ui.painter().galley(pos, galley, p().faint);
+    paint_keys(ui, rect, keys, p().faint);
+}
+
+const KEY_GAP: f32 = 2.0;
+
+// Centre each symbol's ink, not its line box: symbols from fallback fonts sit high or low in it.
+fn key_parts(ui: &Ui, s: &str, font: egui::FontId, ink: Color32) -> Vec<(Arc<egui::Galley>, egui::Rect)> {
+    let split = s.find(|c| !"⌘⌥⌃⇧↵⏎⌫⎋⇥".contains(c)).unwrap_or(s.len());
+    let lay = |text: &str| ui.painter().layout_no_wrap(text.to_string(), font.clone(), ink);
+    let mut parts: Vec<_> = s[..split].chars().map(|c| lay(&c.to_string())).map(|galley| (galley.mesh_bounds, galley)).map(|(ink, galley)| (galley, ink)).collect();
+    if split < s.len() {
+        let galley = lay(&s[split..]);
+        let capital = lay("H").mesh_bounds;
+        let ink = egui::Rect::from_x_y_ranges(galley.mesh_bounds.x_range(), capital.y_range());
+        parts.push((galley, ink));
+    }
+    parts
+}
+
+fn keys_width(parts: &[(Arc<egui::Galley>, egui::Rect)]) -> f32 {
+    parts.iter().map(|(_, ink)| ink.width()).sum::<f32>() + KEY_GAP * parts.len().saturating_sub(1) as f32
+}
+
+fn paint_keys(ui: &Ui, rect: egui::Rect, parts: Vec<(Arc<egui::Galley>, egui::Rect)>, color: Color32) {
+    let mut x = rect.center().x - keys_width(&parts) / 2.0;
+    for (galley, ink) in parts {
+        ui.painter().galley(egui::pos2(x - ink.left(), rect.center().y - ink.center().y), galley, color);
+        x += ink.width() + KEY_GAP;
+    }
 }
 
 pub(super) fn kbd(ui: &mut Ui, s: &str) {

@@ -143,7 +143,7 @@ impl App {
                         ui.painter().text(start, egui::Align2::LEFT_CENTER, if several { "Repos" } else { section.title() }, medium(12.0), p().faint);
                     } else if section == Section::Agent && let Some((provider, label)) = self.agent_heading() {
                         ui.put(egui::Rect::from_center_size(start + egui::vec2(7.0, 0.0), egui::Vec2::splat(14.0)), provider_logo(provider, 14.0));
-                        let room = (header.width() - 60.0).max(1.0);
+                        let room = (header.width() - 37.0).max(1.0);
                         let galley = egui::WidgetText::from(RichText::new(format!("{} · {label}", provider.spoken())).font(medium(12.0)).color(p().muted))
                             .into_galley(ui, Some(egui::TextWrapMode::Truncate), room, medium(12.0));
                         ui.painter().galley(start + egui::vec2(21.0, -galley.size().y / 2.0), galley, p().muted);
@@ -151,9 +151,9 @@ impl App {
                     if !lifted && !(flat && centres.is_empty()) {
                         ui.painter().hline(header.x_range().shrink(8.0), header.top() - 8.0, Stroke::new(1.0, p().line));
                     }
-                    let (at, tall) = if titled { (header.right_center() - egui::vec2(16.0, 0.0), 18.0) } else { (header.center() - egui::vec2(0.0, 2.0), 10.0) };
-                    grip = egui::Rect::from_center_size(at, egui::vec2(24.0, tall));
-                    ui.add_space(if titled { 6.0 } else { 0.0 });
+                    ui.add_space(if titled { 6.0 } else { -4.0 });
+                    let first = if titled { header.center().y } else { ui.cursor().top() + 16.0 };
+                    grip = egui::Rect::from_center_size(egui::pos2(header.left(), first), egui::vec2(14.0, 24.0));
                     match section {
                         Section::Workspace => self.folder_rows(ui),
                         Section::Git => self.git_rows(ui),
@@ -179,8 +179,7 @@ impl App {
             handle.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("Move the {title} section")));
             if ui.rect_contains_pointer(rect) || lifted || handle.has_focus() {
                 let ink = if handle.hovered() || lifted || handle.has_focus() { p().text } else { p().muted };
-                let (glyph, size) = if grip.height() < 14.0 { (icon::DOTS_SIX, 14.0) } else { (icon::DOTS_SIX_VERTICAL, 17.0) };
-                ui.painter().text(grip.center(), egui::Align2::CENTER_CENTER, glyph, icon_font(size), ink);
+                ui.painter().text(grip.center(), egui::Align2::CENTER_CENTER, icon::DOTS_SIX_VERTICAL, icon_font(14.0), ink);
             }
             if handle.drag_started()
                 && let Some(at) = pointer

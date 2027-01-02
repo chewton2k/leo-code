@@ -263,6 +263,8 @@ const PATHS = {
   copy: ["M8.5 8.5h11v11h-11z", "M15.5 8.5v-2a2 2 0 0 0-2-2h-7a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2h2"],
   branch: ["M7 3.3a2.2 2.2 0 1 0 0 4.4 2.2 2.2 0 0 0 0-4.4z", "M7 16.3a2.2 2.2 0 1 0 0 4.4 2.2 2.2 0 0 0 0-4.4z", "M17 6.3a2.2 2.2 0 1 0 0 4.4 2.2 2.2 0 0 0 0-4.4z", "M7 7.7v8.6", "M17 10.7c0 3.3-4 3.3-10 3.8"],
   pr: ["M6.5 3.8a2.2 2.2 0 1 0 0 4.4 2.2 2.2 0 0 0 0-4.4z", "M6.5 15.8a2.2 2.2 0 1 0 0 4.4 2.2 2.2 0 0 0 0-4.4z", "M17.5 15.8a2.2 2.2 0 1 0 0 4.4 2.2 2.2 0 0 0 0-4.4z", "M6.5 8.2v7.6", "M17.5 15.8V9.5a3 3 0 0 0-3-3H12", "M14 4l-2.5 2.5L14 9"],
+  prClosed: ["M6.5 3.8a2.2 2.2 0 1 0 0 4.4 2.2 2.2 0 0 0 0-4.4z", "M6.5 15.8a2.2 2.2 0 1 0 0 4.4 2.2 2.2 0 0 0 0-4.4z", "M17.5 15.8a2.2 2.2 0 1 0 0 4.4 2.2 2.2 0 0 0 0-4.4z", "M6.5 8.2v7.6", "M17.5 15.8v-4", "M15.3 3.8l4.4 4.4", "M19.7 3.8l-4.4 4.4"],
+  prDraft: ["M6.5 3.8a2.2 2.2 0 1 0 0 4.4 2.2 2.2 0 0 0 0-4.4z", "M6.5 15.8a2.2 2.2 0 1 0 0 4.4 2.2 2.2 0 0 0 0-4.4z", "M17.5 15.8a2.2 2.2 0 1 0 0 4.4 2.2 2.2 0 0 0 0-4.4z", "M6.5 8.2v7.6", "M17.5 11.5h.01", "M17.5 6h.01"],
   qr: ["M3 3h6v6H3z", "M15 3h6v6h-6z", "M3 15h6v6H3z", "M15 15h3v3h3v3h-6v-6", "M21 14v1"],
   phone: ["M7 2.8h10a2.4 2.4 0 0 1 2.4 2.4v13.6a2.4 2.4 0 0 1-2.4 2.4H7a2.4 2.4 0 0 1-2.4-2.4V5.2A2.4 2.4 0 0 1 7 2.8z", "M10.8 18.2h2.4"],
   dots: ["M6 12h.01", "M12 12h.01", "M18 12h.01"],
@@ -1440,7 +1442,7 @@ function loadingPage(page) {
       return root;
     }
     case "pulls":
-      return loadingBlock(loadingGroup(loadingRows("pr-list-row"), "Open"), loadingGroup(loadingRows("pr-list-row").slice(0, 2), "Recently closed"));
+      return loadingBlock(loadingGroup(loadingRows("pr-list-row"), "Open"), loadingGroup(loadingRows("pr-list-row").slice(0, 2), "Merged and closed"));
     case "pr": {
       const card = el("div", "group pr-head-card");
       const meta = el("div", "pr-row-meta");
@@ -10242,6 +10244,7 @@ function showChanges(data) {
       const card = el("div", "group");
       if (pr) {
         const iconCls = pr.state === "MERGED" ? "is-merged" : pr.state === "CLOSED" ? "is-bad" : pr.draft ? "" : "is-link";
+        const prIcon = pr.state === "CLOSED" ? "prClosed" : pr.state === "OPEN" && pr.draft ? "prDraft" : "pr";
         const meta = pr.state === "MERGED"
           ? (pr.base ? `Merged into ${pr.base}` : "Merged")
           : pr.state === "CLOSED"
@@ -10261,7 +10264,7 @@ function showChanges(data) {
           el("span", "name", `#${pr.number} ${pr.title || "Pull request"}`),
           el("span", "meta", meta),
         );
-        prRow.append(icon("pr", "glyph " + iconCls), label);
+        prRow.append(icon(prIcon, "glyph " + iconCls), label);
         if (href) prRow.append(chevron());
         card.append(prRow);
         const helperRow = button("", "row", () => go(prHash(current, pr.number)));
@@ -11661,11 +11664,11 @@ function showReview(data) {
 
 function prStateVisual(pr) {
   if (pr.state === "MERGED") return ["pr", "is-merged", "Merged"];
-  if (pr.state === "CLOSED") return ["badCircle", "is-bad", "Closed"];
+  if (pr.state === "CLOSED") return ["prClosed", "is-bad", "Closed"];
   const checks = Array.isArray(pr.checks) ? pr.checks : [];
   if (checks.some((c) => c.state === "failed")) return ["badCircle", "is-bad", "Checks failed"];
   if (pr.conflicting) return ["warning", "is-warn", "Conflicts"];
-  if (pr.draft) return ["pr", "", "Draft"];
+  if (pr.draft) return ["prDraft", "", "Draft"];
   if (pr.canMerge) return ["okCircle", "is-good", "Ready"];
   if (checks.some((c) => c.state === "pending")) return ["clockCircle", "is-warn", "Checks running"];
   return ["pr", "is-good", "Open"];
@@ -11688,9 +11691,12 @@ function prListRow(pull) {
   );
   meta.lastChild.append(el("span", "add", `+${pull.added || 0}`), el("span", "del", `\u2212${pull.removed || 0}`));
   label.append(meta);
-  row.append(icon(ic, "glyph " + cls), label, chevron());
+  const open = pull.state === "OPEN";
+  row.append(icon(open ? (pull.draft ? "prDraft" : "pr") : ic, "glyph " + (open ? (pull.draft ? "" : "is-good") : cls)), label, chevron());
   return row;
 }
+
+let pullsLimit = 100;
 
 function showPulls(data) {
   pullsData = data;
@@ -11724,14 +11730,25 @@ function showPulls(data) {
     }
     openSec.append(openCard);
     blocks.push(openSec);
-    const closed = others.filter((p) => p.state !== "OPEN").slice(0, 5);
+    const closed = others.filter((p) => p.state !== "OPEN");
     if (closed.length) {
       const closedSec = el("section", "block");
-      closedSec.append(sectionLabel("Recently closed", { count: closed.length }));
+      closedSec.append(sectionLabel("Merged and closed"));
       const closedCard = el("div", "group");
       for (const p of closed) closedCard.append(prListRow(p));
       closedSec.append(closedCard);
       blocks.push(closedSec);
+    }
+    if (data.more) {
+      const more = button("Show more", "s-btn", async () => {
+        more.disabled = true;
+        pullsLimit = Math.min(1000, pullsLimit + 200);
+        await poll();
+      });
+      blocks.push(more);
+    }
+    if (pulls.length && data.total) {
+      blocks.push(el("p", "hint", `${data.total} pull request${data.total === 1 ? "" : "s"} \u00b7 ${data.open} open \u00b7 synced ${ago(data.readAt).toLowerCase()}`));
     }
     if (!pulls.length) {
       blocks.push(stateCard("No pull requests", "Pull requests in this repository appear here.", stateIcon("pr")));
@@ -12455,7 +12472,7 @@ function fetched(at) {
     return apiAction(`/api/threads/${at.arg}/files${qs ? "?" + qs : ""}`, undefined, 15000);
   }
   if (at.name === "file") return apiAction(`/api/threads/${at.arg}/file?path=${encodeURIComponent(at.path || "")}`, undefined, 15000);
-  if (at.name === "pulls") return apiAction(`/api/threads/${at.arg}/pulls`, undefined, 30000);
+  if (at.name === "pulls") return apiAction(`/api/threads/${at.arg}/pulls?limit=${pullsLimit}`, undefined, 30000);
   if (at.name === "pr") return apiAction(`/api/threads/${at.arg}/pr/detail?number=${encodeURIComponent(String(at.number || ""))}${prLastActive ? "&cached=1" : ""}`, undefined, 30000);
   if (at.name === "review") return apiAction(`/api/threads/${at.arg}/review/${encodeURIComponent(at.item || "")}`, undefined, 15000);
   if (at.name === "add") return api("/api/folders", { path: at.arg });
@@ -12763,6 +12780,7 @@ function route() {
   if (shown && view.name !== "thread") scrolled.set(view.name + view.arg, content.scrollTop);
   const prevView = view;
   view = parse(new URLSearchParams(location.hash.slice(1)));
+  if (view.name === "pulls" && view.arg !== prevView.arg) pullsLimit = 100;
   if (prevView.name === "terminal" && (view.name !== "terminal" || prevView.arg !== view.arg)) stopTermView();
   current = (view.name === "thread" || view.name === "changes" || view.name === "files" || view.name === "file" || view.name === "pulls" || view.name === "pr" || view.name === "review" || view.name === "run" || view.name === "terminal") ? view.arg : "";
   if (view.name === "review" && (reviewThread !== current || reviewItem !== (view.item || ""))) {

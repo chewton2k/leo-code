@@ -1,7 +1,7 @@
 use super::*;
 use crate::git::FileChange;
 use super::tally::tally;
-use crate::state::{Checked, Checks, Look, ReviewBy, Tries};
+use crate::state::{Before, Checked, Checks, Look, ReviewBy, Tries};
 use serde::{Deserialize, Serialize};
 
 const CHECK_LIMIT: Duration = Duration::from_secs(30 * 60);
@@ -18,7 +18,10 @@ pub(crate) struct Live {
     pub run: u64,
     pub item: String,
     pub doing: String,
+    pub cancelled: bool,
 }
+
+const STOPPING: &str = "stopping";
 
 pub(crate) fn own_work(st: &State, t: &Thread) -> bool {
     !(t.is_worker() || t.is_side_chat() || t.scout || t.walled || t.fixing() || t.worktree_pending || t.archived || super::from_fork(st, &t.id)) && st.project(&t.project).is_some()
@@ -59,7 +62,7 @@ pub(crate) fn latest(items: &[Item]) -> Option<&Item> {
 pub(crate) fn review_of<'a>(items: &'a [Item], check: &str) -> Option<&'a Item> {
     let at = items.iter().position(|i| i.id == check)?;
     let Kind::Check { state, then: Some(reader), ref tries, .. } = items[at].kind else { return None };
-    let mut after = items[at + 1..].iter().take_while(|i| (state != Checked::Failed || tries.answered) && !matches!(i.kind, Kind::User | Kind::Check { .. }));
+    let mut after = items[at + 1..].iter().take_while(|i| (state != Checked::Failed || tries.answered || tries.look.is_some()) && !matches!(i.kind, Kind::User | Kind::Check { .. }));
     after.find(|i| matches!(i.kind, Kind::Review { by, .. } if by == reader))
 }
 
@@ -82,16 +85,20 @@ fn base(items: &[Item]) -> Option<String> {
 }
 
 fn earlier_bases(items: &[Item]) -> Vec<String> {
-    let mut bases: Vec<String> = (0..items.len()).rev().filter(|&at| matches!(items[at].kind, Kind::Check { .. })).filter_map(|at| base(&items[..=at])).collect();
-    bases.dedup();
-    bases.truncate(5);
+    let mut bases: Vec<String> = vec![];
+    for at in (0..items.len()).rev().filter(|&at| matches!(items[at].kind, Kind::Check { .. })) {
+        bases.extend(base(&items[..=at]).filter(|base| !bases.contains(base)));
+        if bases.len() == 5 {
+            break;
+        }
+    }
     bases
 }
 
 fn first_change(dir: &str, look: Look, bases: &[String]) -> Option<Vec<FileChange>> {
     let own_branch = || crate::git::current_branch(dir).is_some_and(|b| Some(b) != crate::git::default_branch(dir));
     let fork = if look == Look::Review && own_branch() { crate::git::merge_base(dir).ok() } else { None };
-    fork.iter().chain(bases).filter_map(|base| crate::git::changed_since(dir, base).ok()).find(|files| !files.is_empty())
+    crate::git::first_changed(dir, fork.iter().chain(bases))
 }
 
 fn says_no(text: &str) -> (bool, bool) {
@@ -290,7 +297,11 @@ struct Found {
 }
 
 fn open_points(data: &ReviewData, answered: bool) -> impl Iterator<Item = (usize, &Finding)> {
-    data.comments.iter().enumerate().filter(move |(_, c)| c.severity != Severity::Low && (!answered || c.kept.is_some())).map(|(n, c)| (n + 1, c))
+    points(data).filter(move |(_, c)| !c.fixed && (!answered || c.kept.is_some()))
+}
+
+fn points(data: &ReviewData) -> impl Iterator<Item = (usize, &Finding)> {
+    data.comments.iter().enumerate().filter(|(_, c)| c.severity != Severity::Low).map(|(n, c)| (n + 1, c))
 }
 
 fn point((n, c): (usize, &Finding)) -> String {
@@ -371,7 +382,9 @@ impl Core {
     }
 
     pub fn cancel_check(&self, thread: &str) {
-        self.checking.lock().unwrap().remove(thread);
+        if let Some(live) = self.checking.lock().unwrap().get_mut(thread) {
+            (live.cancelled, live.doing) = (true, STOPPING.into());
+        }
     }
 
     pub fn set_project_checks(&self, project: &str, checks: Checks) {
@@ -395,17 +408,16 @@ impl Core {
         if only && checking.contains_key(thread) {
             return None;
         }
-        checking.insert(thread.to_string(), Live { run, item: item.into(), doing: "reading the change".into() });
+        checking.insert(thread.to_string(), Live { run, item: item.into(), doing: "reading the change".into(), cancelled: false });
         Some(run)
     }
 
     fn leave_check(&self, thread: &str, run: u64) -> bool {
         let mut checking = self.checking.lock().unwrap();
-        let mine = checking.get(thread).is_some_and(|live| live.run == run);
-        if mine {
-            checking.remove(thread);
-        }
-        mine
+        let Some(live) = checking.get(thread).filter(|live| live.run == run) else { return false };
+        let wanted = !live.cancelled;
+        checking.remove(thread);
+        wanted
     }
 
     fn start_check(self: &Arc<Self>, thread: &str, turn: u64, plan: Checks, look: Option<Look>) -> bool {
@@ -416,7 +428,7 @@ impl Core {
     }
 
     fn holds_check(&self, thread: &str, run: u64) -> bool {
-        self.checking.lock().unwrap().get(thread).is_some_and(|live| live.run == run)
+        self.checking.lock().unwrap().get(thread).is_some_and(|live| live.run == run && !live.cancelled)
     }
 
     fn check_work(self: &Arc<Self>, thread: &str, turn: u64, plan: &Checks, look: Option<Look>, run: u64) {
@@ -611,33 +623,17 @@ impl Core {
 
     #[allow(clippy::too_many_arguments)]
     fn look(self: &Arc<Self>, thread: &str, check: &str, by: Provider, look: Look, files: &[FileChange], request: &str, raised: &[String], on: &dyn Fn() -> bool) -> Result<(), String> {
-        let take = |t: &mut Thread| {
-            let id = review_of(&t.items, check).map(|r| r.id.clone())?;
-            let at = t.items.iter().position(|i| i.id == id)?;
-            Some(t.items.remove(at))
-        };
-        let (old, was) = self.update(|st| {
+        self.update(|st| {
             let t = st.thread_mut(thread)?;
-            let old = take(t);
-            let Kind::Check { then, .. } = &mut t.item_mut(check)?.kind else { return None };
-            Some((old, then.replace(by)))
+            let old = take_review(t, check);
+            let Kind::Check { then, tries, .. } = &mut t.item_mut(check)?.kind else { return None };
+            tries.before = Some(Box::new(Before { then: then.replace(by), look: tries.look.replace(look), review: old.and_then(|old| serde_json::to_string(&old).ok()).unwrap_or_default() }));
+            Some(())
         }).ok_or("this thread is gone")?;
         self.read_after(thread, check, by, files, request, raised, on);
         self.update(|st| {
             let t = st.thread_mut(thread).ok_or("this thread is gone")?;
-            let read = review_of(&t.items, check).is_some_and(is_read);
-            let failed = if read { None } else { take(t) };
-            let at = t.items.iter().position(|i| i.id == check).ok_or("this check is gone")?;
-            if let Kind::Check { then, tries, .. } = &mut t.items[at].kind {
-                if read {
-                    (tries.look, tries.answered, tries.sent, tries.stopped) = (Some(look), false, 0, String::new());
-                } else {
-                    *then = was;
-                }
-            }
-            if !read {
-                t.items.splice(at + 1..at + 1, old);
-            }
+            let (read, failed) = settle_look(t, check).ok_or("this check is gone")?;
             self.save_thread(t);
             match failed.filter(|f| matches!(f.kind, Kind::Review { state: Reviewed::Failed, .. })) {
                 Some(failed) => Err(format!("{} could not finish the review: {}", by.short_label(), first_line(&failed.detail))),
@@ -655,7 +651,7 @@ impl Core {
             let (check, until) = (&t.items[at], &t.items[..=at]);
             (check.id.clone(), any_reviewer(&st, plan, t)?, thread_dir(&st, t), earlier_bases(until), request(task(until)), raised(t, &check.id, look), plan.fix && st.settings.auto_continue)
         };
-        self.checking.lock().unwrap().get_mut(thread).filter(|live| live.run == run)?.item = check.clone();
+        self.checking.lock().unwrap().get_mut(thread).filter(|live| live.run == run && !live.cancelled)?.item = check.clone();
         let on = || self.holds_check(thread, run) && !self.closing.load(Ordering::Acquire) && self.still(thread, turn) && !fix_in(&self.lock(), &dir);
         let done = match first_change(&dir, look, &bases) {
             Some(files) => self.look(thread, &check, by, look, &files, &asked, &raised, &on),
@@ -700,6 +696,10 @@ impl Core {
                 return Err("the person asked for no review".into());
             }
             let plan = st.project(&t.project).map(|p| p.checks.clone()).unwrap_or_default();
+            let said = request(now).to_lowercase();
+            if (!plan.on || plan.review == ReviewBy::Off) && !["review", "check", "verify", "look", "make sure", "opinion"].iter().any(|word| said.contains(word)) {
+                return Err("reviews are off for this project, and the person did not ask for one".into());
+            }
             let at = t.items.iter().rposition(|i| matches!(i.kind, Kind::Check { .. }));
             let prior = at.map(|at| t.items[at].clone());
             let raised = prior.as_ref().map(|check| raised(t, &check.id, look)).unwrap_or_default();
@@ -845,7 +845,7 @@ impl Core {
     }
 
     fn doing(&self, thread: &str, what: &str) {
-        if let Some(live) = self.checking.lock().unwrap().get_mut(thread) {
+        if let Some(live) = self.checking.lock().unwrap().get_mut(thread).filter(|live| !live.cancelled) {
             live.doing = what.to_owned();
         }
         self.update(|st| {
@@ -873,7 +873,7 @@ impl Core {
         let id = fresh.id.clone();
         self.update(|st| {
             let t = st.thread_mut_if(thread, |t| t.turn == turn && !t.busy())?;
-            self.checking.lock().unwrap().get_mut(thread).filter(|live| live.run == run)?.item = id.clone();
+            self.checking.lock().unwrap().get_mut(thread).filter(|live| live.run == run && !live.cancelled)?.item = id.clone();
             remove_check(t);
             t.items.push(fresh);
             t.items.extend(carried);
@@ -941,21 +941,53 @@ impl Core {
         };
         self.update(|st| {
             let Some(t) = st.thread_mut(thread) else { return };
+            let dealt = t.items.iter().find(|i| i.id == item).is_some_and(answered);
+            let mut reopened = false;
             if let Some(review) = review_of(&t.items, item).filter(|r| is_read(r)).map(|r| r.id.clone())
                 && let Some(review) = t.item_mut(&review)
             {
                 let mut data = review.review();
-                data.comments.iter_mut().for_each(|c| c.kept = None);
+                reopened = data.comments.iter().any(|c| c.kept.is_some());
+                for c in data.comments.iter_mut().filter(|_| reopened) {
+                    c.fixed |= dealt && c.kept.is_none();
+                    c.kept = None;
+                }
                 review.detail = serde_json::to_string(&data).unwrap_or_default();
             }
-            if let Some(Kind::Check { state, tries, .. }) = t.item_mut(item).map(|i| &mut i.kind) {
+            if let Some(Kind::Check { tries, .. }) = t.item_mut(item).map(|i| &mut i.kind) {
                 (tries.sent, tries.stopped) = (tries.sent + 1, String::new());
-                tries.answered &= *state == Checked::Failed;
+                tries.answered &= !reopened;
             }
             self.save_thread(t);
         });
         self.poke(thread, turn, message)
     }
+}
+
+fn take_review(t: &mut Thread, check: &str) -> Option<Item> {
+    let id = review_of(&t.items, check)?.id.clone();
+    let at = t.items.iter().position(|i| i.id == id)?;
+    Some(t.items.remove(at))
+}
+
+fn settle_look(t: &mut Thread, check: &str) -> Option<(bool, Option<Item>)> {
+    let read = review_of(&t.items, check).is_some_and(is_read);
+    let failed = if read { None } else { take_review(t, check) };
+    let at = t.items.iter().position(|i| i.id == check)?;
+    let Kind::Check { then, tries, .. } = &mut t.items[at].kind else { return None };
+    let before = tries.before.take()?;
+    if read {
+        (tries.answered, tries.sent, tries.stopped) = (false, 0, String::new());
+    } else {
+        (*then, tries.look) = (before.then, before.look);
+        t.items.splice(at + 1..at + 1, serde_json::from_str::<Item>(&before.review));
+    }
+    Some((read, failed))
+}
+
+pub(super) fn settle_unfinished(t: &mut Thread) -> bool {
+    let unfinished = latest(&t.items).filter(|i| matches!(&i.kind, Kind::Check { tries, .. } if tries.before.is_some())).map(|i| i.id.clone());
+    unfinished.is_some_and(|check| settle_look(t, &check).is_some())
 }
 
 fn request(items: &[Item]) -> String {
@@ -964,7 +996,7 @@ fn request(items: &[Item]) -> String {
 
 fn raised(t: &Thread, check: &str, look: Look) -> Vec<String> {
     let review = review_of(&t.items, check).filter(|r| look == Look::Fixes && is_read(r));
-    review.map(|r| open_points(&r.review(), false).map(point).collect()).unwrap_or_default()
+    review.map(|r| points(&r.review()).map(point).collect()).unwrap_or_default()
 }
 
 fn any_reviewer(st: &State, plan: &Checks, t: &Thread) -> Option<Provider> {
@@ -1062,12 +1094,13 @@ pub fn row(t: &Thread, check: &Item, doing: Option<String>) -> Row {
         n => format!("{n} tests fail"),
     };
     let comments = data.as_ref().map_or(0, |d| open_points(d, tries.answered).count());
-    let raised = data.as_ref().map_or(0, |d| open_points(d, false).count());
+    let raised = data.as_ref().map_or(0, |d| points(d).count());
     let own = t.provider.short_label();
     let wrong = || [tests_fail.clone(), if comments > 0 { many(comments, "review comment", "review comments") } else { String::new() }].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(", ");
     let things = many(found.things, "thing", "things");
     let (mark, title, note, act) = if let Some(doing) = doing {
-        (Mark::Checking, "Checking".into(), doing, (!t.archived && !t.walled && !t.on_fork()).then_some(Act::Cancel))
+        let stopping = doing == STOPPING;
+        (Mark::Checking, "Checking".into(), doing, (!stopping && !t.archived && !t.walled && !t.on_fork()).then_some(Act::Cancel))
     } else if testing {
         (Mark::Checking, "Checking".into(), format!("{} is running the tests", t.provider.short_label()), None)
     } else if fixing {
@@ -1095,8 +1128,7 @@ pub fn row(t: &Thread, check: &Item, doing: Option<String>) -> Row {
                 0 => "review is clean".into(),
                 n => many(n, "small note", "small notes"),
             },
-            Some(_) => "the review did not finish".into(),
-            None => String::new(),
+            _ => String::new(),
         };
         let tests = match state {
             Checked::Passed => "tests pass",
@@ -1105,7 +1137,7 @@ pub fn row(t: &Thread, check: &Item, doing: Option<String>) -> Row {
         };
         let clean = matches!(review.map(|r| &r.kind), Some(Kind::Review { state: Reviewed::Found(_), .. }));
         let note = [tests, &read].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(", ");
-        let (mark, title) = if state == Checked::Passed || clean && check.detail == NO_TESTS { (Mark::Good, "Looks good") } else { (Mark::Quiet, "Not checked") };
+        let (mark, title) = if review.is_some() && !clean { (Mark::Quiet, "The review did not finish") } else if state == Checked::Passed || clean && check.detail == NO_TESTS { (Mark::Good, "Looks good") } else { (Mark::Quiet, "Not checked") };
         (mark, title.into(), note, None)
     };
     let live = matches!(mark, Mark::Checking | Mark::Fixing);
@@ -1168,7 +1200,7 @@ fn review_lines(item: &Item, data: &ReviewData, live: bool, answered: bool) -> V
                 let (mark, name, note) = match &c.kept {
                     _ if c.severity == Severity::Low => (Mark::Quiet, "Review", title),
                     Some(why) => (Mark::Warn, "Kept", why),
-                    None if answered => (Mark::Good, "Fixed", title),
+                    None if answered || c.fixed => (Mark::Good, "Fixed", title),
                     None => (Mark::Warn, "Review", title),
                 };
                 Line { mark, name: name.into(), code: format!("{}:{}", c.path.rsplit('/').next().unwrap_or_default(), c.line), note: note.clone(), review: true, ..Default::default() }
@@ -1537,6 +1569,75 @@ mod tests {
     }
 
     #[test]
+    fn leo_closing_during_another_review_keeps_the_earlier_one() {
+        let b = Bench::reviewed(vec![comments(&[("high", "Empty cart")])]);
+        b.turn("add a cart", "let cart = 1", None);
+        b.until("the comment goes back", |t| t.busy());
+        b.finish("let cart = 2", None);
+        b.settled();
+        let (before, item) = ((b.said(), b.names()), b.item());
+        let mut t = b.core.lock().thread(&b.id).unwrap().clone();
+        let old = take_review(&mut t, &item).unwrap();
+        let at = t.items.iter().position(|i| i.id == item).unwrap();
+        t.items.insert(at + 1, Item::new(Kind::Review { by: Provider::Codex, state: Reviewed::Running }, ""));
+        let Kind::Check { then, tries, .. } = &mut t.items[at].kind else { panic!() };
+        tries.before = Some(Box::new(Before { then: then.replace(Provider::Codex), look: tries.look.replace(Look::Fixes), review: serde_json::to_string(&old).unwrap() }));
+        assert!(settle_unfinished(&mut t) && !settle_unfinished(&mut t));
+        b.core.edit(&b.id, |now| *now = t);
+        assert_eq!((b.said(), b.names()), before);
+    }
+
+    #[test]
+    fn a_review_an_agent_starts_shows_even_when_the_tests_fail() {
+        let b = Bench::reviewed(vec![comments(&[("high", "Empty cart")])]);
+        b.begin("add a cart and get it reviewed");
+        std::fs::write(b.repo.join("a.js"), "let cart = 1").unwrap();
+        b.core.edit(&b.id, |t| t.items.extend([tool("Edit a.js", ""), tool("Bash node --test", "# pass 2\n# fail 1")]));
+        let read = b.core.agent_review(&b.id, Look::Review, soon()).unwrap();
+        assert_eq!((read["state"].as_str(), read["tests"].as_str(), read["comments"][0]["title"].as_str()), (Some("done"), Some("failed"), Some("Empty cart")), "{read}");
+    }
+
+    #[test]
+    fn a_cancelled_review_ends_before_the_next_one_starts() {
+        let b = Bench::reviewed(vec![comments(&[("high", "Empty cart")]), comments(&[])]);
+        b.turn("add a cart", "let cart = 1", None);
+        b.until("the comment goes back", |t| t.busy());
+        b.finish("let cart = 2", None);
+        b.settled();
+        let before = b.names();
+        let run = b.core.take_check(&b.id, &b.item(), true).unwrap();
+        b.core.cancel_check(&b.id);
+        assert!(!b.core.holds_check(&b.id, run) && b.row().unwrap().act.is_none(), "{:?}", b.row());
+        assert!(!b.core.rerun_check(&b.id, &b.item(), Look::Review), "the first one is still ending");
+        assert!(!b.core.leave_check(&b.id, run));
+        assert_eq!(b.names(), before);
+        assert!(b.core.rerun_check(&b.id, &b.item(), Look::Review));
+    }
+
+    #[test]
+    fn a_reopened_comment_is_not_called_fixed_by_a_turn_that_changed_nothing() {
+        let b = Bench::reviewed(vec![comments(&[("high", "Empty cart"), ("medium", "Round it")])]);
+        b.turn("add a cart", "let cart = 1", None);
+        b.until("the comments go back", |t| t.busy());
+        b.core.keep_comment(&b.id, 2, "prices are whole numbers").unwrap();
+        b.finish("let cart = 2", None);
+        b.settled();
+        assert!(b.core.fix_check(&b.id, &b.item()));
+        b.finish("", None);
+        b.settled();
+        assert!(b.names().contains(&"Fixed Empty cart".into()) && b.names().contains(&"Review Round it".into()), "{:?}", b.names());
+    }
+
+    #[test]
+    fn a_review_that_never_finished_is_not_called_good() {
+        let b = Bench::reviewed(vec![Err("it is offline".into())]);
+        b.turn("add a cart", "let cart = 1", Some(tool("Bash node --test", "# pass 3\n# fail 0")));
+        b.settled();
+        assert_eq!(b.said(), (Mark::Quiet, "The review did not finish".into(), "tests pass".into()));
+        assert_eq!(b.row().unwrap().links, [Look::Again]);
+    }
+
+    #[test]
     fn an_agent_reviews_again_only_when_the_person_asks_and_once_per_message() {
         let b = Bench::reviewed(vec![comments(&[("high", "Empty cart")]), comments(&[]), comments(&[("medium", "Odd name")]), comments(&[])]);
         b.turn("add a cart", "let cart = 1", None);
@@ -1656,6 +1757,7 @@ mod tests {
         b.until("the check starts", running);
         let item = || latest(&b.core.lock().thread(&b.id).unwrap().items).unwrap().id.clone();
         b.core.stop(&b.id);
+        b.until("the stopped one ends", |_| b.core.checking.lock().unwrap().is_empty());
         assert!(b.core.rerun_check(&b.id, &item(), Look::Again));
         assert!(!b.core.rerun_check(&b.id, &item(), Look::Again), "one at a time");
         b.until("the new check passes", |t| latest(&t.items).is_some_and(|i| matches!(i.kind, Kind::Check { state: Checked::Passed, .. })));

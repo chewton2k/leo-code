@@ -426,7 +426,7 @@ type Review = { state: "running" | "done" | "none"; tests: "passed" | "failed" |
 leo.pr: this branch's pull request, or `number`. {
   read(number?: number): { number: number; url: string; state: string; conflicts: boolean; ready: boolean; merge_when_ready: boolean; checks: { name: string; state: "passed" | "failed" | "running" }[]; logs: string[]; comments: string[]; comments_by_others: number } | null;
   /** When the person wants a pull request: commit first; this pushes the branch and shows the pull request in the chat. */
-  create(o: { title: string; body: string; base?: string; draft?: boolean }): { number: number; url: string; uncommitted: boolean };
+  create(o: { title: string; body: string; base?: string; draft?: boolean }): { number: number; url: string; uncommitted: boolean; hooks_skipped: boolean };
   /** Leo merges it once its checks pass. Only when the person asked to merge. */
   mergeWhenReady(on: boolean, number?: number): { on: boolean };
 };

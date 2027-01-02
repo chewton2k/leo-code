@@ -2,7 +2,7 @@ use super::*;
 use crate::core::pr_helper::{self as helper, Action, Answer, Delta, Preview, PullEdit, Session, Target};
 use crate::core::{Finding, ReviewFile};
 use crate::git::{CheckState, FileChange, Pr};
-use crate::github::{self, CheckLog, PullInfo};
+use crate::github::{self, CheckLog, PullInfo, PullList};
 use activity::{heading, row_heading, row_note};
 use details::take;
 use egui::AtomExt as _;
@@ -40,13 +40,13 @@ struct CommitDiff {
 #[derive(Default)]
 pub(super) struct Browser {
     owner: Option<(String, Option<String>)>,
-    list: Option<Result<Vec<PullInfo>, String>>,
-    listing: Option<Job<Result<Vec<PullInfo>, String>>>,
+    list: Option<Result<PullList, String>>,
+    listing: Option<Job<Result<PullList, String>>>,
     limit: usize,
     stale: bool,
     detail: Option<Detail>,
     issue: Option<IssueView>,
-    kept: std::collections::HashMap<String, Vec<PullInfo>>,
+    kept: std::collections::HashMap<String, PullList>,
 }
 
 type MergeJob = (u64, String, Job<Result<(), String>>);
@@ -230,11 +230,11 @@ impl App {
 fn status(pr: &Pr) -> (&'static str, Color32, &'static str) {
     match pr.state.as_str() {
         "MERGED" => (icon::GIT_MERGE, p().merged, "Merged"),
-        "CLOSED" => (icon::X_CIRCLE, p().bad, "Closed"),
+        "CLOSED" => (crate::theme::PULL_CLOSED, p().bad, "Closed"),
         _ if pr.count(CheckState::Failed) > 0 => (icon::X_CIRCLE, p().bad, "Checks failed"),
         _ if pr.conflicting => (icon::WARNING, p().warn, "Conflicts"),
         _ if pr.changes_requested => (icon::WARNING_CIRCLE, p().warn, "Changes requested"),
-        _ if pr.draft => (icon::GIT_PULL_REQUEST, p().faint, "Draft"),
+        _ if pr.draft => (crate::theme::PULL_DRAFT, p().faint, "Draft"),
         _ if pr.can_merge() => (icon::CHECK_CIRCLE, p().good, "Ready to merge"),
         _ if pr.count(CheckState::Pending) > 0 => (icon::CLOCK, p().warn, "Checks running"),
         _ => (icon::GIT_PULL_REQUEST, p().good, "Open"),
@@ -252,24 +252,53 @@ fn chip(ui: &mut Ui, color: Color32, text: &str) {
 fn meta(ui: &mut Ui, pull: &PullInfo) {
     let (_, color, state) = status(&pull.pr);
     ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 5.0;
-        person(ui, &pull.author, login_face(&pull.author).as_deref(), 18.0);
-        ui.label(RichText::new(format!("#{}", pull.pr.number)).size(12.0).color(p().muted));
+        ui.spacing_mut().item_spacing.x = 6.0;
+        person(ui, &pull.author, login_face(&pull.author).as_deref(), 16.0);
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.label(RichText::new(format!("−{}", pull.removed)).font(mono(11.5)).color(p().removed()));
-            ui.label(RichText::new(format!("+{}", pull.added)).font(mono(11.5)).color(p().added()));
-            chip(ui, color, state);
+            let age = history::age(crate::core::unix_now(), pull.updated.unwrap_or_default());
+            ui.label(RichText::new(age).size(12.0).color(p().faint));
+            if pull.pr.state == "OPEN" && !matches!(state, "Open" | "Draft") {
+                chip(ui, color, state);
+            }
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                ui.add(egui::Label::new(RichText::new(&pull.author).size(12.0).color(p().muted)).truncate());
+                ui.scope(|ui| {
+                    ui.set_max_width(ui.available_width() * 0.45);
+                    ui.add(egui::Label::new(RichText::new(&pull.author).size(12.0).color(p().muted)).truncate());
+                });
+                if !pull.pr.branch.is_empty() {
+                    let way = format!("{} → {}", pull.pr.branch, pull.pr.base);
+                    ui.add(egui::Label::new(RichText::new(way).font(mono(11.5)).color(p().faint)).truncate());
+                }
             });
         });
     });
+}
+
+pub(super) fn pulls_foot(ui: &mut Ui, (open, total, read_at): (usize, usize, i64)) {
+    let age = history::age(crate::core::unix_now(), read_at).to_lowercase();
+    let (all, still) = (spend::grouped(total as u64), spend::grouped(open as u64));
+    let words = format!("{all} pull request{}  ·  {still} open  ·  synced {age}", if total == 1 { "" } else { "s" });
+    ui.painter().hline(ui.max_rect().x_range(), ui.cursor().top(), Stroke::new(1.0, p().line));
+    ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), PULLS_FOOT), Layout::left_to_right(Align::Center), |ui| {
+        ui.add_space(18.0);
+        ui.add(egui::Label::new(RichText::new(words).size(12.0).color(p().faint)).truncate());
+    });
+    ui.ctx().request_repaint_after(Duration::from_secs(60));
+}
+
+pub(super) fn more_pulls(ui: &mut Ui) -> bool {
+    let seen = ui.is_rect_visible(egui::Rect::from_min_size(ui.cursor().min, egui::vec2(1.0, PULL_ROW_HEIGHT)));
+    pull_rows_loading(ui, Skeleton::new(ui, ui.id().with("more-pulls")), &[0.68, 0.55]);
+    seen
 }
 
 /// Height the question box takes at the foot of a pull request.
 const ASK: f32 = 140.0;
 const BOX_TEXT: f32 = 40.0;
 const PULL_ROW_HEIGHT: f32 = 58.0;
+const PULLS_FOOT: f32 = 32.0;
+const PULLS_PAGE: usize = 100;
+pub(super) const MORE_PULLS: usize = 200;
 const FILE_ROW_HEIGHT: f32 = 34.0;
 const DETAIL_TABS: [(DetailTab, &str); 3] = [(DetailTab::Summary, "Summary"), (DetailTab::Timeline, "Timeline"), (DetailTab::Code, "Code")];
 
@@ -676,7 +705,13 @@ fn timeline_tab(ui: &mut Ui, pull: &PullInfo) {
 }
 
 pub(super) fn pull_row(ui: &mut Ui, pull: &PullInfo, tag: impl FnOnce(&mut Ui)) -> bool {
-    let (icon, color, state) = status(&pull.pr);
+    let space = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(ui.available_width(), PULL_ROW_HEIGHT));
+    if !ui.is_rect_visible(space.expand(PULL_ROW_HEIGHT)) {
+        ui.allocate_space(space.size());
+        return false;
+    }
+    let (_, _, state) = status(&pull.pr);
+    let (icon, color) = pull_mark(&pull.pr.state, pull.pr.draft);
     let title = github::one_line(&pull.pr.title, 256);
     let label = format!("#{} {title} by {}, {state}", pull.pr.number, pull.author);
     row_of(ui, PULL_ROW_HEIGHT, &label, false, 0.0, |ui| {
@@ -687,7 +722,17 @@ pub(super) fn pull_row(ui: &mut Ui, pull: &PullInfo, tag: impl FnOnce(&mut Ui)) 
             ui.with_layout(Layout::top_down(Align::Min), |ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
                 ui.add_space(5.0);
-                ui.add(egui::Label::new(RichText::new(&title).font(medium(14.0)).color(p().text)).truncate());
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(RichText::new(format!("−{}", pull.removed)).font(mono(11.5)).color(p().removed()));
+                        ui.label(RichText::new(format!("+{}", pull.added)).font(mono(11.5)).color(p().added()));
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            ui.label(RichText::new(format!("#{}", pull.pr.number)).size(13.0).color(p().muted));
+                            ui.add(egui::Label::new(RichText::new(&title).font(medium(14.0)).color(p().text)).truncate());
+                        });
+                    });
+                });
                 meta(ui, pull);
             });
         });
@@ -825,7 +870,7 @@ impl Browser {
                 kept.insert(left.clone(), list);
             }
             let list = owner.as_ref().and_then(|(project, _)| kept.remove(project)).map(Ok);
-            *self = Self { owner, list, kept, limit: 100, stale: true, ..Default::default() };
+            *self = Self { owner, list, kept, limit: PULLS_PAGE, stale: true, ..Default::default() };
         }
     }
 
@@ -855,7 +900,11 @@ impl Browser {
                 app.repos.pulls_at = None;
             }
             let mut picked = None;
-            egui::ScrollArea::vertical().id_salt("all-pulls").auto_shrink([false, true]).show(ui, |ui| inset(ui, |ui| picked = app.all_pulls(ui)));
+            let height = ui.available_height() - PULLS_FOOT;
+            egui::ScrollArea::vertical().id_salt("all-pulls").max_height(height).auto_shrink([false, false]).show(ui, |ui| inset(ui, |ui| picked = app.all_pulls(ui)));
+            if let Some(counts) = app.repos.pull_counts() {
+                pulls_foot(ui, counts);
+            }
             if let Some((repo, url)) = picked {
                 app.pick_repo(&repo);
                 app.aim_browser(repo, &url);
@@ -870,10 +919,13 @@ impl Browser {
             let limit = self.limit;
             self.listing = Some(spawn_job(ui.ctx(), move || github::pull_list(&cwd, limit)));
         }
-        let pulls = self.list.as_ref().and_then(|r| r.as_ref().ok()).map(Vec::as_slice).unwrap_or_default();
+        let found = self.list.as_ref().and_then(|r| r.as_ref().ok());
+        let pulls = found.map(|f| f.pulls.as_slice()).unwrap_or_default();
+        let height = ui.available_height() - if found.is_some() { PULLS_FOOT } else { 0.0 };
+        let mut more = false;
         let mut picked = None;
         let mut refresh = false;
-        egui::ScrollArea::vertical().id_salt(("pulls-panel", &self.owner)).auto_shrink([false, true]).show(ui, |ui| inset(ui, |ui| {
+        egui::ScrollArea::vertical().id_salt(("pulls-panel", &self.owner)).max_height(height).auto_shrink([false, false]).show(ui, |ui| inset(ui, |ui| {
             if several {
                 app.repo_picker(ui, true);
             }
@@ -898,45 +950,6 @@ impl Browser {
                 app.pr_rows(ui, pr, true);
             } else {
                 row_note(ui, RichText::new(if app.pulls_loading() { "Reading checks…" } else { "No pull request for this branch." }));
-            }
-            row_heading(ui, "Open in this project");
-            match &self.list {
-                None => {
-                    let skeleton = Skeleton::new(ui, ui.id().with("pr-list-loading"));
-                    pull_rows_loading(ui, skeleton, &[0.76, 0.64, 0.82]);
-                    row_heading(ui, "Recently closed");
-                    pull_rows_loading(ui, skeleton, &[0.68, 0.55]);
-                }
-                Some(Err(e)) => {
-                    refresh |= error_state(ui, "Could not load pull requests", e, Some("Try again"));
-                }
-                Some(Ok(_)) => {
-                    let others = pulls.iter().filter(|p| branch.is_none_or(|pr| pr.url != p.pr.url));
-                    let mut open = 0;
-                    for p in others.clone().filter(|p| p.pr.state == "OPEN") {
-                        open += 1;
-                        if pull_row(ui, p, |_| {}) {
-                            picked = Some(p.pr.url.clone());
-                        }
-                    }
-                    if open == 0 {
-                        row_note(ui, RichText::new("No other open pull requests."));
-                    }
-                    if pulls.iter().filter(|p| p.pr.state == "OPEN").count() >= self.limit && ui.button("Show more").clicked() {
-                        self.limit += 100;
-                        refresh = true;
-                    }
-                    row_heading(ui, "Recently closed");
-                    let mut closed = others.filter(|p| p.pr.state != "OPEN").take(5).peekable();
-                    if closed.peek().is_none() {
-                        row_note(ui, RichText::new("None recently."));
-                    }
-                    for p in closed {
-                        if pull_row(ui, p, |_| {}) {
-                            picked = Some(p.pr.url.clone());
-                        }
-                    }
-                }
             }
             if !links.is_empty() || loading {
                 row_heading(ui, "In this thread");
@@ -970,7 +983,50 @@ impl Browser {
                     }
                 }
             }
+            row_heading(ui, "Open");
+            match &self.list {
+                None => {
+                    let skeleton = Skeleton::new(ui, ui.id().with("pr-list-loading"));
+                    pull_rows_loading(ui, skeleton, &[0.76, 0.64, 0.82]);
+                    row_heading(ui, "Merged and closed");
+                    pull_rows_loading(ui, skeleton, &[0.68, 0.55]);
+                }
+                Some(Err(e)) => {
+                    refresh |= error_state(ui, "Could not load pull requests", e, Some("Try again"));
+                }
+                Some(Ok(found)) => {
+                    let others = pulls.iter().filter(|p| branch.is_none_or(|pr| pr.url != p.pr.url));
+                    let mut open = 0;
+                    for p in others.clone().filter(|p| p.pr.state == "OPEN") {
+                        open += 1;
+                        if pull_row(ui, p, |_| {}) {
+                            picked = Some(p.pr.url.clone());
+                        }
+                    }
+                    if open == 0 {
+                        row_note(ui, RichText::new("No other open pull requests."));
+                    }
+                    row_heading(ui, "Merged and closed");
+                    let mut closed = others.filter(|p| p.pr.state != "OPEN").peekable();
+                    if closed.peek().is_none() {
+                        row_note(ui, RichText::new("None yet."));
+                    }
+                    for p in closed {
+                        if pull_row(ui, p, |_| {}) {
+                            picked = Some(p.pr.url.clone());
+                        }
+                    }
+                    more = found.more && more_pulls(ui) && self.listing.is_none();
+                }
+            }
         }));
+        if let Some(found) = found {
+            pulls_foot(ui, (found.open, found.total, found.read_at));
+        }
+        if more {
+            self.limit += MORE_PULLS;
+            self.stale = true;
+        }
         if refresh {
             self.stale = true;
             self.list = self.list.take().filter(Result::is_ok);
@@ -1191,9 +1247,11 @@ impl Detail {
         }
         if let Some((action, question)) = start {
             (self.tab, self.asking, self.follow) = (DetailTab::Summary, true, true);
-            let chosen = self.choice.clone().map(|(by, model, effort)| {
-                if model == AUTO { helper::Choice::Provider(None) } else { helper::Choice::Model(by, model, effort) }
-            });
+            let (by, model, effort) = {
+                let st = app.core.lock();
+                self.answers_with(&st, &target, &helper::available(&st.settings, signed))
+            };
+            let chosen = Some(if model == AUTO { helper::Choice::Provider(None) } else { helper::Choice::Model(by, model, effort) });
             app.core.answer_pull_with(target.clone(), pull.clone(), action, question, signed, chosen);
         }
         self.dialogs(ui, app, target, &pull, &state);
@@ -1390,6 +1448,21 @@ impl Detail {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn answers_with(&self, st: &crate::state::State, target: &Target, allowed: &[Provider]) -> (Provider, String, String) {
+        if let Some(choice) = &self.choice {
+            return choice.clone();
+        }
+        let Some(by) = st.settings.pr_provider.filter(|by| allowed.contains(by)) else {
+            return (allowed.first().copied().unwrap_or(Provider::Claude), AUTO.into(), "high".into());
+        };
+        let prefs = st.settings.prefs(by);
+        let t = target.thread.as_deref().and_then(|id| st.thread(id)).filter(|t| t.provider == by);
+        let (model, effort) = t.map_or((&prefs.model, Some(&prefs.effort)), |t| (&t.model, t.run_effort()));
+        let model = if matches!(model.as_str(), "" | "default") { crate::core::usual_model(st, by) } else { model.clone() };
+        let effort = st.fit_effort(by, &model, effort.map_or("", String::as_str));
+        (by, model, effort)
+    }
+
     fn compose_box(&mut self, ui: &mut Ui, app: &mut App, target: &Target, pull: &Arc<PullInfo>, state: &Session, signed: [bool; Provider::ALL.len()], busy: bool, focus: bool, start: &mut Option<(Action, String)>) {
         if focus {
             self.asking = true;
@@ -1432,20 +1505,8 @@ impl Detail {
                 ui.add_space(8.0);
                 let (allowed, mut choice) = {
                     let st = app.core.lock();
-                    let t = target.thread.as_deref().and_then(|id| st.thread(id));
                     let allowed = helper::available(&st.settings, signed);
-                    let choice = self.choice.clone().unwrap_or_else(|| {
-                        if let Some(by) = st.settings.pr_provider.filter(|by| allowed.contains(by)) {
-                            let prefs = st.settings.prefs(by);
-                            let (model, effort) = t.filter(|t| t.provider == by)
-                                .map_or((&prefs.model, Some(&prefs.effort)), |t| (&t.model, t.run_effort()));
-                            let effort = st.fit_effort(by, model, effort.map_or("", String::as_str));
-                            (by, if model.is_empty() { "default".into() } else { model.clone() }, effort)
-                        } else {
-                            (allowed.first().copied().unwrap_or(Provider::Claude), AUTO.into(), "high".into())
-                        }
-                    });
-                    (allowed, choice)
+                    (allowed.clone(), self.answers_with(&st, target, &allowed))
                 };
                 let before = choice.clone();
                 let one_line = ui.available_width() >= 300.0;
@@ -2258,6 +2319,7 @@ impl Detail {
                     title,
                     suggestion,
                     kept: None,
+                    fixed: false,
                 };
                 (i, finding, status)
             })
@@ -2725,6 +2787,55 @@ mod tests {
     }
 
     #[test]
+    fn every_pull_request_is_listed_and_only_the_ones_on_screen_are_drawn() {
+        let dir = crate::core::tests::TestDir::new();
+        let core = dir.core();
+        let project = core.open_project(dir.0.to_str().unwrap());
+        let mut app = App::new(core.clone(), core.store.lock().unwrap(), Default::default());
+        app.project = Some(project.clone());
+        let pulls = (1..=180).map(|number| {
+            let mut info = pull();
+            (info.pr.number, info.pr.url) = (number, format!("https://github.com/team/repo/pull/{number}"));
+            (info.pr.title, info.pr.branch, info.pr.base) = (format!("Change {number}"), format!("work-{number}"), "main".into());
+            info.pr.state = ["MERGED", "CLOSED"][number as usize % 2].into();
+            info
+        });
+        let mut browser = Browser::default();
+        browser.sync(app.git_project_id().unwrap(), app.thread.clone());
+        browser.list = Some(Ok(PullList { total: 420, open: 3, more: true, ..PullList::of(pulls.collect()) }));
+        browser.stale = false;
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let mut words = |scroll: f32| {
+            let size = egui::vec2(420.0, 700.0);
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                events: vec![
+                    egui::Event::PointerMoved(egui::pos2(200.0, 400.0)),
+                    egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, -scroll), phase: egui::TouchPhase::Move, modifiers: Default::default() },
+                ],
+                ..Default::default()
+            };
+            let out = ctx.run_ui(input, |ui| browser.show(ui, &mut app, None, &[], false));
+            browser.listing = None;
+            let found: Vec<String> = out.shapes.iter().filter_map(|s| if let egui::Shape::Text(t) = &s.shape { Some(t.galley.text().to_string()) } else { None }).collect();
+            (found, browser.limit)
+        };
+        words(0.0);
+        let (top, limit) = words(0.0);
+        assert_eq!(limit, PULLS_PAGE);
+        assert!(top.iter().any(|w| w == "work-1 → main") && top.iter().any(|w| w == crate::theme::PULL_CLOSED), "{top:?}");
+        assert!(top.iter().any(|w| w == "420 pull requests  ·  3 open  ·  synced just now"), "{top:?}");
+        assert!(top.iter().filter(|w| w.starts_with("Change ")).count() < 16, "{top:?}");
+        for _ in 0..40 {
+            words(2000.0);
+        }
+        let (end, limit) = words(0.0);
+        assert!(end.iter().any(|w| w == "Change 180"), "{end:?}");
+        assert!(limit > PULLS_PAGE);
+    }
+
+    #[test]
     fn slash_opens_the_helper_without_starting_a_thread_or_posting() {
         let dir = crate::core::tests::TestDir::new();
         let (core, id) = crate::core::tests::thread(&dir);
@@ -2760,7 +2871,7 @@ mod tests {
         closed.pr.url = "https://github.com/team/repo/pull/43".into();
         let mut browser = Browser::default();
         browser.sync(project.clone(), None);
-        browser.list = Some(Ok(vec![pull(), closed]));
+        browser.list = Some(Ok(PullList::of(vec![pull(), closed])));
         browser.stale = false;
         let ctx = egui::Context::default();
         crate::theme::install(&ctx);
@@ -2789,7 +2900,7 @@ mod tests {
             crate::theme::follow_system(&ctx, theme, true);
             browser.detail = None;
             let list = draw(&mut app, &mut browser, width);
-            assert!(list.contains("Recently closed") && list.contains("Merged"), "{list}");
+            assert!(list.contains("Merged and closed") && list.contains("2 pull requests  ·  1 open  ·  synced just now"), "{list}");
             browser.detail = Some(Detail {
                 pull: Some(info.clone()),
                 url: Some(info.pr.url.clone()),

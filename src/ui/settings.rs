@@ -3185,7 +3185,7 @@ impl App {
         ui.painter().hline(r.x_range(), r.min.y, Stroke::new(1.0, p().line));
         ui.spacing_mut().item_spacing.y = gap;
         {
-            egui::ScrollArea::vertical().id_salt(("settings-scroll", tab)).auto_shrink(false).show(ui, |ui| {
+            super::thread::page_scroll(ui, ("settings-scroll", tab), false, |ui| {
                 column(ui, |ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
                     let id = egui::Id::new("settings-tab-shown");
@@ -3954,6 +3954,33 @@ mod tests {
                 let mut out = ctx.run_ui(input, |ui| app.settings_modal(ui.ctx()));
                 out.textures_delta.clear();
             }
+        }
+    }
+
+    #[test]
+    fn settings_move_in_the_same_frame_as_the_trackpad() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+        app.show_settings = true;
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let mut at = 0.0;
+        let mut title = |app: &mut App, phase: egui::TouchPhase, scroll: f32| {
+            at += 1.0 / 60.0;
+            let events = vec![egui::Event::PointerMoved(egui::pos2(600.0, 400.0)), egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, scroll), phase, modifiers: Default::default() }];
+            let screen = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960.0, 720.0)));
+            let out = ctx.run_ui(egui::RawInput { time: Some(at), screen_rect: screen, events, ..Default::default() }, |ui| app.settings_modal(ui.ctx()));
+            out.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == "Check spelling" => Some(t.pos.y),
+                _ => None,
+            }).unwrap()
+        };
+        let still = (0..60).map(|_| title(&mut app, egui::TouchPhase::Start, 0.0)).last().unwrap();
+        for moved in 1..=5 {
+            let at = title(&mut app, egui::TouchPhase::Move, -12.0);
+            assert!((at - (still - 12.0 * moved as f32)).abs() <= 1.0, "{at} {still}");
         }
     }
 }

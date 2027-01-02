@@ -2512,6 +2512,14 @@ fn merge_refused(why: String, method: MergeMethod) -> String {
     why
 }
 
+pub(crate) fn published_file(cwd: &str, names: &[&str], most: u64) -> Option<(String, Vec<u8>)> {
+    let list = git_timed(cwd, &[&["ls-tree", "origin/HEAD", "--"], names].concat(), READ_TIMEOUT).ok()?;
+    let found: Vec<(&str, &str)> = list.lines().filter_map(|entry| entry.split_once('\t')).filter(|(kind, _)| kind.starts_with("100")).collect();
+    let (id, name) = names.iter().find_map(|name| found.iter().find(|(_, path)| path == name).map(|(kind, _)| (kind.rsplit(' ').next().unwrap_or_default(), *name)))?;
+    let file = blob_bytes(cwd, id, most)?;
+    (file.size <= most).then(|| (name.to_string(), file.bytes))
+}
+
 pub(crate) fn pr_template(cwd: &str) -> Option<String> {
     const CAP: usize = 8 << 10;
     let list = |folder: &[&str]| git_timed(cwd, &[&["ls-tree", "--full-tree", "HEAD"], folder].concat(), READ_TIMEOUT).unwrap_or_default();
@@ -2649,15 +2657,25 @@ fn split_snap(snap: &str) -> (&str, Option<i64>) {
 pub fn changed_since(cwd: &str, snap: &str) -> Result<Vec<FileChange>, String> {
     let deadline = Instant::now() + ACTION_TIMEOUT;
     let (root, _index, now) = current(cwd, snap, deadline)?;
-    let (patch, cut) = diff_bytes(&root, &[split_snap(snap).0, &now], &[], left(deadline))?;
+    changed_between(&root, split_snap(snap).0, &now, deadline)
+}
+
+pub fn first_changed<'a>(cwd: &str, snaps: impl Iterator<Item = &'a String>) -> Option<Vec<FileChange>> {
+    let now = snapshot(cwd, ACTION_TIMEOUT).ok()?;
+    let known = |snap: &&str| !snap.is_empty() && snap.bytes().all(|b| b.is_ascii_hexdigit());
+    snaps.map(|snap| split_snap(snap).0).filter(known).filter_map(|snap| changed_between(cwd, snap, &now, Instant::now() + ACTION_TIMEOUT).ok()).find(|files| !files.is_empty())
+}
+
+fn changed_between(root: &str, snap: &str, now: &str, deadline: Instant) -> Result<Vec<FileChange>, String> {
+    let (patch, cut) = diff_bytes(root, &[snap, now], &[], left(deadline))?;
     let mut files = parse_diff(&String::from_utf8_lossy(&patch));
     if cut {
         files.last_mut().into_iter().for_each(FileChange::by_blob);
         let shown: HashSet<String> = files.iter().flat_map(|f| [Some(f.path.clone()), f.renamed_from.clone()]).flatten().collect();
-        let missing = tree_changes(&root, split_snap(snap).0, &now, false, deadline)?.into_iter().filter(|path| !shown.contains(path));
+        let missing = tree_changes(root, snap, now, false, deadline)?.into_iter().filter(|path| !shown.contains(path));
         files.extend(missing.map(|path| FileChange { status: 'M', path, note: Some("not shown: the change is too big"), ..Default::default() }));
     }
-    crate::viewed::stamp(&repo_identity(&root), &mut files);
+    crate::viewed::stamp(&repo_identity(root), &mut files);
     Ok(files)
 }
 
