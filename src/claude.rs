@@ -195,7 +195,7 @@ pub fn args(t: &Thread, prefs: &Settings, mcp_config: Option<&std::path::Path>, 
         }
     }
     denied_paths.push("CronCreate".into());
-    settings["permissions"] = json!({"deny": denied_paths, "ask": ["Bash", "mcp__*", "RemoteTrigger"]});
+    settings["permissions"] = json!({"deny": denied_paths, "ask": ["Bash", "Monitor", "mcp__*", "RemoteTrigger"]});
     if !fence.reach.open.is_empty() {
         settings["permissions"]["additionalDirectories"] = json!(fence.reach.open);
     }
@@ -204,7 +204,7 @@ pub fn args(t: &Thread, prefs: &Settings, mcp_config: Option<&std::path::Path>, 
         settings["sandbox"]["filesystem"]["denyWrite"] = json!(kept);
     }
     if t.walled {
-        settings["permissions"]["ask"] = json!(["Bash", "mcp__*", "Edit", "Write", "NotebookEdit", "RemoteTrigger"]);
+        settings["permissions"]["ask"] = json!(["Bash", "Monitor", "mcp__*", "Edit", "Write", "NotebookEdit", "RemoteTrigger"]);
     }
     let picks = options::picks(t, options::claude(t.run_model()));
     let ultracode = !fence.foreign && options::ultracode(&picks);
@@ -849,6 +849,7 @@ fn handle(core: &Arc<Core>, id: &str, proc: &Proc, v: &Value) {
                 core.note_pictures(id, turn, &tid, &output, None);
             }
             Ev::Permission { request, name, input } => {
+                let name = if name == "Monitor" && input["command"].is_string() { "Bash".into() } else { name };
                 let (cwd, who) = {
                     let st = core.lock();
                     let Some(t) = st.thread(id).filter(|t| t.active_turn(turn)) else { continue };
@@ -2136,6 +2137,7 @@ pub(crate) mod tests {
         };
         let ls = json!({"command": "ls"});
         handle(&core, &id, &proc, &request("blocked", "Bash", json!({"command": "rm -rf /"})));
+        handle(&core, &id, &proc, &request("watched", "Monitor", json!({"command": "rm -rf /"})));
         handle(&core, &id, &proc, &request("allowed", "Bash", ls.clone()));
         handle(&core, &id, &proc, &request("question", "AskUserQuestion", json!({})));
         let ask = json!({"command": "echo ready\ngit reset --hard", "dangerouslyDisableSandbox": true});
@@ -2160,14 +2162,14 @@ pub(crate) mod tests {
         core.claude.lock().unwrap().remove(&id);
         drop(proc);
         let written: Vec<Value> = BufReader::new(reader).lines().map(|l| serde_json::from_str(&l.unwrap()).unwrap()).collect();
-        assert_eq!(written.len(), 5);
-        let expected = [("blocked", "deny"), ("allowed", "allow"), ("question", "deny"), ("ask", "allow"), ("ask-deny", "deny")];
+        assert_eq!(written.len(), 6);
+        let expected = [("blocked", "deny"), ("watched", "deny"), ("allowed", "allow"), ("question", "deny"), ("ask", "allow"), ("ask-deny", "deny")];
         for (v, (id, behavior)) in written.iter().zip(expected) {
             assert_eq!(v["response"]["request_id"], id);
             assert_eq!(v["response"]["response"]["behavior"], behavior);
         }
-        assert_eq!(written[1]["response"]["response"]["updatedInput"], ls);
-        assert_eq!(written[3]["response"]["response"]["updatedInput"], ask);
+        assert_eq!(written[2]["response"]["response"]["updatedInput"], ls);
+        assert_eq!(written[4]["response"]["response"]["updatedInput"], ask);
     }
 
     #[test]
@@ -2178,7 +2180,7 @@ pub(crate) mod tests {
         assert!(a.contains(&"--strict-mcp-config".to_string()));
         let settings: Value = serde_json::from_str(a.last().unwrap()).unwrap();
         assert_eq!(settings["permissions"]["deny"], json!(["Read(//other)", "Read(//other/**)", "Edit(//other)", "Edit(//other/**)", "CronCreate"]));
-        assert_eq!(settings["permissions"]["ask"], json!(["Bash", "mcp__*", "Edit", "Write", "NotebookEdit", "RemoteTrigger"]));
+        assert_eq!(settings["permissions"]["ask"], json!(["Bash", "Monitor", "mcp__*", "Edit", "Write", "NotebookEdit", "RemoteTrigger"]));
     }
 
     #[test]
