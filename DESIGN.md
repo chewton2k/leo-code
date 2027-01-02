@@ -54,8 +54,9 @@ Logical points, from `src/theme.rs` and `src/ui/widgets.rs`. Use the shared help
 | Need | Use |
 | --- | --- |
 | A setting | Name on the left, control on the right, hairline between rows. An ⓘ holds the explanation, or one short line sits under the name when the choice has consequences. An undo arrow appears once it differs from the default (`setting`, `switch_setting`, `setting_choice`) |
-| Pick one of two or three short options | Segmented control |
-| Pick one of more, or when the row is narrow | Dropdown |
+| Pick one of two | Segmented control |
+| Pick one of three | Dropdown. A segmented control only when all three are single short words that read as a scale or a set at a glance, such as Small, Medium, Large |
+| Pick one of four or more, or when the row is narrow | Dropdown |
 | Dropdown | Page black, thin outline, tight 28-point rows, up to 8 before it scrolls, lined up with its button. The button shows what is picked (`drop_list`) |
 | Filter a list | One dropdown per thing to filter, its choices drawn with their real logo, picture or label color |
 | Turn several on or off | Checked gray chips |
