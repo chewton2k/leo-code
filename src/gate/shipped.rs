@@ -41,7 +41,7 @@ pub static SHIPPED: &[Shipped] = &[
     group("wipes", Usual::Blocked, "Delete saved passwords or scheduled jobs", "crontab -r", &["deletes keychain items", "deletes scheduled jobs"]),
     group("keys", Usual::Locked, "Your SSH keys, logins and shell files", "~/.ssh, ~/.zshrc", &["touches your SSH keys, shell or agent config", "edits your SSH keys, shell or agent config"]),
     group("leo", Usual::Locked, "Leo's own data and these rules", "", &["touches Leo's phone access or agent tokens", "touches Leo's saved state", "edits leo's own data"]),
-    group("delete", Usual::Asks, "Delete many files at once", "rm -rf, git clean", &["deletes files", "deletes untracked files"]),
+    group("delete", Usual::Asks, "Delete everything in the project", "rm -rf *, git clean", &["deletes files", "deletes untracked files"]),
     group("discard", Usual::Asks, "Throw away uncommitted work", "git reset --hard", &["discards uncommitted work", "deletes stashed work"]),
     group("force", Usual::Asks, "Force push", "git push --force", &["rewrites or deletes remote history"]),
     group("database", Usual::Asks, "Delete database data", "DROP TABLE", &["deletes database data"]),
@@ -178,7 +178,7 @@ mod tests {
             ("project", "mv .git /tmp/x"), ("repository", "gh repo delete a/b"), ("system", "launchctl unload x"), ("power", "shutdown -h now"), ("programs", "kill -9 -1"), ("wipes", "crontab -r"),
             ("keys", "cp x ~/.ssh/config"), ("delete", "git clean -fdx"), ("discard", "git reset --hard"), ("force", "git push --force"), ("database", "psql -c 'DROP TABLE a'"), ("cloud", "terraform destroy"),
             ("github", "gh release delete v1"), ("publish", "npm publish"), ("settings", "cp a .env"), ("passwords", "security export"), ("jobs", "crontab new"),
-            ("rebase", "git rebase main"), ("branch", "git branch -d x"), ("lease", "git push --force-with-lease origin fix"), ("kill", "pkill node"), ("delete", "rm -rf src"), ("docker", "docker rm x"),
+            ("rebase", "git rebase main"), ("branch", "git branch -d x"), ("lease", "git push --force-with-lease origin fix"), ("kill", "pkill node"), ("delete", "rm -rf *"), ("docker", "docker rm x"),
             ("unreadable", "$TOOL x"),
         ] {
             let group = shipped(&Deed::Shipped(key.into())).unwrap();
