@@ -115,7 +115,7 @@ impl Core {
         self.set_pull_watch(thread, pr.number, |w| (w.merge, w.merge_head, w.merge_base, w.by_agent) = (true, pr.head.clone(), pr.base.clone(), w.by_agent || !w.merge));
         self.notice(thread, format!("Merges #{} when it is ready", pr.number));
         self.log_event("pr", thread, json!({"op": "merge when ready", "number": pr.number}));
-        Ok(json!({"on": true, "number": pr.number, "ready": pr.can_merge(), "unfinished": pr.unfinished()}))
+        Ok(json!({"on": true, "number": pr.number, "ready": pr.can_merge(), "checks": pr.checks.len(), "unfinished": pr.unfinished()}))
     }
 }
 

@@ -4198,11 +4198,7 @@ fn pr_merge(core: &Arc<Core>, remote: &Remote, id: &str, body: &Value, token: &s
     if pr.conflicting {
         return Err(err(409, "This pull request has merge conflicts."));
     }
-    let told = match body["told"].as_str() {
-        Some("failed") => true,
-        Some("running") => pr.count(crate::git::CheckState::Failed) == 0,
-        _ => false,
-    };
+    let told = body["told"].as_array().is_some_and(|seen| pr.failed().all(|check| seen.iter().any(|name| *name == check.name)));
     if let Some(unfinished) = pr.unfinished().filter(|_| !told) {
         return Err(err(409, &format!("{unfinished}. Nothing was merged. Look again, then merge if you still want to.")));
     }
@@ -8492,8 +8488,8 @@ mod tests {
             409,
             "nobody was told that a check failed"
         );
-        let merge_told = |told: &str| r.send(&format!("/api/threads/{}/pr/merge", r.id), json!({"number": 42, "head": "aaaa1111bbbb", "base": "main", "confirm": true, "settle": false, "told": told}));
-        let (code, refused) = merge_told("running");
+        let merge_told = |told: Value| r.send(&format!("/api/threads/{}/pr/merge", r.id), json!({"number": 42, "head": "aaaa1111bbbb", "base": "main", "confirm": true, "settle": false, "told": told}));
+        let (code, refused) = merge_told(json!([]));
         assert_eq!(code, 409, "a check failed after the person looked");
         assert!(refused["error"].as_str().unwrap().starts_with("1 check failed"), "{refused}");
 
@@ -8503,9 +8499,11 @@ mod tests {
             409,
             "nobody was told that a check is running"
         );
-        assert_eq!(merge_told("yes").0, 409);
+        assert_eq!(merge_told(json!("yes")).0, 409);
+        *pr_state.lock().unwrap() = Ok(Some(sample_pr("aaaa1111bbbb", "OPEN", vec![("build", crate::git::CheckState::Failed), ("lint", crate::git::CheckState::Failed)])));
+        assert_eq!(merge_told(json!(["build"])).0, 409, "a second check failed after the person looked");
         assert!(merged.lock().unwrap().is_empty());
-        for (told, state) in [("running", crate::git::CheckState::Pending), ("failed", crate::git::CheckState::Failed)] {
+        for (told, state) in [(json!([]), crate::git::CheckState::Pending), (json!(["build", "lint"]), crate::git::CheckState::Failed)] {
             *pr_state.lock().unwrap() = Ok(Some(sample_pr("aaaa1111bbbb", "OPEN", vec![("build", state)])));
             assert_eq!(merge_told(told).0, 200, "the person knew and chose to merge");
         }

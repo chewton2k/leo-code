@@ -2733,27 +2733,30 @@ mod tests {
     #[test]
     fn pull_states_have_words_and_matching_colors() {
         let mut pr = pull().pr;
-        let check = |pr: &Pr, color, text| assert_eq!((status(pr).1, status(pr).2), (color, text));
-        check(&pr, p().good, "Open");
+        let check = |pr: &Pr, color: fn(&crate::theme::Palette) -> Color32, text| {
+            let (_, shown, said) = status(pr);
+            assert!(said == text && [true, false].iter().any(|light| shown == color(crate::theme::palette(*light))), "{said} {shown:?}");
+        };
+        check(&pr, |p| p.good, "Open");
         pr.clear = true;
-        check(&pr, p().good, "Ready to merge");
+        check(&pr, |p| p.good, "Ready to merge");
         pr.draft = true;
-        check(&pr, p().faint, "Draft");
+        check(&pr, |p| p.faint, "Draft");
         pr.draft = false;
         pr.changes_requested = true;
-        check(&pr, p().warn, "Changes requested");
+        check(&pr, |p| p.warn, "Changes requested");
         pr.conflicting = true;
-        check(&pr, p().warn, "Conflicts");
+        check(&pr, |p| p.warn, "Conflicts");
         pr.conflicting = false;
         pr.changes_requested = false;
         pr.checks.push(crate::git::Check { state: CheckState::Pending, name: "CI".into(), link: String::new() });
-        check(&pr, p().warn, "Checks running");
+        check(&pr, |p| p.warn, "Checks running");
         pr.checks[0].state = CheckState::Failed;
-        check(&pr, p().bad, "Checks failed");
+        check(&pr, |p| p.bad, "Checks failed");
         pr.state = "MERGED".into();
-        check(&pr, p().merged, "Merged");
+        check(&pr, |p| p.merged, "Merged");
         pr.state = "CLOSED".into();
-        check(&pr, p().bad, "Closed");
+        check(&pr, |p| p.bad, "Closed");
     }
 
     #[test]

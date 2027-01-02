@@ -7988,7 +7988,7 @@ function syncChangesBar(data) {
   const step = gitStep(data);
   let action = prAction(data);
   if (action?.run && action.label !== "Fix failing checks" && !may("approve")) {
-    action = { text: action.label === "Merge" ? "Merge on your Mac" : "Create it on your Mac", label: action.label };
+    action = { text: action.label === "Create PR" ? "Create it on your Mac" : data.pr?.unfinished ? action.text : "Merge on your Mac", label: action.label };
   }
   if (!step && data.toCommit > 0 && data.gitBlocked && data.pr?.state !== "OPEN" && !data.walled) {
     action = { text: "Commit once it stops", label: "Commit" };
@@ -10545,7 +10545,7 @@ function openMergeSheet(pr, data) {
   const checkNote = total ? `${allPassed(total)}.` : "No checks reported.";
   const target = pr.base ? `${pr.title || "This pull request"} goes into ${pr.base}.` : `${pr.title || "This pull request"} goes into its base branch.`;
   const ask = el("p", "sheet-ask", pr.unfinished ? target : `${target} ${checkNote}`);
-  const told = pr.checks.some((c) => c.state === "failed") ? "failed" : pr.unfinished ? "running" : undefined;
+  const told = pr.unfinished ? pr.checks.filter((c) => c.state === "failed").map((c) => c.name) : undefined;
   const warnings = [pr.unfinished && `${pr.unfinished}.`, localSyncWarning(data)].filter(Boolean).map((text) => el("p", "sheet-warn", text));
 
   const card = el("div", "group flat");

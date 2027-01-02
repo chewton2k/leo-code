@@ -2360,7 +2360,7 @@ impl Pr {
     }
 
     pub fn mergeable(&self) -> bool {
-        self.state == "OPEN" && !self.draft && !self.conflicting && (self.clear || self.unstable) && !self.changes_requested && !self.head.is_empty()
+        self.state == "OPEN" && !self.draft && !self.conflicting && (self.clear || self.unstable && self.unfinished().is_some()) && !self.changes_requested && !self.head.is_empty()
     }
 
     pub fn unfinished(&self) -> Option<String> {
@@ -3309,6 +3309,7 @@ mod pr_tests {
             assert!(!of("UNSTABLE", &checks, r#","isDraft":true"#).mergeable());
             assert!(!of("UNSTABLE", &checks, r#","reviewDecision":"CHANGES_REQUESTED""#).mergeable());
         }
+        assert!(!of("UNSTABLE", passed, "").mergeable(), "nothing could be named to the person");
         let done = of("CLEAN", passed, "");
         assert!(done.unfinished().is_none() && done.mergeable() && done.can_merge());
     }
