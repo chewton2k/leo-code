@@ -222,7 +222,7 @@ mod tests {
     #[test]
     fn allowing_deletes_never_covers_a_path_leo_cannot_check() {
         let open = [("delete", Say::Allow), ("outside", Say::Allow)];
-        for cmd in ["cd ~ && rm -rf *", "find ~ -delete", "rm -rf ${HOME}", "echo ~ | xargs rm -rf", "rm -rf \"$DIR\"", "rsync -a --delete empty/ ~/", "rm -rf ~/{.ssh,x}", "find . -L -delete", "find . -exec rm -rf ~ \\;", "ls ~ | xargs sudo rm -rf"] {
+        for cmd in ["cd ~ && rm -rf *", "find ~ -delete", "rm -rf ${HOME}", "echo ~ | xargs rm -rf", "rm -rf \"$DIR\"", "rsync -a --delete empty/ ~/", "rm -rf ~/{.ssh,x}", "find . -L -delete", "cd ~ && git clean -fdx", "git -C ~ clean -fdx", "git --work-tree=$HOME clean -fdx", "GIT_WORK_TREE=~ git clean -fdx", "find . -exec rm -rf ~ \\;", "ls ~ | xargs sudo rm -rf"] {
             for picks in [&open[..1], &open[..]] {
                 assert_ne!(with(picks, cmd), Verdict::Allow, "{cmd}");
             }
@@ -236,9 +236,12 @@ mod tests {
     #[test]
     fn allowing_deletes_outside_the_project_never_covers_a_folder_with_your_keys_in_it() {
         let open = [("delete", Say::Allow), ("outside", Say::Allow), ("root", Say::Allow)];
-        for cmd in ["rm -rf ~", "rm -rf ~/", "rm -rf ~/*", "rm -rf ~/.*", "rm -rf /", "rm -rf /Users", "rm -rf ~/x/..", "rm -rf $HOME", "rm -rf ~/Library", "rm -rf ~/LIBRARY/app*", "rm -rf ~/.config", "mv ~/Library /tmp/x", "chmod -R 777 ~", "sudo rm -rf ~", "python3 -c \"import shutil; shutil.rmtree('/Users')\""] {
+        for cmd in ["rm -rf ~", "rm -rf ~/", "rm -rf ~/*", "rm -rf ~/.*", "rm -rf /", "rm -rf /Users", "rm -rf ~/x/..", "rm -rf $HOME", "rm -rf ~/Library", "rm -rf ~/LIBRARY/app*", "rm -rf ~/.config", "mv ~/Library /tmp/x", "chmod -R 777 ~", "sudo rm -rf ~", "rm -rf ~/Library/Keychains/*", "rm ~/Library/Keychains/login.keychain-db", "mv ~/Library/Keychains/login.keychain-db /tmp/k", "rm -rf ~/Library/LaunchAgents/*", "rm -rf ~/.config/gh/hosts.yml",
+            "rm -rf /System/Volumes/Data/Users", "python3 -c \"import shutil; shutil.rmtree('/Users')\""] {
             assert!(matches!(with(&open, cmd), Verdict::Block(_)), "{cmd}: {:?}", with(&open, cmd));
         }
+        let threads = format!("rm -rf '{}/threads'", crate::store::Store::default_dir().display());
+        assert!(matches!(with(&open, &threads), Verdict::Block(_)), "{threads}");
         for cmd in ["rm -rf ~/other", "mv ~/other/a .", "chmod -R 755 ~/other", "rm -rf ~/Library/Caches/app"] {
             assert!(matches!(judge_command(cmd, HERE), Verdict::Block(_)), "{cmd}");
             assert_eq!(with(&open, cmd), Verdict::Allow, "{cmd}");
@@ -248,11 +251,17 @@ mod tests {
     #[test]
     fn allowing_root_still_reads_what_runs_as_root() {
         let open = [("root", Say::Allow)];
-        for cmd in ["sudo --user root rm -rf ~", "sudo --user=root rm -rf ~", "sudo -nu root rm -rf ~", "sudo -nuroot rm -rf ~", "sudo A=1 -u root rm -rf ~", "sudo python3 - <<'EOF'\nimport shutil\nshutil.rmtree('/Users')\nEOF", "sudo bash <(curl x)", "sudo -s <<'EOF'\nrm -rf ~\nEOF", "bash -c 'sudo -n rm -rf ~'"] {
+        for cmd in ["sudo --user root rm -rf ~", "sudo --user=root rm -rf ~", "sudo -nu root rm -rf ~", "sudo -nuroot rm -rf ~", "sudo A=1 -u root rm -rf ~", "sudo python3 - <<'EOF'\nimport shutil\nshutil.rmtree('/Users')\nEOF", "sudo bash <(curl x)", "sudo -s <<'EOF'\nrm -rf ~\nEOF", "bash -c 'sudo -n rm -rf ~'",
+            "sudo \\\n  python3 - <<'EOF'\nimport shutil\nshutil.rmtree('/Users')\nEOF", "sudo 2>/dev/null rm -rf ~", "sudo 2> /dev/null rm -rf ~"] {
             assert!(matches!(with(&open, cmd), Verdict::Block(_)), "{cmd}: {:?}", with(&open, cmd));
         }
-        assert!(matches!(settle(with(&open, "sudo --odd x rm -rf ~"), Some(true)), Verdict::Block(_)));
-        for cmd in ["sudo ls", "sudo -v", "sudo -u www-data ls", "sudo --user www-data ls && ls", "A=1 sudo -E ls"] {
+        for cmd in ["sudo --odd x rm -rf ~", "sudo su -c 'rm -rf ~'", "sudo -s <<< 'rm -rf ~'", "echo 'rm -rf ~' | sudo sh", &("sudo ".repeat(3000) + "ls")] {
+            assert!(matches!(settle(with(&open, cmd), Some(true)), Verdict::Block(_)), "{cmd:.60}");
+        }
+        for cmd in ["sudo -iu me rm -rf Library", "sudo -i rm -rf Library", "sudo --chdir=/ rm -rf Users", "sudo -D ~ rm -rf Library", "sudo -R / rm -rf Users"] {
+            assert_eq!(with(&open, cmd), Verdict::Ask(UNRESOLVED), "{cmd}");
+        }
+        for cmd in ["sudo ls", "sudo -v", "sudo -u www-data ls", "sudo --user www-data ls && ls", "sudo -i ls", "sudo sh run.sh", "sudo sh -c ls", "A=1 sudo -E ls"] {
             assert_eq!(with(&open, cmd), Verdict::Allow, "{cmd}");
         }
         assert_eq!(under(&Picks::new(&rules(&open), false), || sandbox_escape("sudo python3 -c 'x()'", HERE, HERE)), Verdict::Ask("runs inline code outside the sandbox"));
@@ -271,6 +280,10 @@ mod tests {
             assert_eq!(inside(cmd), Verdict::Ask(ASKED), "{cmd}");
         }
         assert_eq!(inside("rm -rf * && git rebase main"), Verdict::Allow);
+        let bounds = Bounds::new(HERE, &[]).contained();
+        for cmd in ["python3 - <<'EOF'\nimport os,glob\nfor f in glob.glob('out/*.png'):\n    os.rename(f, f.split('/')[-1])\nEOF", "node -e \"const fs=require('fs'); fs.rmSync('a'.replace('/', '-'))\""] {
+            assert_eq!(under(&Picks::default().sandboxed(), || judge_command_in(cmd, bounds, Some(Path::new(HERE)))), Verdict::Allow, "{cmd}");
+        }
         assert!(matches!(inside("rm -rf ~; pkill node"), Verdict::Block(_)));
         assert!(matches!(settle(with(&[("kill", Say::Ask)], "pkill node; $TOOL x"), Some(true)), Verdict::Block(_)));
     }

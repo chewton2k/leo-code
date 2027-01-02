@@ -452,11 +452,11 @@ fn holds_kept(target: &str, cwd: Option<&Path>) -> Verdict {
         return Verdict::Ask(UNRESOLVED);
     }
     let parts = |path: &Path| path.components().map(|c| c.as_os_str().to_string_lossy().to_lowercase()).collect::<Vec<_>>();
-    let target = parts(&resolve(&path));
-    let holds = |kept: &Path| {
-        let kept = parts(kept);
-        target.len() <= kept.len() && target.iter().zip(&kept).all(|(part, name)| glob_matches(part.as_bytes(), name.as_bytes()))
-    };
+    let mut target = parts(&resolve(&path));
+    if target.starts_with(&["/", "system", "volumes", "data"].map(String::from)) {
+        target.drain(1..4);
+    }
+    let holds = |kept: &Path| target.iter().zip(&parts(kept)).all(|(part, name)| glob_matches(part.as_bytes(), name.as_bytes()));
     if PROTECTED.iter().chain(&[".config/gh", "Library/Keychains", "Library/LaunchAgents"]).any(|name| holds(&home.join(name))) {
         return Verdict::Block("touches your SSH keys, shell or agent config");
     }
@@ -584,7 +584,10 @@ fn judge_inline(code: &str, python: bool, project: Bounds, cwd: Option<&Path>) -
                 verdict = verdict.max(Verdict::Block("runs inline code that deletes or moves the project or its history"));
             }
             Err(Verdict::Block(_)) if (lit.starts_with('/') && !joined || lit.starts_with('~')) && !temp_path(lit) => {
-                verdict = verdict.max(project.elsewhere("runs inline code that deletes or moves files outside the project")).max(holds_kept(lit, cwd));
+                verdict = verdict.max(project.elsewhere("runs inline code that deletes or moves files outside the project"));
+                if !project.contained {
+                    verdict = verdict.max(holds_kept(lit, cwd));
+                }
             }
             _ => {}
         }
@@ -923,8 +926,9 @@ fn segment(segment: &str, project: Bounds, cwd: &mut Option<PathBuf>, read_only:
                 args.iter().skip(1).any(|a| *a == long || (a.starts_with('-') && !a.starts_with("--") && a.contains(short)))
             };
             let everything = || args.iter().skip(1).any(|a| matches!(*a, "." | "./" | ":/" | "*" | "./*"));
+            let here = !elsewhere && cwd.is_some_and(|cwd| project.inside(&resolve(cwd)).is_some()) && !prefix.iter().any(|w| w.starts_with("GIT_"));
             let git = match args.first().copied().filter(|_| name == "git") {
-                Some("clean") if flag('f', "--force") && !flag('n', "--dry-run") => Some("deletes untracked files"),
+                Some("clean") if flag('f', "--force") && !flag('n', "--dry-run") => Some(if here { "deletes untracked files" } else { UNRESOLVED }),
                 Some("checkout") if everything() => Some("discards uncommitted work"),
                 Some("restore") if everything() && (flag('W', "--worktree") || !flag('S', "--staged")) => Some("discards uncommitted work"),
                 Some("reset") if args.contains(&"--hard") => Some("discards uncommitted work"),
@@ -946,18 +950,28 @@ fn segment(segment: &str, project: Bounds, cwd: &mut Option<PathBuf>, read_only:
 
 fn as_root(segment: &str) -> Option<String> {
     let root = |w: &str| !assignment(w) && matches!(basename(&clean(w)).to_lowercase().as_str(), "sudo" | "doas");
-    let mut words = shell_split(segment, char::is_whitespace).filter(|w| !w.is_empty()).peekable();
+    let sent = |w: &str| Some(w.trim_start_matches(|c: char| c.is_ascii_digit())).filter(|w| w.starts_with(['<', '>']) && !w.starts_with("<<")).map(|w| w.trim_start_matches(['<', '>']).is_empty());
+    let mut words = shell_split(segment, char::is_whitespace).map(|w| w.trim_start_matches("\\\n")).filter(|w| !w.is_empty()).peekable();
+    if segment.split_whitespace().filter(|w| root(w)).count() > 8 {
+        return None;
+    }
     let mut kept: Vec<&str> = std::iter::from_fn(|| words.next_if(|w| !root(w))).collect();
     words.next()?;
-    let mut shell = false;
-    while let Some(word) = words.next_if(|w| assignment(w) || clean(w).starts_with('-')) {
+    let (mut shell, mut moved) = (false, false);
+    while let Some(word) = words.next_if(|w| assignment(w) || clean(w).starts_with('-') || sent(w).is_some()) {
         let flag = clean(word);
         if assignment(word) {
             kept.push(word);
+        } else if let Some(split) = sent(word) {
+            if split {
+                words.next();
+            }
         } else if flag == "--" {
             break;
         } else if let Some(long) = flag.strip_prefix("--") {
-            match long.split_once('=').map_or(long, |(name, _)| name) {
+            let name = long.split_once('=').map_or(long, |(name, _)| name);
+            moved |= matches!(name, "chdir" | "chroot" | "login");
+            match name {
                 "user" | "group" | "host" | "prompt" | "close-from" | "command-timeout" | "other-user" | "chdir" | "chroot" | "role" | "type" | "login-class" | "auth-type" => {
                     if !long.contains('=') {
                         words.next();
@@ -970,6 +984,7 @@ fn as_root(segment: &str) -> Option<String> {
             }
         } else {
             for (at, letter) in flag.char_indices().skip(1) {
+                moved |= matches!(letter, 'D' | 'R' | 'i');
                 match letter {
                     'u' | 'g' | 'h' | 'p' | 'C' | 'T' | 'U' | 'D' | 'R' | 'r' | 't' | 'c' | 'a' => {
                         if at + 1 == flag.len() {
@@ -984,10 +999,20 @@ fn as_root(segment: &str) -> Option<String> {
             }
         }
     }
-    if shell && words.peek().is_none_or(|w| w.starts_with(['<', '>'])) {
-        kept.push("sh");
+    if moved {
+        kept.extend(["env", "-C", "/"]);
     }
-    Some(kept.into_iter().chain(words).collect::<Vec<_>>().join(" "))
+    let mut run: Vec<&str> = words.collect();
+    if shell && run.first().is_none_or(|w| w.starts_with(['<', '>'])) {
+        run.insert(0, "sh");
+    }
+    let name = run.first().map(|w| basename(&clean(w)).to_lowercase()).unwrap_or_default();
+    let typed = |w: &&str| w.starts_with("<<<");
+    let unread = || run.iter().any(typed) || run[1..].iter().all(|w| w.starts_with('>') || w.starts_with('-') && (w.starts_with("--") || !w.contains('c')));
+    if name == "su" || matches!(name.as_str(), "sh" | "bash" | "zsh" | "dash" | "ksh") && unread() {
+        return None;
+    }
+    Some(kept.into_iter().chain(run).collect::<Vec<_>>().join(" "))
 }
 
 fn unrooted(cmd: &str) -> Option<String> {
