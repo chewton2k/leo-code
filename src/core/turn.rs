@@ -393,9 +393,6 @@ impl Core {
             let mut codex_spent = false;
             let busy_workers: Vec<String> = st.children(thread).filter(|c| c.busy()).map(|c| c.id.clone()).collect();
             let (children_busy, auto_continue) = (!busy_workers.is_empty(), settings.auto_continue);
-            let low_plan = st.thread(thread).is_some_and(|t| {
-                !(t.provider == Provider::Copilot && crate::copilot::may_overspend(st)) && crate::ui::plan_limits(st, t.provider).iter().any(|(_, remaining, _)| remaining.is_some_and(|n| n <= 10.0))
-            });
             // Workers a self-started turn's lead was still waiting on that have finished since.
             let waited = st.thread(thread).map(|t| t.harness.awaiting.clone()).unwrap_or_default();
             let (main, note) = super::project_place(st, thread);
@@ -549,14 +546,6 @@ impl Core {
                         }
                         // A compaction that just finished still owes the turn before it its follow-up.
                         let next = if asking || rebuilding > 0 { FollowUp::None } else { follow_up(t, children_busy, auto_continue, unix_now()) };
-                        let next = if low_plan && matches!(next, FollowUp::Until { .. }) {
-                            FollowUp::EndUntil("Stopped working: plan has 10% or less left".into())
-                        } else if low_plan && matches!(next, FollowUp::Measure) && t.harness.goal.as_ref().is_some_and(|g| g.cmd == REVIEW) {
-                            t.harness.goal = None;
-                            FollowUp::Stop("Stopped working: plan has 10% or less left".into())
-                        } else {
-                            next
-                        };
                         let report = !unheard.is_empty() && !children_busy && !asking && !asks(&t.items) && auto_continue;
                         reported = report && t.harness.pokes < MAX_POKES;
                         let start = if reported {
@@ -584,7 +573,7 @@ impl Core {
                             }
                         }
                         if start.is_none() && !asking && !asks(&t.items) && !children_busy && rebuilding == 0 && !compacted && !t.harness.measuring {
-                            (t.harness.checking, t.harness.once) = (checks, None);
+                            t.harness.checking = checks;
                         }
                         start
                     } else {

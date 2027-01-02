@@ -225,6 +225,7 @@ const PATHS = {
   chevronDown: ["M6 9l6 6 6-6"],
   check: ["M5 12.5l4.5 4.5L19 7.5"],
   minus: ["M5 12h14"],
+  minuscircle: ["M8.5 12h7"],
   arrowUp: ["M12 19V5", "M6 11l6-6 6 6"],
   alertCircle: ["M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18z", "M12 7.5v5.5", "M12 16.5h.01"],
   shuffle: ["M3 7h12M12 4l3 3-3 3M21 17H9M12 14l-3 3 3 3"],
@@ -310,7 +311,6 @@ let rev = "";
 let shown = "";
 let art = null;
 let items = [];
-let ran = [];
 const planReviewers = new Map();
 let workers = 0;
 let round = 0;
@@ -1298,7 +1298,7 @@ function shape(tag, attributes) {
 
 function icon(name, cls) {
   const svg = shape("svg", { class: cls || "glyph", viewBox: "0 0 24 24", "aria-hidden": "true" });
-  if (name === "xcircle" || name === "stopcircle" || name === "checkcircle" || name === "circle") {
+  if (name === "xcircle" || name === "stopcircle" || name === "checkcircle" || name === "minuscircle" || name === "circle") {
     svg.append(shape("circle", { cx: 12, cy: 12, r: 9 }));
   } else if (name === "paste") {
     svg.append(shape("rect", { x: 8, y: 7, width: 11, height: 14, rx: 2 }));
@@ -2038,7 +2038,7 @@ async function sendAnswers(item, control) {
 function redrawThread() {
   if (!activeThread) return;
   shown = "";
-  showThread({ thread: activeThread, items, ran, rev });
+  showThread({ thread: activeThread, items, rev });
 }
 
 function formatBytes(bytes) {
@@ -4545,7 +4545,6 @@ function renderKeepWorkingSheet(active, running) {
     makeChoice("review", "Until review passes", "Stops when a read-only reviewer passes the changes"),
   );
 
-  const footer = el("p", "setting-footer", "They also stop when a plan has 10% left.");
   const actions = el("div", "sheet-actions");
   let sheetToken = 0;
   const busy = actionInFlight.has("keep");
@@ -4561,7 +4560,7 @@ function renderKeepWorkingSheet(active, running) {
   });
   primary.disabled = busy;
   actions.append(secondary, primary);
-  sheetToken = openActionSheet("Keep working", [ask, choices, footer, actions]);
+  sheetToken = openActionSheet("Keep working", [ask, choices, actions]);
 }
 
 async function submitKeepWorking(body, successText, sheetToken) {
@@ -7163,95 +7162,69 @@ function toolGroup(run) {
   return liveStack(fold, ...strip, row, ...liveLines(now));
 }
 
-const CHECK_STATES = {
-  running: ["Running", "busy", "refresh"],
-  passed: ["Verified", "good", "checkcircle"],
-  failed: ["Failed", "bad", "xcircle"],
-  stopped: ["Stopped", "quiet", "circle"],
-  stale: ["Unverified", "warn", "warning"],
-};
+const CHECK_MARKS = { good: "checkcircle", bad: "xcircle", warn: "warning", quiet: "minuscircle" };
+const CHECK_SMALL = { ...CHECK_MARKS, good: "check", bad: "x" };
 
-function checkShell(state, rows, actions) {
-  const [label, tone] = CHECK_STATES[state];
-  const card = el("section", "card checks " + tone);
-  const head = el("div", "checks-head");
-  head.append(el("h3", "", "Checks"), el("span", "checks-chip " + tone, label));
-  card.append(head, ...rows);
-  if (actions.length) {
-    const bar = el("div", "actions");
-    bar.append(...actions);
-    card.append(bar);
-  }
-  return card;
-}
-
-function checkRow(key, state, command, meta, output) {
-  const [, tone, glyph] = CHECK_STATES[state];
-  const row = el(output ? "details" : "div", "check-row " + tone);
-  const head = el(output ? "summary" : "div", "check-line");
-  head.append(icon(glyph, "check-mark"), el("code", "", command), el("span", "check-meta", meta));
-  row.append(head);
-  if (output) {
-    row.append(el("pre", "", output));
-    row.open = state === "failed" ? !foldedTools.has(key) : unfolded.has(key);
-    row.addEventListener("toggle", () => {
-      (row.open ? unfolded : foldedTools).add(key);
-      (row.open ? foldedTools : unfolded).delete(key);
-    });
-  }
-  return row;
-}
-
-function checkAction(item, action, label, primary) {
-  const control = button(label, primary ? "primary" : "", async () => {
+function checkAction(item, action, label, cls) {
+  const control = button(label, cls, async (event) => {
+    event.stopPropagation();
+    event.preventDefault();
     control.disabled = true;
-    await act(current, "check/" + encodeURIComponent(item), { action }, "check:" + item, { 409: "That check can no longer be run or sent." });
+    await act(current, "check/" + encodeURIComponent(item), { action }, "check:" + item, { 409: "That check can't run right now." });
     control.disabled = false;
   });
   return control;
 }
 
-function reviewLine(review) {
-  const state = review.reviewState;
-  const found = state && typeof state === "object" ? state.Found : undefined;
-  const meta = found === undefined ? (state === "Failed" ? "Failed" : "Reviewing") : found === 0 ? "No issues" : found === 1 ? "1 comment" : found + " comments";
-  const line = el("div", "check-review");
-  const by = String(review.reviewBy || "claude").toLowerCase();
-  line.append(logo(by), el("span", "", (providerInfo(by)?.short || review.reviewBy) + " review"), el("span", "check-meta", meta));
-  return line;
+function checkLine(item, line, n) {
+  const row = el("div", "work-line");
+  const note = el("span", "work-note", line.note);
+  const code = line.code ? el("code", "", line.code) : "";
+  const words = el("span", "work-words");
+  words.append(...(line.review ? [code, note] : [note, code]));
+  row.append(icon(CHECK_SMALL[line.mark] || CHECK_SMALL.quiet, "work-mark " + line.mark), el("span", "work-name", line.name), words);
+  if (line.review) {
+    if (item.canOpen && item.check.reviewItem) row.append(button("Open", "work-link", () => go(reviewHash(current, item.check.reviewItem))));
+    return [row];
+  }
+  if (!line.output) return [row];
+  const key = `check:${item.id}:${n}`;
+  const box = el("pre", "", line.output);
+  const failing = line.mark === "bad";
+  const control = button("Output", "work-link", () => {
+    box.hidden = !box.hidden;
+    control.setAttribute("aria-expanded", String(!box.hidden));
+    (box.hidden ? foldedTools : unfolded).add(key);
+    (box.hidden ? unfolded : foldedTools).delete(key);
+  });
+  box.hidden = failing ? foldedTools.has(key) : !unfolded.has(key);
+  control.setAttribute("aria-expanded", String(!box.hidden));
+  row.append(control);
+  return [row, box];
 }
 
-function checkCard(item, canSend) {
-  const state = String(item.check?.state || "Stopped").toLowerCase();
-  const failed = state === "failed";
-  const cut = failed ? item.detail.indexOf("\n") : -1;
-  const meta = failed
-    ? item.detail.slice(0, cut < 0 ? undefined : cut)
-    : state === "passed"
-      ? (item.check.ms / 1000).toFixed(1) + "s"
-      : state;
-  const output = failed ? (cut < 0 ? "" : item.detail.slice(cut + 1)) : item.detail;
-  const rows = [checkRow("check:" + item.id, state, item.text, meta, output.trim())];
-  if (item.review) rows.push(reviewLine(item.review));
-  const actions = !canSend
-    ? []
-    : state === "running"
-      ? [checkAction(item.id, "cancel", "Cancel")]
-      : failed
-        ? [checkAction(item.id, "send", "Send back", true), checkAction(item.id, "rerun", "Re-run")]
-        : [checkAction(item.id, "rerun", "Re-run")];
-  return checkShell(state, rows, actions);
-}
-
-function ranCard(ran, canSend) {
-  const stateOf = (r) => (r.stale ? "stale" : r.failed ? "failed" : "passed");
-  const states = ran.map(stateOf);
-  const state = states.includes("failed") ? "failed" : states.includes("stale") ? "stale" : "passed";
-  const rows = ran.map((r, i) =>
-    checkRow("ran:" + current + ":" + r.command, states[i], r.command, r.stale ? "files changed since" : states[i], r.output.trim()),
-  );
-  const actions = canSend && state !== "passed" ? [checkAction("ran", "send", state === "failed" ? "Send back" : "Run them again", true)] : [];
-  return checkShell(state, rows, actions);
+function checkRow(item) {
+  const row = item.check;
+  const live = row.mark === "checking" || row.mark === "fixing";
+  const opens = row.lines.length > 0;
+  const fold = el(opens ? "details" : "div", "work-row");
+  const head = el(opens ? "summary" : "div", "work-head");
+  const words = el("span", "work-words");
+  words.append(el("b", "", row.title), el("span", "work-note", row.note));
+  head.append(live ? el("span", "work-ring " + row.mark) : icon(CHECK_MARKS[row.mark] || CHECK_MARKS.quiet, "work-mark " + row.mark), words);
+  if (item.canSend && row.act) head.append(row.act === "cancel" ? checkAction(item.id, "cancel", "Cancel", "work-act") : checkAction(item.id, "fix", "Try again", "work-act"));
+  fold.append(head);
+  if (!opens) return fold;
+  head.append(icon("chevronDown", "tool-chevron"));
+  const key = "check:" + item.id;
+  const body = el("div", "tool-collapse");
+  const inner = el("div", "tool-collapse-inner work-lines");
+  inner.append(...row.lines.flatMap((line, n) => checkLine(item, line, n)));
+  if (item.canSend && row.again) inner.append(checkAction(item.id, "again", "Run again", "work-link work-again"));
+  body.append(inner);
+  bindDisclosure(fold, head, key, body, unfolded.has(key));
+  fold.append(body);
+  return fold;
 }
 
 function providerShort(id) {
@@ -7510,7 +7483,7 @@ function reviewCard(item) {
 
 function entry(item) {
   if (item.kind === "approval") return approval(item);
-  if (item.kind === "check") return checkCard(item, item.canSend);
+  if (item.kind === "check") return checkRow(item);
   if (item.kind === "review") return reviewCard(item);
   if (item.kind === "opinion") return planItemCard(item, item.canSend);
   if (item.kind === "tool") return toolNode(item, false);
@@ -10643,7 +10616,7 @@ function settledCard(id, macId, canSend, until) {
 function showThread(data) {
   const macId = activeMac();
   const remote = isRemoteMac(macId);
-  viewCache.set(viewKey(view), data.items ? data : { ...data, items, ran, rev });
+  viewCache.set(viewKey(view), data.items ? data : { ...data, items, rev });
   const thread = data.thread;
   thread.peers ||= (activeThread?.id === thread.id && activeThread.peers) || [];
   activeThread = thread;
@@ -10663,7 +10636,6 @@ function showThread(data) {
   if (data.items) {
     noteLive(data.items);
     items = data.items;
-    ran = data.ran || [];
     rev = data.rev;
   }
   const offer = !remote && canSendHere && !locked ? thread.ruleOffer : null;
@@ -10679,7 +10651,7 @@ function showThread(data) {
     const { word, tone } = threadStatusMeta(peer);
     return { id: peer.id, title: peer.title, provider: peer.provider, word, tone };
   });
-  const key = macId + ":" + current + JSON.stringify([peers, level, canSendHere, canApproveHere, locked, items, ran, planOffer, planBy, thread.engine, thread.status, thread.queue, thread.later, thread.crew, jobs, openReports, jobStops, thread.model, thread.effort, thread.settled, thread.snoozedUntil, thread.changes, thread.hasRepo, outbound, ruleKey]);
+  const key = macId + ":" + current + JSON.stringify([peers, level, canSendHere, canApproveHere, locked, items, planOffer, planBy, thread.engine, thread.status, thread.queue, thread.later, thread.crew, jobs, openReports, jobStops, thread.model, thread.effort, thread.settled, thread.snoozedUntil, thread.changes, thread.hasRepo, outbound, ruleKey]);
   if (key === shown) return;
   const isInitial = seededThread !== `${macId}:${current}`;
   const atEnd = isInitial || pinnedToBottom;
@@ -10713,12 +10685,11 @@ function showThread(data) {
     seenItemIds.add(item.id);
     let enriched = item;
     if (item.kind === "check") {
-      const review = items[i + 1]?.kind === "review" ? items[i + 1] : null;
-      if (review) {
-        seenItemIds.add(review.id);
+      if (item.check.reviewItem && items[i + 1]?.id === item.check.reviewItem) {
+        seenItemIds.add(item.check.reviewItem);
         i += 1;
       }
-      enriched = { ...item, review, canSend: canSendHere && !locked };
+      enriched = { ...item, canSend: canSendHere && !locked, canOpen: !remote };
     } else if (item.kind === "opinion") enriched = { ...item, canSend: canSendHere && !locked };
     else if (item.kind === "review") enriched = { ...item, canOpen: !remote };
     else if (item.kind === "child") enriched = isJobCard(item)
@@ -10746,10 +10717,6 @@ function showThread(data) {
   if (keptOutbound.length !== outbound.length) {
     if (keptOutbound.length) pendingOutbound.set(current, keptOutbound);
     else pendingOutbound.delete(current);
-  }
-  if (ran.length && thread.status !== "Running") {
-    const canSend = canSendHere && !locked;
-    nodes.push(cached("ran:" + current, { ran, canSend }, () => ranCard(ran, canSend), false));
   }
   if (planOffer) {
     const canSend = canSendHere && !locked;
@@ -12842,7 +12809,6 @@ function route() {
   rev = "";
   shown = "";
   items = [];
-  ran = [];
   built.clear();
   workingNode = null;
   hasUnseenReply = false;

@@ -2418,15 +2418,22 @@ fn item(provider: Provider, i: &Item, level: Level) -> Value {
         "reviewState": review_state,
         "review": review,
         "opinion": opinion,
-        "check": match i.kind {
-            Kind::Check { state, ms, .. } => json!({"state": state, "ms": ms}),
-            _ => Value::Null,
-        },
         "question": approval && i.text == QUESTION,
         "questions": questions,
         "waiting": open,
         "answer": answer,
     })
+}
+
+fn check_row(t: &Thread, i: &Item, doing: Option<String>) -> crate::core::checks::Row {
+    let mut row = crate::core::checks::row(t, i, doing);
+    for line in &mut row.lines {
+        for text in [&mut line.code, &mut line.note, &mut line.side] {
+            *text = truncate(&masked(&[], &crate::github::shown(text)), TEXT_CAP);
+        }
+        line.output = tool_output(&masked(&[], &line.output), false);
+    }
+    row
 }
 
 fn tool_output(raw: &str, live: bool) -> String {
@@ -2624,7 +2631,7 @@ fn transcript(core: &Arc<Core>, remote: &Remote, id: &str, level: Level, since: 
         }
     }
     core.ensure_loaded(id);
-    let (thread, background, rev, mut rendered, ran, opinions, reviews) = {
+    let (thread, background, rev, mut rendered, opinions, reviews) = {
         let state = core.lock();
         let t = readable(&state, id)?;
         let provider = t.provider;
@@ -2632,11 +2639,14 @@ fn transcript(core: &Arc<Core>, remote: &Remote, id: &str, level: Level, since: 
         let mut reviews = Vec::new();
         let rendered: Vec<Value> = recent(&t.items)
             .into_iter()
+            .filter(|i| !crate::core::checks::own_line(i))
             .enumerate()
             .map(|(at, i)| {
                 let mut val = item(provider, &i, level);
-                if matches!(i.kind, Kind::Check { state: Checked::Running, .. }) && !core.checking(&i.id) {
-                    val["check"]["state"] = json!(Checked::Stopped);
+                if matches!(i.kind, Kind::Check { .. }) {
+                    val["check"] = json!(check_row(t, &i, core.checking(&i.id)));
+                    val["detail"] = json!("");
+                    val["check"]["reviewItem"] = json!(crate::core::checks::review_of(&t.items, &i.id).map(|r| &r.id));
                 }
                 if matches!(i.kind, Kind::Opinion { .. }) {
                     val["opinion"]["act"] = json!(crate::core::opinion::plan_card(t, &i.id));
@@ -2657,7 +2667,6 @@ fn transcript(core: &Arc<Core>, remote: &Remote, id: &str, level: Level, since: 
             phone_sky(&state.settings.background),
             revision(t),
             rendered,
-            crate::core::checks::shown_ran_checks(t).into_iter().map(|r| json!({"command": masked(&[], r.command), "output": tool_output(r.output, false), "failed": r.failed, "stale": r.stale})).collect::<Vec<_>>(),
             opinions,
             reviews,
         )
@@ -2672,7 +2681,6 @@ fn transcript(core: &Arc<Core>, remote: &Remote, id: &str, level: Level, since: 
         "thread": thread,
         "rev": rev,
         "items": rendered,
-        "ran": ran,
         "background": background,
     }))
 }
@@ -5301,23 +5309,10 @@ fn act(core: &Arc<Core>, remote: &Remote, id: &str, action: &[&str], body: &Valu
             core.ensure_loaded(id);
             match body["action"].as_str() {
                 Some("cancel") => core.cancel_check(id),
-                Some("rerun") => core.rerun_check(id, item),
-                Some("send") if !provider_on => return Err(409),
-                Some("send") => {
-                    let message = {
-                        let state = core.lock();
-                        let t = visible(&state, id).ok_or(404u16)?;
-                        if *item == "ran" {
-                            crate::core::checks::ran_follow_up(&crate::core::checks::shown_ran_checks(t))
-                        } else {
-                            t.items.iter().find(|i| i.id == *item && matches!(i.kind, Kind::Check { state: Checked::Failed, .. })).map(|i| {
-                                let output = i.detail.split_once('\n').map_or("", |(_, out)| out);
-                                crate::core::checks::fix_request(&i.text, output)
-                            })
-                        }
-                    };
-                    core.send(id, &message.ok_or(409u16)?);
-                }
+                Some("again" | "fix") if !provider_on => return Err(409),
+                Some("again") if core.rerun_check(id, item) => {}
+                Some("fix") if core.fix_check(id, item) => {}
+                Some("again" | "fix") => return Err(409),
                 _ => return Err(400),
             }
             "check"
@@ -7079,21 +7074,21 @@ mod tests {
     }
 
     #[test]
-    fn check_output_reaches_a_phone_without_secrets() {
+    fn a_phone_reads_the_one_check_row_without_secrets() {
         let secret = "GITHUB_TOKEN=ghp_abcdefghijklmnopqrstuvwxyz0123456789";
-        let state = Checked::Failed;
-        let mut check = Item::new(Kind::Check { state, ms: 1, then: None }, "cargo test");
-        check.detail = format!("exit 101\n{secret}\n1 failed");
-        let sent = item(Provider::Claude, &check, Level::Look);
-        assert_eq!((sent["text"].as_str(), sent["detail"].as_str()), (Some("cargo test"), Some("exit 101\n[redacted: looks like a secret]\n1 failed")));
-
         let r = Running::new();
-        let mut ran = Item::new(Kind::Tool, "$ cargo test");
-        ran.detail = format!("{secret}\n1 passed");
-        r.core.edit(&r.id, |t| t.items = vec![Item::new(Kind::User, "go"), Item::new(Kind::Tool, "Edit src/a.rs"), ran]);
+        let mut check = Item::new(Kind::Check { state: Checked::Failed, ms: 1, then: None, tries: Default::default() }, "cargo test");
+        check.detail = format!("exit 101\n{secret}\ntest result: FAILED. 2 passed; 1 failed; 0 ignored");
+        let id = check.id.clone();
+        r.core.edit(&r.id, |t| t.items = vec![Item::new(Kind::User, "go"), check]);
         let sent = r.read();
-        let ran = &sent["ran"];
-        assert_eq!((ran[0]["command"].as_str(), ran[0]["output"].as_str()), (Some("cargo test"), Some("[redacted: looks like a secret]\n1 passed")));
+        let row = &sent["items"][1]["check"];
+        assert_eq!((row["mark"].as_str(), row["title"].as_str(), row["act"].as_str()), (Some("warn"), Some("1 thing to fix"), Some("fix")));
+        assert_eq!(row["lines"][0]["output"], "[redacted: looks like a secret]\ntest result: FAILED. 2 passed; 1 failed; 0 ignored");
+        assert!(!sent.to_string().contains("ghp_"));
+        assert_eq!(r.post(&format!("check/{id}"), json!({"action": "cancel"})), 202);
+        assert_eq!(r.post("check/nothing", json!({"action": "fix"})), 409);
+        assert_eq!(r.post(&format!("check/{id}"), json!({"action": "other"})), 400);
     }
 
     #[test]
@@ -7780,13 +7775,13 @@ mod tests {
     }
 
     #[test]
-    fn a_chat_seen_again_keeps_its_messages_and_checks() {
+    fn a_chat_seen_again_keeps_its_messages() {
         let script = include_str!("remote/app.js");
         let show = page_part("function showThread(");
         let keep = show.lines().find(|line| line.contains("viewCache.set(")).unwrap();
         let page = r#"
             const viewCache = new Map(), view = "a", viewKey = (v) => v, rev = "r1";
-            const items = [{ id: "i" }], ran = [{ command: "cargo test" }];
+            const items = [{ id: "i" }];
             let shown = "x", activeThread = { id: "a" }, drawn = null;
             const showThread = (data) => (drawn = data);
             const data = { thread: activeThread, rev, items: null };
@@ -7794,10 +7789,10 @@ mod tests {
         let check = r#"
             redrawThread();
             const kept = viewCache.get("a");
-            kept.items === items && kept.ran === ran && kept.rev === "r1" && drawn.items === items && drawn.ran === ran
+            kept.items === items && kept.rev === "r1" && drawn.items === items
         "#;
         assert!(page_says(format!("{page}{keep}{}{check}", page_part("function redrawThread("))));
-        assert!(script.contains("  items = [];\n  ran = [];\n  built.clear();"));
+        assert!(script.contains("  items = [];\n  built.clear();"));
     }
 
     #[test]

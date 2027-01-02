@@ -1853,6 +1853,7 @@ impl App {
         let hide = self.tools_hidden && !self.details;
         let shown: Vec<&Item> = t.items.iter().filter(|i| {
             (self.details || i.kind != Kind::Thinking) && !(hide && i.kind == Kind::Tool && !i.failed(t.provider)) && docked != Some(i.id.as_str()) && !resume_notice(i)
+                && !crate::core::checks::own_line(i)
         }).collect();
         let anchor = flash.as_ref().filter(|(_, at)| now - at < FIND_FLASH).and_then(|(id, _)| shown.iter().position(|i| &i.id == id));
         let replies = last_replies(&t.items, t.busy());
@@ -1865,7 +1866,7 @@ impl App {
         let live = (t.status == Status::Running).then(|| t.items.iter().rev().find(|i| i.slow_secs().is_some()).map(|i| i.id.as_str())).flatten();
         let own_words = !t.walled && !t.fixing() && !crate::core::from_fork(&self.core.lock(), &t.id);
         let mut prompted: Option<&Item> = None;
-        for run in shown.chunk_by(|left, right| !starts_new(&right.id) && (matches!((&left.kind, &right.kind), (Kind::Tool, Kind::Tool) | (Kind::Check { .. }, Kind::Review { .. })) || (flat(left) && flat(right)))) {
+        for run in shown.chunk_by(|left, right| !starts_new(&right.id) && (matches!((&left.kind, &right.kind), (Kind::Tool, Kind::Tool)) || part_of_check(t, left, right) || (flat(left) && flat(right)))) {
             let item = run[0];
             checks::GoalSetup::observe(&mut goal, item);
             let first = index;
@@ -2266,9 +2267,8 @@ impl App {
                                 1
                             }
                             _ => {
-                                let taken = 1 + usize::from(rest.get(1).is_some_and(|i| matches!(i.kind, Kind::Review { .. })));
-                                self.check_card(ui, t, &rest[..taken]);
-                                taken
+                                self.check_card(ui, t, next);
+                                1 + usize::from(rest.get(1).is_some_and(|i| part_of_check(t, next, i)))
                             }
                         };
                         rest = &rest[taken..];
@@ -2358,7 +2358,6 @@ impl App {
             d.insert_temp(egui::Id::new((READING, &t.id)), reading);
         });
         self.changed_card(ui, t);
-        self.ran_card(ui, t);
         self.plan_offer_card(ui, t);
         self.working_row(ui, t);
         if let Some(id) = prompt {
@@ -3465,6 +3464,10 @@ fn reply_action(ui: &mut Ui, glyph: &str, color: Color32, label: &str) -> egui::
     let response = ui.add(button).on_hover_cursor(egui::CursorIcon::PointingHand);
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
     response.on_hover_text(label)
+}
+
+fn part_of_check(t: &Thread, left: &Item, right: &Item) -> bool {
+    matches!((&left.kind, &right.kind), (Kind::Check { .. }, Kind::Review { .. })) && crate::core::checks::review_of(&t.items, &left.id).is_some_and(|r| r.id == right.id)
 }
 
 fn flat(item: &Item) -> bool {

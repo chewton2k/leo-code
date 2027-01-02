@@ -228,6 +228,8 @@ pub enum Kind {
         state: Checked,
         ms: u64,
         then: Option<Provider>,
+        #[serde(default)]
+        tries: Tries,
     },
 }
 
@@ -237,6 +239,16 @@ pub enum Checked {
     Passed,
     Failed,
     Stopped,
+    Skipped,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Tries {
+    pub sent: u32,
+    pub tree: String,
+    pub stopped: String,
+    pub raised: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Hash, Serialize, Deserialize)]
@@ -455,7 +467,7 @@ pub struct Project {
     pub cleanup: String,
     #[serde(default)]
     pub scripts: Vec<String>,
-    #[serde(default, skip_serializing_if = "Checks::is_off")]
+    #[serde(default)]
     pub checks: Checks,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub muted: bool,
@@ -580,8 +592,8 @@ impl Project {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ReviewBy {
-    #[default]
     Off,
+    #[default]
     Auto,
     Claude,
     Codex,
@@ -604,16 +616,34 @@ impl ReviewBy {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(from = "SavedChecks")]
 pub struct Checks {
+    pub on: bool,
     pub command: String,
     pub review: ReviewBy,
+    pub fix: bool,
 }
 
-impl Checks {
-    pub fn is_off(&self) -> bool {
-        self.command.trim().is_empty() && self.review == ReviewBy::Off
+impl Default for Checks {
+    fn default() -> Self {
+        Self { on: true, command: String::new(), review: ReviewBy::Auto, fix: true }
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct SavedChecks {
+    on: Option<bool>,
+    command: String,
+    review: Option<ReviewBy>,
+    fix: Option<bool>,
+}
+
+impl From<SavedChecks> for Checks {
+    fn from(saved: SavedChecks) -> Self {
+        let review = saved.review.filter(|&by| saved.on.is_some() || by != ReviewBy::Off).unwrap_or_default();
+        Self { on: saved.on.unwrap_or(true), command: saved.command, review, fix: saved.fix.unwrap_or(true) }
     }
 }
 
@@ -819,8 +849,6 @@ pub struct Harness {
     /// A goal metric is running; the next turn waits for it.
     #[serde(skip)]
     pub measuring: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub once: Option<Checks>,
     #[serde(skip)]
     pub checking: Option<Checks>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

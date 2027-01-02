@@ -182,7 +182,7 @@ mod tests {
         let (mut app, project, [a, b]) = app(&dir);
         let ctx = stage();
         let say = |app: &App, kind: Kind, text: &str| app.core.edit(&a, |t| t.items.push(Item::new(kind, text)));
-        let check = |state| Kind::Check { state, ms: 5, then: None };
+        let check = |state| Kind::Check { state, ms: 5, then: None, tries: Default::default() };
         let line = |words: &[(String, f32)]| words.iter().find(|(word, _)| word == "New" || word.starts_with("New ·")).cloned();
         let visit = |app: &mut App, id: &str| {
             app.open_thread(project.clone(), id.to_string());

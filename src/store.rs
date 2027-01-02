@@ -247,7 +247,7 @@ fn feed(h: &mut DefaultHasher, i: &Item) {
         Kind::Approval { request, answer } => (request, answer).hash(h),
         Kind::Child { thread } => thread.hash(h),
         Kind::Review { by, state } | Kind::Opinion { by, state } => (by, state).hash(h),
-        Kind::Check { state, ms, then } => (state, ms, then).hash(h),
+        Kind::Check { state, ms, then, tries } => (state, ms, then, tries).hash(h),
         Kind::User | Kind::Assistant | Kind::Tool | Kind::Notice | Kind::Thinking => {}
     }
 }
@@ -267,7 +267,7 @@ fn marks(items: &[Item]) -> u64 {
         match &i.kind {
             Kind::Approval { answer, .. } => answer.hash(&mut h),
             Kind::Review { state, .. } | Kind::Opinion { state, .. } => state.hash(&mut h),
-            Kind::Check { state, ms, then } => (state, ms, then).hash(&mut h),
+            Kind::Check { state, ms, then, tries } => (state, ms, then, tries).hash(&mut h),
             Kind::Child { .. } | Kind::User | Kind::Assistant | Kind::Tool | Kind::Notice | Kind::Thinking => {}
         }
         (i.pictures.len(), i.dispatch.is_some(), i.peer.is_some()).hash(&mut h);
@@ -2307,7 +2307,7 @@ mod tests {
             |i| i[0].peer = Some(Peer { thread: "x".into(), art: String::new(), who: "Fox".into(), what: PeerNote::Said("hi".into()) }),
             |i| i[0].kind = Kind::Thinking,
             |i| i[1].kind = Kind::Opinion { by: Provider::Codex, state: Reviewed::Found(2) },
-            |i| i[2].kind = Kind::Check { state: Checked::Passed, ms: 9, then: Some(Provider::Claude) },
+            |i| i[2].kind = Kind::Check { state: Checked::Passed, ms: 9, then: Some(Provider::Claude), tries: Default::default() },
         ];
         let dir = TestDir::new();
         let store = open(&dir);
@@ -2320,7 +2320,7 @@ mod tests {
                 let mut items = vec![
                     Item::new(Kind::Assistant, "text"),
                     Item::new(Kind::Opinion { by: Provider::Codex, state: Reviewed::Running }, "opinion"),
-                    Item::new(Kind::Check { state: Checked::Running, ms: 0, then: None }, "check"),
+                    Item::new(Kind::Check { state: Checked::Running, ms: 0, then: None, tries: Default::default() }, "check"),
                 ];
                 store.save_items(&id, &items);
                 store.flush();

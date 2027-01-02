@@ -58,6 +58,10 @@ impl Core {
     }
 
     pub(super) fn send_turn(self: &Arc<Self>, provider: Provider, thread: &str, turn: u64, text: &str, images: &[String], compact: bool) -> Result<(), String> {
+        #[cfg(test)]
+        if self.replies.lock().unwrap().is_some() {
+            return Ok(());
+        }
         let dir = {
             let st = self.lock();
             st.thread(thread).map(|t| thread_dir(&st, t)).unwrap_or_default()

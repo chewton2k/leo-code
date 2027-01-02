@@ -1889,7 +1889,6 @@ impl App {
             self.pick_for(ui, &mut choice, Approve::Thread(&t.id));
             self.effort_note_ui(ui, draft_id().with(&t.id));
             self.keep_choice(t, &shown, &choice);
-            self.checks_chip(ui, t);
             if ui.available_width() >= 48.0 && let Some(cwd) = t.cwd.as_deref().filter(|c| c.contains("/.leo/worktrees/")) {
                 let branch = self.core.lock().branch_of(cwd);
                 ui.label(ico(icon::GIT_BRANCH).color(p().faint)).on_hover_text("This thread works in its own git worktree");

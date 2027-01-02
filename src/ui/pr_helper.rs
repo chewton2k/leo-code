@@ -12,7 +12,7 @@ pub(super) use blockers::{PullAct, spin};
 use views::{IssueView, Sub, branch_thread, check_mark, fix_retry, merge_fix_warning};
 
 pub(super) mod answer;
-mod blockers;
+pub(super) mod blockers;
 mod views;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

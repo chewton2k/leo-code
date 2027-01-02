@@ -192,6 +192,7 @@ fn checked(state: Checked) -> (&'static str, Color32) {
         Checked::Passed => ("passed", p().good),
         Checked::Failed => ("failed", p().bad),
         Checked::Stopped => ("stopped", p().muted),
+        Checked::Skipped => ("not tested", p().muted),
     }
 }
 

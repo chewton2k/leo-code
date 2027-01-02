@@ -31,7 +31,8 @@ Native desktop app (Rust, eframe/egui 0.35, wgpu) that runs and orchestrates Cla
 | `src/core/review.rs` | the read-only second review by the other provider: how it is run, and its findings |
 | `src/core/review_guide.txt` | what every reviewer checks and how it rates a finding; thread and pull request reviews share it |
 | `src/core/opinion.rs` | the plan card: when it shows, and the other provider checking a plan before building |
-| `src/core/checks.rs` | the project's check command after a turn and the review that follows it |
+| `src/core/checks.rs` | the one check after a turn that changed code: reading the tests the agent ran (or running the person's command), the other provider's review, sending problems back while each round leaves fewer review points, and the single row that shows it all |
+| `src/core/tally.rs` | how many tests passed and failed, read from a test run's output |
 | `src/core/plan.rs` | each day's share of a provider's weekly plan, estimated per thread |
 | `src/core/suggest.rs` | a likely next message after a reply: when one may be shown, asking for it, and what text is refused |
 | `src/core/folders.rs` | folders inside a project, which are only a label on its threads: making, renaming, ordering, filing and undo |
@@ -89,6 +90,7 @@ Native desktop app (Rust, eframe/egui 0.35, wgpu) that runs and orchestrates Cla
 | `src/ui/history.rs` | settled and archived threads, searchable |
 | `src/ui/avatar.rs` | a project's own icon from its folder, a lettered tile, or a stack of blocks for a project that holds several repos |
 | `src/ui/thread.rs` | header, transcript, approvals, child cards |
+| `src/ui/checks.rs` | the check's row in a chat and what it opens to, goal rounds, and the files changed card |
 | `src/ui/visit.rs` | where a thread opens, and the line above what came while you were away |
 | `src/ui/composer.rs` | composer |
 | `src/ui/drafts.rs` | message drafts kept after quitting, and the question before a secret key is sent |
@@ -114,9 +116,9 @@ Native desktop app (Rust, eframe/egui 0.35, wgpu) that runs and orchestrates Cla
 | `src/ui/usage.rs` | CPU, memory and disk gauges and their graph over time |
 | `src/ui/overview.rs` | what the Overview card shows and its menu, the branch selector, the thread's pull requests, local servers and other optional rows |
 | `src/ui/sections.rs` | the Overview card's sections and dragging them into a new order |
-| `src/ui/task.rs` | the Overview card's steps for the task in hand: build, check, review, fix, merge |
+| `src/ui/task.rs` | the Overview card's steps for the task in hand: build, check, fix, merge |
 | `src/ui/repos.rs` | a project that holds several repos: the picked repo behind the Git views, its rows and picker, pull requests from all of them |
-| `src/ui/setup.rs` | a project's setup check: agent instructions, check command, review, Git remote |
+| `src/ui/setup.rs` | a project's setup check: agent instructions, whether work is checked, Git remote |
 | `src/ui/lines.rs` | which lines an open diff draws: spacing changes hidden, more lines opened around a change; never what Git stages or discards |
 | `src/ui/diff.rs` | diffs in the side panel: unified and split rows, line comments, hunk stage/unstage/discard and undo |
 | `src/ui/review.rs` | a thread's review page: verdict, diffs with comments, fix, ask and dismiss |
