@@ -18,4 +18,4 @@ Leo configures shell hooks for Claude, Codex and Copilot. Claude workers use RTK
 
 ## Short replies
 
-Agents of every provider are asked to answer tersely. On by default; turn it off in Settings > General.
+Agents of every provider are asked to answer tersely. On by default; turn it off in Settings > Threads.

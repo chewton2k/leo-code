@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
-const CACHE_VERSION: u32 = 3;
+const CACHE_VERSION: u32 = 4;
 const SAVE_EVERY: Duration = Duration::from_secs(10);
 const SQLITE_BIN: &str = "/usr/bin/sqlite3";
 const SQLITE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -145,10 +145,18 @@ const OPUS_4_LATER: Price = Price { input: 5.0, cache_read: 0.5, cache_write_5m:
 const SONNET_4: Price = Price { input: 3.0, cache_read: 0.3, cache_write_5m: 3.75, cache_write_1h: 6.0, output: 15.0 };
 const FABLE_51: Price = Price { input: 10.0, cache_read: 0.25, cache_write_5m: 12.5, cache_write_1h: 20.0, output: 50.0 };
 const GEMINI_38_FLASH_2027: i64 = 1_798_761_600;
+const GEMINI_4_CACHE_WRITES: i64 = 1_799_712_000;
 const CODEX_ULTRAFAST_PROMO_END: i64 = 1_803_888_000;
 
 const PRICES: &[(&str, Price)] = &[
     ("gemini-3.5-flash", Price { input: 1.5, cache_read: 0.15, cache_write_5m: 1.5, cache_write_1h: 1.5, output: 9.0 }),
+    ("gemini-4-carbon", Price { input: 4.0, cache_read: 0.2, cache_write_5m: 4.0, cache_write_1h: 4.0, output: 20.0 }),
+    ("gemini-4-neon", Price { input: 3.0, cache_read: 0.15, cache_write_5m: 3.0, cache_write_1h: 3.0, output: 15.0 }),
+    ("gemini-4-hydrogen", Price { input: 1.5, cache_read: 0.075, cache_write_5m: 1.5, cache_write_1h: 1.5, output: 7.5 }),
+    ("gemini-helium", Price { input: 1.5, cache_read: 0.075, cache_write_5m: 1.5, cache_write_1h: 1.5, output: 7.5 }),
+    ("gemini-3.6-flash", Price { input: 1.5, cache_read: 0.15, cache_write_5m: 1.5, cache_write_1h: 1.5, output: 7.5 }),
+    ("gemini-3.1-pro-preview", Price { input: 2.0, cache_read: 0.2, cache_write_5m: 2.0, cache_write_1h: 2.0, output: 12.0 }),
+    ("gemini-3.1-flash-lite", Price { input: 0.25, cache_read: 0.025, cache_write_5m: 0.25, cache_write_1h: 0.25, output: 1.5 }),
     ("gemini-3.8-flash", Price { input: 1.5, cache_read: 0.15, cache_write_5m: 1.5, cache_write_1h: 1.5, output: 7.5 }),
     ("claude-fable-5-1", FABLE_51),
     ("claude-mythos-5-1", FABLE_51),
@@ -194,7 +202,15 @@ fn price_model(model: &str) -> &str {
             return base;
         }
     }
+    let model = if model.starts_with("gemini-") {
+        let family = crate::agy::family(model);
+        family.strip_suffix("-tiered").unwrap_or(family)
+    } else {
+        model
+    };
     match model {
+        "gemini-4-helium" => "gemini-helium",
+        "gemini-carbon" => "gemini-4-carbon",
         "gemini-3.5-flash-lite-preview" => "gemini-3.5-flash-lite",
         "gemini-3.5-flash-001" => "gemini-3.5-flash",
         _ => model,
@@ -210,6 +226,7 @@ impl Row {
             model = &normalized;
         }
         let (_, base) = PRICES.iter().find(|(name, _)| *name == model)?;
+        let written = if self.at >= GEMINI_4_CACHE_WRITES && matches!(model, "gemini-4-carbon" | "gemini-4-neon" | "gemini-4-hydrogen" | "gemini-helium") { 1.25 } else { 1.0 };
         let mut prompt = 1.0;
         let mut output = 1.0;
         let multiplier = match self.provider {
@@ -249,14 +266,19 @@ impl Row {
                     _ => return None,
                 }
             }
-            Provider::Agy if model == "gemini-3.8-flash" && self.at < GEMINI_38_FLASH_2027 => 0.5,
+            Provider::Agy if matches!(model, "gemini-3.8-flash" | "gemini-3.6-flash") && self.at < GEMINI_38_FLASH_2027 => 0.5,
+            Provider::Agy if model == "gemini-3.1-pro-preview" && self.tokens.prompt() > 200_000 => {
+                prompt = 2.0;
+                output = 1.5;
+                1.0
+            }
             Provider::Agy | Provider::Copilot => 1.0,
         };
         Some(Price {
             input: base.input * prompt * multiplier,
             cache_read: base.cache_read * prompt * multiplier,
-            cache_write_5m: base.cache_write_5m * prompt * multiplier,
-            cache_write_1h: base.cache_write_1h * prompt * multiplier,
+            cache_write_5m: base.cache_write_5m * prompt * multiplier * written,
+            cache_write_1h: base.cache_write_1h * prompt * multiplier * written,
             output: base.output * output * multiplier,
         })
     }
@@ -501,7 +523,10 @@ pub fn scan(home: &Path, homes: &Homes, store: &Store, since_unix: i64) -> io::R
             Ok(CachedData::Rows(rows))
         });
         if let Some(CachedData::Rows(parsed)) = data {
-            rows.extend(parsed.iter().filter(|row| counted.insert((row.session.clone(), row.at, row.model.clone()))).cloned());
+            let reply = |row: &Row| (row.session.clone(), row.at, row.model.clone());
+            let fresh: Vec<_> = parsed.iter().filter(|row| !counted.contains(&reply(row))).cloned().collect();
+            counted.extend(fresh.iter().map(reply));
+            rows.extend(fresh);
         }
     }
 
@@ -1220,7 +1245,7 @@ fn parse_agy_file(path: &Path, fallback_ts: i64, immutable: bool) -> Option<Vec<
     let uri = sqlite_ro_uri(path, immutable);
     let (step_ts, first_ts) = query_step_timestamps(&uri)?;
     let session = path.file_stem().and_then(|s| s.to_str()).unwrap_or_default().to_string();
-    let mut agg: HashMap<(i64, String), Tokens> = HashMap::new();
+    let mut rows = Vec::new();
 
     sqlite_rows(&uri, "SELECT idx, hex(data) FROM gen_metadata ORDER BY idx", |line| {
         let Some((idx_s, hex)) = line.trim_end().split_once('|') else { return };
@@ -1230,22 +1255,10 @@ fn parse_agy_file(path: &Path, fallback_ts: i64, immutable: bool) -> Option<Vec<
         if tokens.is_empty() {
             return;
         }
-        let ts = step_ts.get(&idx).copied().or(first_ts).unwrap_or(fallback_ts);
-        *agg.entry((ts, model)).or_default() += tokens;
+        let at = step_ts.get(&idx).copied().or(first_ts).unwrap_or(fallback_ts);
+        rows.push(Row { provider: Provider::Agy, session: session.clone(), at, model, tokens, pricing: Pricing::default() });
     })?;
-
-    let mut rows: Vec<Row> = agg
-        .into_iter()
-        .map(|((at, model), tokens)| Row {
-            provider: Provider::Agy,
-            session: session.clone(),
-            at,
-            model,
-            tokens,
-            pricing: Pricing::default(),
-        })
-        .collect();
-    rows.sort_by(|a, b| a.at.cmp(&b.at).then_with(|| a.model.cmp(&b.model)));
+    rows.sort_by_key(|row| row.at);
     Some(rows)
 }
 
@@ -1453,6 +1466,53 @@ mod tests {
         let prices: Vec<_> = rows.iter().map(|row| row.cost().unwrap().total()).collect();
         assert!((prices[0] - 0.262).abs() < 1e-9, "{prices:?}");
         assert!((prices[1] - 0.424008).abs() < 1e-9, "{prices:?}");
+    }
+
+    #[test]
+    fn antigravity_model_names_find_their_published_price() {
+        let tokens = Tokens { input: 1_000_000, cache_read: 1_000_000, cache_write: 1_000_000, output: 1_000_000, ..Default::default() };
+        for name in ["gemini-4-helium", "gemini-helium-tiered-xhigh", "gemini-helium-low", "gemini-4-hydrogen-tiered-high", "gemini-4-hydrogen-medium", "gemini-4-hydrogen"] {
+            let price = cost(name, &tokens).unwrap_or_else(|| panic!("{name} has no price"));
+            assert_eq!((price.input, price.cache_read, price.output), (1.5, 0.075, 7.5), "{name}");
+        }
+        assert!(cost("gemini-4-unknown-high", &tokens).is_none());
+        let mut row = price_fixture("gemini-4-hydrogen-high", &tokens);
+        row.at = GEMINI_4_CACHE_WRITES - 1;
+        assert_eq!(row.cost().unwrap().cache_write, 1.5);
+        row.at = GEMINI_4_CACHE_WRITES;
+        assert_eq!(row.cost().unwrap().cache_write, 1.875);
+        let price = cost("gemini-3.1-pro-preview", &tokens).unwrap();
+        assert_eq!((price.input, price.cache_read, price.output), (4.0, 0.4, 18.0));
+    }
+
+    #[test]
+    fn every_antigravity_model_leo_offers_has_a_price() {
+        let tokens = Tokens { input: 1_000, output: 1_000, ..Default::default() };
+        for (model, _) in crate::state::AGY_MODELS {
+            for level in ["", "-none", "-low", "-medium", "-high", "-xhigh", "-max"] {
+                assert!(cost(&format!("{model}{level}"), &tokens).is_some(), "{model}{level}");
+            }
+        }
+        let input = |tokens: u64| cost("gemini-3.1-pro-preview", &Tokens { input: tokens, ..Default::default() }).unwrap().input;
+        assert!((input(200_000) - 0.4).abs() < 1e-9);
+        assert!((input(200_001) - 0.800_004).abs() < 1e-9);
+    }
+
+    #[test]
+    fn two_antigravity_replies_at_the_same_second_are_priced_apart() {
+        let tmp = TempDir::new();
+        let (mut usage, mut outer, mut root) = (Vec::new(), Vec::new(), Vec::new());
+        pb_varint(2, 150_000, &mut usage);
+        pb_bytes(4, &usage, &mut outer);
+        pb_bytes(19, b"gemini-3.1-pro-preview", &mut outer);
+        pb_bytes(1, &outer, &mut root);
+        let blob = to_hex(&root);
+        let db = tmp.0.join("conv.db");
+        build_sqlite_fixture(&db, &format!("CREATE TABLE gen_metadata(idx INTEGER, data BLOB); CREATE TABLE steps(idx INTEGER, metadata BLOB); INSERT INTO gen_metadata VALUES(0, X'{blob}'), (1, X'{blob}');"));
+        let rows = parse_agy_file(&db, GEMINI_38_FLASH_2027, false).unwrap();
+        assert_eq!(rows.len(), 2);
+        let input: f64 = rows.iter().map(|row| row.cost().unwrap().input).sum();
+        assert!((input - 0.6).abs() < 1e-9);
     }
 
     #[test]
@@ -1732,7 +1792,7 @@ mod tests {
         assert_eq!(FileStamp::from_meta(&fs::metadata(&db_path).unwrap()), original);
         let after = scan_fixture(home, &store, since);
         assert_eq!(before[0].tokens.total(), 630);
-        assert_eq!(after[0].tokens.total(), 1260);
+        assert_eq!(after.iter().map(|row| row.tokens.total()).collect::<Vec<_>>(), [630, 630]);
     }
 
     #[test]

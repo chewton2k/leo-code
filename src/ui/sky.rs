@@ -22,7 +22,7 @@ const STEP: usize = 32;
 const BAYER: [u8; 16] = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5];
 
 pub(crate) fn scene(saved: &str) -> &'static str {
-    SCENES.iter().find(|(id, _)| *id == saved).unwrap_or(&SCENES[0]).0
+    SCENES.iter().find(|(id, _)| *id == saved).map_or("none", |(id, _)| id)
 }
 
 pub(crate) fn strength(saved: &str) -> &'static str {
@@ -751,7 +751,7 @@ mod tests {
             }
         }
         assert!(render("none", [320, 256]).pixels.iter().all(|c| c.a() == 0));
-        assert_eq!([scene("none"), scene("bamboo"), scene("temple"), scene("aurora"), scene("galaxy")], ["none", "bamboo", "constellation", "constellation", "galaxy"]);
+        assert_eq!([scene("none"), scene("bamboo"), scene("temple"), scene("aurora"), scene("galaxy")], ["none", "bamboo", "none", "none", "galaxy"]);
         assert_eq!([strength("subtle"), strength("normal"), strength("bright"), strength("loud")], ["subtle", "normal", "bright", "normal"]);
         let base = render("constellation", [160, 128]);
         let sum = |img: &ColorImage| img.pixels.iter().map(|c| u64::from(c.a())).sum::<u64>();

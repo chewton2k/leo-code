@@ -719,7 +719,11 @@ impl App {
         }
         let count = rows.len();
         let (mut down, mut up, mut enter, mut leave) = (false, false, false, false);
+        let menu = egui::Popup::is_any_open(ctx);
         ctx.input_mut(|i| {
+            if menu {
+                return;
+            }
             enter = i.consume_key(egui::Modifiers::NONE, Key::Enter);
             down = i.consume_key(egui::Modifiers::NONE, Key::ArrowDown);
             up = i.consume_key(egui::Modifiers::NONE, Key::ArrowUp);
@@ -745,11 +749,11 @@ impl App {
             Frame::new().inner_margin(Margin::symmetric(16, 10)).show(ui, |ui| {
                 let edit = ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 34.0), Layout::right_to_left(Align::Center), |ui| {
                     leave |= toggle_button(ui, icon::X, "Close issue picker", "", false).clicked();
-                    if wide && choice(ui, &mut issues.only, &tabs) {
+                    if wide && choice(ui, "Show", &mut issues.only, &tabs) {
                         issues.sel = 0;
                     }
-                    ui.add(text_field(egui::TextEdit::singleline(&mut issues.query)).id(egui::Id::new(FIELD))
-                        .hint_text("Search or paste a link").desired_width(f32::INFINITY))
+                    ui.add(text_field(egui::TextEdit::singleline(&mut issues.query).id(egui::Id::new(FIELD))
+                        .hint_text("Search or paste a link").desired_width(f32::INFINITY)))
                 }).inner;
                 if ui.memory(|m| m.focused().is_none()) {
                     edit.request_focus();
@@ -993,7 +997,7 @@ impl App {
             self.open_tickets();
             return;
         }
-        if !leave && !modal.backdrop_response.clicked() {
+        if !leave && (menu || !modal.backdrop_response.clicked()) {
             self.issues = Some(issues);
         }
     }

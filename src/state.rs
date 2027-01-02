@@ -1784,6 +1784,8 @@ pub struct Settings {
     pub tools_hidden: bool,
     pub open_at_last: bool,
     pub code_size: String,
+    pub interface_font: String,
+    pub code_font: String,
     pub sidebar_usage: bool,
     pub clock_24h: bool,
     pub details_card: bool,
@@ -1953,14 +1955,16 @@ impl Default for Settings {
             rules: vec![],
             model_options: Default::default(),
             theme: "system".into(),
-            background: "constellation".into(),
+            background: "none".into(),
             background_strength: "normal".into(),
             accent: "default".into(),
             compact_sidebar: false,
             tools_open: false,
             tools_hidden: false,
             open_at_last: false,
-            code_size: "medium".into(),
+            code_size: "13".into(),
+            interface_font: "sf".into(),
+            code_font: "sf-mono".into(),
             sidebar_usage: true,
             clock_24h: false,
             details_card: true,
@@ -2018,7 +2022,7 @@ impl Default for Settings {
             auto_switch: false,
             overload_backup: false,
             auto_skip: vec![],
-            auto_move: AutoMove::Early,
+            auto_move: AutoMove::AtLimit,
             lead_cache_1h: true,
             agent_context: true,
             computer_use: false,
@@ -2058,6 +2062,15 @@ pub fn context_window(provider: Provider, model: &str) -> u64 {
 }
 
 impl Settings {
+    pub fn onto(self, before: &Settings, now: Settings) -> Settings {
+        use serde_json::Value::Object;
+        let read = |settings: &Settings| serde_json::to_value(settings).unwrap_or_default();
+        let (Object(before), Object(after), Object(mut merged)) = (read(before), read(&self), read(&now)) else { return self };
+        merged.retain(|key, _| after.contains_key(key) || !before.contains_key(key));
+        merged.extend(after.into_iter().filter(|(key, value)| before.get(key) != Some(value)));
+        serde_json::from_value(Object(merged)).unwrap_or(self)
+    }
+
     pub fn normalized_order(&self) -> Vec<Provider> {
         let mut out = Vec::with_capacity(Provider::ALL.len());
         for &p in &self.provider_order {
@@ -2778,6 +2791,14 @@ pub fn truncate(s: &str, max: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_settings_page_changes_only_what_it_touched() {
+        let before = Settings::default();
+        let phone = Settings { autonomous: !before.autonomous, ..before.clone() };
+        let page = Settings { settle_days: 7, ..before.clone() };
+        assert_eq!(page.onto(&before, phone.clone()), Settings { settle_days: 7, ..phone });
+    }
+
     #[test]
     fn only_a_github_issue_is_closed_by_its_pull_request() {
         let core = crate::core::tests::TestDir::new().core();

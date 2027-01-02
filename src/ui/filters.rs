@@ -12,6 +12,7 @@ pub(super) enum Piece {
     Icon(&'static str, Color32),
     Words(String),
     Project(Box<Project>),
+    Agent(Provider),
     Faces(Vec<(String, Option<String>)>),
     Chip(String, Color32),
     Tag(String, Color32),
@@ -40,6 +41,7 @@ impl Piece {
             Piece::Icon(..) => None,
             Piece::Words(words) | Piece::Chip(words, _) | Piece::Tag(words, _) => Some(words.clone()),
             Piece::Project(project) => Some(project.name.clone()),
+            Piece::Agent(provider) => Some(provider.label().to_owned()),
             Piece::Faces(faces) => Some(faces.iter().map(|(login, _)| login.as_str()).collect::<Vec<_>>().join(", ")),
         }
     }
@@ -48,7 +50,7 @@ impl Piece {
         match self {
             Piece::Icon(..) | Piece::Tag(..) => ICON,
             Piece::Words(words) => laid(ui, words, medium(13.0), p().text, 150.0).size().x,
-            Piece::Project(_) => 16.0,
+            Piece::Project(_) | Piece::Agent(_) => 16.0,
             Piece::Faces(faces) => 16.0 + 11.0 * faces.len().saturating_sub(1) as f32,
             Piece::Chip(name, ink) => laid(ui, name, medium(11.5), *ink, 150.0).size().x + 16.0,
         }
@@ -66,6 +68,7 @@ impl Piece {
             Piece::Project(project) => {
                 app.project_badge(&mut ui.new_child(egui::UiBuilder::new().max_rect(square(left))), project, 16.0, Sense::hover());
             }
+            Piece::Agent(provider) => provider_logo(*provider, 16.0).paint_at(ui, square(left)),
             Piece::Faces(faces) => {
                 for (at, (login, face)) in faces.iter().enumerate().rev() {
                     let rect = square(left + 11.0 * at as f32);

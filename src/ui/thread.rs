@@ -230,7 +230,7 @@ impl Find {
             ui.horizontal_wrapped(|ui| {
                 ui.label(ico(icon::MAGNIFYING_GLASS).color(p().muted));
                 let width = (ui.available_width() - 160.0).clamp(40.0, 220.0);
-                let edit = ui.add(text_field(egui::TextEdit::singleline(&mut self.query)).id(egui::Id::new(edit_id)).hint_text("Find in thread").desired_width(width));
+                let edit = ui.add(text_field(egui::TextEdit::singleline(&mut self.query).id(egui::Id::new(edit_id)).hint_text("Find in thread").desired_width(width)));
                 if !self.focused {
                     edit.request_focus();
                     self.focused = true;
@@ -1343,8 +1343,8 @@ impl App {
                                     "failures" => 2usize,
                                     _ => 0usize,
                                 };
-                                let opts = [(0usize, "patterns"), (1usize, "decisions"), (2usize, "failures")];
-                                if choice(ui, &mut ns, &opts) {
+                                let opts = [(0usize, "Patterns"), (1usize, "Decisions"), (2usize, "Failures")];
+                                if choice(ui, "Group", &mut ns, &opts) {
                                     offer.namespace = crate::memory::RULE_NAMESPACES[ns].to_string();
                                 }
                             });
@@ -1818,7 +1818,7 @@ impl App {
         ui.style_mut().interaction.selectable_labels = true;
         read_regular(ui);
         ui.spacing_mut().item_spacing.y = TRANSCRIPT_SPACING;
-        let cache_id = ui.make_persistent_id(("row-heights", &t.id, self.details, self.tools_open, self.tools_hidden, code_size(13.0).to_bits()));
+        let cache_id = ui.make_persistent_id(("row-heights", &t.id, self.details, self.tools_open, self.tools_hidden, code_size(13.0).to_bits(), crate::theme::reading_key()));
         let mut rows: RowHeights = ui.data_mut(|d| d.remove_temp(cache_id)).unwrap_or_default();
         let width = ui.available_width().round() as u32;
         if rows.width != width {

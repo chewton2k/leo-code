@@ -198,7 +198,7 @@ pub(super) struct RemoteUi {
     parsed_listings: HashMap<String, (u64, Arc<ParsedListing>)>,
     parsed_transcript: Option<(String, String, u64, Arc<RemoteTranscript>)>,
     heights: HashMap<String, f32>,
-    heights_for: (u32, bool, bool, bool, u32),
+    heights_for: (u32, bool, bool, bool, u32, (u8, u8, u32)),
     jump: Option<(String, u8)>,
     md: egui_commonmark::CommonMarkCache,
     expanded: HashSet<String>,
@@ -2454,11 +2454,11 @@ impl App {
                 let secret = !sending && !decided
                     && self.desk.secret_row(ui, &owner, ui_key.with(("typed", step)), typed, &mut HashMap::new(), self.escape_text_edit);
                 let field = ui.add(
-                    text_field(egui::TextEdit::singleline(typed))
+                    text_field(egui::TextEdit::singleline(typed)
                         .id(ui_key.with(("typed", step)))
                         .hint_text("Or type your own answer")
                         .interactive(!sending && !decided)
-                        .desired_width(f32::INFINITY),
+                        .desired_width(f32::INFINITY)),
                 );
                 if field.changed() && !q.multi && !typed.is_empty() {
                     picked.clear();
@@ -2687,7 +2687,7 @@ impl App {
             .filter(|i| (self.details || i.item.kind != Kind::Thinking) && !thread::resume_notice(&i.item)).collect();
         let view = ui.clip_rect();
         let margin = view.height() * 0.5;
-        let heights_for = (ui.available_width().round() as u32, self.details, self.tools_open, self.tools_hidden, crate::theme::code_size(13.0).to_bits());
+        let heights_for = (ui.available_width().round() as u32, self.details, self.tools_open, self.tools_hidden, crate::theme::code_size(13.0).to_bits(), crate::theme::reading_key());
         if self.remote_ui.heights_for != heights_for {
             self.remote_ui.heights.clear();
             self.remote_ui.heights_for = heights_for;

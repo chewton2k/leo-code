@@ -114,9 +114,15 @@ impl PickTime {
                 ui.set_width(290.0);
                 ui.spacing_mut().item_spacing.y = 12.0;
                 let names = [0, 1, 2].map(|ahead| day_name(now, ahead));
-                full_choice(ui, &mut self.day, &[(0, names[0].as_str()), (1, names[1].as_str()), (2, names[2].as_str())]);
+                ui.vertical(|ui| {
+                    egui::containers::menu::menu_style(ui.style_mut());
+                    menu_rows(ui);
+                    for (ahead, name) in (0..).zip(&names) {
+                        menu_pick(ui, &mut self.day, ahead, name);
+                    }
+                });
                 ui.horizontal(|ui| {
-                    let field = text_field(egui::TextEdit::singleline(&mut self.time)).id(id.with("time")).char_limit(8).desired_width(96.0);
+                    let field = text_field(egui::TextEdit::singleline(&mut self.time).id(id.with("time")).char_limit(8).desired_width(96.0));
                     let field = ui.add(field).on_hover_text("Time");
                     if fresh {
                         field.request_focus();

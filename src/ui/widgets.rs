@@ -447,7 +447,9 @@ pub(super) fn drop_button<'a>(ui: &mut Ui, name: &str, parts: impl egui::IntoAto
 
 pub(super) fn outlined<'a>(ui: &mut Ui, name: &str, parts: impl egui::IntoAtoms<'a>) -> egui::Response {
     let parts = parts.into_atoms();
+    let grows = parts.iter().any(|part| part.grow);
     let said = parts.text().map(|text| text.chars().filter(|c| !matches!(c, '\u{e000}'..='\u{f8ff}')).collect::<String>().trim().to_string()).filter(|said| !said.is_empty() && said != name);
+    let width = if grows { ui.spacing().interact_size.x } else { 30.0 };
     let response = ui.scope(|ui| {
         let style = ui.style_mut();
         style.spacing.button_padding = egui::vec2(9.0, 4.0);
@@ -456,7 +458,7 @@ pub(super) fn outlined<'a>(ui: &mut Ui, name: &str, parts: impl egui::IntoAtoms<
         for state in [&mut widgets.inactive, &mut widgets.hovered, &mut widgets.active, &mut widgets.open] {
             state.bg_stroke = Stroke::new(1.0, p().edge());
         }
-        ui.add(egui::Button::new(parts).gap(7.0).truncate().corner_radius(8).min_size(egui::vec2(30.0, 30.0)))
+        ui.add(egui::Button::new(parts).gap(7.0).truncate().corner_radius(8).min_size(egui::vec2(width, 30.0)))
     });
     let response = response.inner;
     response.widget_info(|| {
@@ -939,40 +941,66 @@ pub(super) fn switch(ui: &mut Ui, label: &str, on: &mut bool) -> bool {
     resp.clicked()
 }
 
-/// A segmented control as wide as its labels, with a pill that slides to the chosen option; true when the value changed.
-pub(super) fn choice<T: PartialEq + Clone>(ui: &mut Ui, value: &mut T, options: &[(T, &str)]) -> bool {
-    segmented(ui, value, options, None)
+pub(super) fn choice<T: PartialEq + Clone>(ui: &mut Ui, name: &str, value: &mut T, options: &[(T, &str)]) -> bool {
+    choice_of(ui, name, value, options, |_| None)
+}
+
+pub(super) fn choice_of<T: PartialEq + Clone>(ui: &mut Ui, name: &str, value: &mut T, options: &[(T, &str)], lead: impl Fn(&T) -> Option<egui::Atom<'static>>) -> bool {
+    let chosen = options.iter().find(|(v, _)| v == value).map_or("Choose", |(_, label)| *label);
+    let widest = options.iter().map(|(_, label)| ui.painter().layout_no_wrap(label.to_string(), egui::FontId::proportional(13.0), p().text).size().x).fold(0.0, f32::max);
+    let led = options.iter().any(|(v, _)| lead(v).is_some());
+    let width = (widest + if led { 62.0 } else { 40.0 }).clamp(112.0, 240.0).min(ui.available_width().max(64.0));
+    let mut parts = egui::Atoms::default();
+    if let Some(lead) = lead(value) {
+        parts.push_right(lead);
+    }
+    parts.push_right(egui::AtomExt::atom_shrink(RichText::new(chosen).size(13.0).color(p().text), true));
+    parts.push_right(egui::Atom::grow());
+    let mut changed = false;
+    ui.scope(|ui| {
+        ui.spacing_mut().interact_size.x = width;
+        drop_list(ui, name, parts, |ui| {
+            for (v, label) in options {
+                let on = v == value;
+                if menu_choice(ui, lead(v), label, "", on).clicked() && !on {
+                    *value = v.clone();
+                    changed = true;
+                }
+            }
+        });
+    });
+    changed
 }
 
 pub(super) fn segmented<T: PartialEq + Clone>(ui: &mut Ui, value: &mut T, options: &[(T, &str)], tooltip: Option<&str>) -> bool {
-    segments(ui, value, options, &[], tooltip, false, None)
+    segments(ui, value, options, &[], tooltip, None)
 }
 
 pub(super) fn icon_segmented<T: PartialEq + Clone>(ui: &mut Ui, value: &mut T, options: &[(T, &str)], names: &[&str]) -> bool {
-    segments(ui, value, options, names, None, false, None)
+    segments(ui, value, options, names, None, None)
+}
+
+pub(super) fn tabs<T: PartialEq + Clone>(ui: &mut Ui, value: &mut T, options: &[(T, &str)]) -> bool {
+    segments(ui, value, options, &[], None, None)
 }
 
 pub(super) fn segmented_without<T: PartialEq + Clone>(ui: &mut Ui, value: &mut T, options: &[(T, &str)], tooltip: &str, off: Option<(T, &str)>) -> bool {
-    segments(ui, value, options, &[], Some(tooltip), false, off)
+    segments(ui, value, options, &[], Some(tooltip), off)
 }
 
-pub(super) fn full_choice<T: PartialEq + Clone>(ui: &mut Ui, value: &mut T, options: &[(T, &str)]) -> bool {
-    segments(ui, value, options, &[], None, true, None)
-}
-
-fn segments<T: PartialEq + Clone>(ui: &mut Ui, value: &mut T, options: &[(T, &str)], names: &[&str], tooltip: Option<&str>, full: bool, off: Option<(T, &str)>) -> bool {
+fn segments<T: PartialEq + Clone>(ui: &mut Ui, value: &mut T, options: &[(T, &str)], names: &[&str], tooltip: Option<&str>, off: Option<(T, &str)>) -> bool {
     if options.is_empty() {
         return false;
     }
     let why_off = |v: &T| off.as_ref().filter(|(o, _)| o == v).map(|(_, why)| *why);
     let compact = tooltip.is_some() || !names.is_empty();
-    let height = if compact { ui.spacing().interact_size.y } else if full { 38.0 } else { 32.0 };
+    let height = if compact { ui.spacing().interact_size.y } else { 32.0 };
     let padding = if !names.is_empty() { 20.0 } else if compact { 16.0 } else { 24.0 };
     let mut widths: Vec<f32> = options.iter().map(|(_, l)| ui.painter().layout_no_wrap(l.to_string(), medium(13.0), p().muted).size().x + padding).collect();
     let mut total = widths.iter().sum::<f32>() + 6.0;
     let mut columns = options.len();
     let available = if ui.layout().main_wrap() { ui.max_rect().width() } else { ui.available_width() };
-    if full || !compact && total > available {
+    if !compact && total > available {
         let widest = widths.iter().copied().fold(1.0, f32::max);
         let fit = (((available - 6.0) / widest) as usize).clamp(1, options.len());
         columns = options.len().div_ceil(options.len().div_ceil(fit));
@@ -1064,7 +1092,7 @@ pub(super) fn glide(ui: &Ui, id: egui::Id, sel: usize, to: egui::Rect) -> egui::
 }
 
 pub(super) fn settings_label(ui: &mut Ui, title: &str) {
-    ui.label(RichText::new(title).font(medium(12.0)).color(p().muted));
+    found(ui, title, |ui| ui.label(RichText::new(title).font(medium(12.0)).color(p().muted)));
 }
 
 pub(super) fn section(ui: &mut Ui, title: &str, rows: impl FnOnce(&mut Ui)) {
@@ -1085,8 +1113,34 @@ pub(super) fn settings_rows(ui: &mut Ui, rows: impl FnOnce(&mut Ui)) {
 }
 
 /// One settings row: label (and an optional quiet line under it) left, controls right.
-pub(super) fn text_field(edit: egui::TextEdit<'_>) -> egui::TextEdit<'_> {
-    edit.margin(egui::Margin::symmetric(12, 8)).background_color(p().tint)
+pub(super) fn text_field(edit: egui::TextEdit<'_>) -> Outlined<'_> {
+    Outlined(edit.margin(egui::Margin::symmetric(12, 8)))
+}
+
+pub(super) struct Outlined<'t>(pub(super) egui::TextEdit<'t>);
+
+impl egui::Widget for Outlined<'_> {
+    fn ui(self, ui: &mut Ui) -> egui::Response {
+        let style = ui.style().clone();
+        let widgets = &mut ui.visuals_mut().widgets;
+        for state in [&mut widgets.noninteractive, &mut widgets.inactive, &mut widgets.hovered, &mut widgets.active] {
+            state.bg_stroke = Stroke::new(1.0, p().edge());
+        }
+        let response = ui.add(self.0.background_color(Color32::TRANSPARENT));
+        ui.set_style(style);
+        response
+    }
+}
+
+pub(super) fn tall_field(ui: &mut Ui, edit: impl FnOnce(&mut Ui) -> egui::Response) -> egui::Response {
+    let around = ui.scope_builder(egui::UiBuilder::new().sense(Sense::click()), |ui| Frame::new().inner_margin(Margin::symmetric(12, 8)).show(ui, edit).inner);
+    let field = around.inner;
+    if around.response.clicked() {
+        field.request_focus();
+    }
+    let edge = if field.has_focus() { p().text } else { p().edge() };
+    ui.painter().rect_stroke(around.response.rect, 8, Stroke::new(1.0, edge), egui::StrokeKind::Inside);
+    field
 }
 
 pub(super) fn setting(ui: &mut Ui, first: bool, lead: impl FnOnce(&mut Ui), right: impl FnOnce(&mut Ui)) {
@@ -1136,24 +1190,79 @@ fn centred(ui: &mut Ui, width: f32, layout: Layout, f: impl FnOnce(&mut Ui)) {
     });
 }
 
+#[derive(Clone)]
+struct Goal {
+    label: &'static str,
+    asked: Instant,
+    since: Option<Instant>,
+}
+
+fn goal_id() -> egui::Id {
+    egui::Id::new("settings-goal")
+}
+
+fn goal(ctx: &egui::Context) -> Option<Goal> {
+    ctx.data(|d| d.get_temp::<Goal>(goal_id())).filter(|goal| goal.asked.elapsed() < Duration::from_secs(2))
+}
+
+pub(super) fn leaves<T>(modal: &egui::ModalResponse<T>) -> bool {
+    modal.should_close() && !(modal.any_popup_open && modal.backdrop_response.clicked())
+}
+
+pub(super) fn aim_at(ctx: &egui::Context, label: &'static str) {
+    ctx.data_mut(|d| d.insert_temp(goal_id(), Goal { label, asked: Instant::now(), since: None }));
+}
+
+pub(super) fn aimed_at(ctx: &egui::Context, labels: &[&str]) -> bool {
+    goal(ctx).is_some_and(|goal| labels.contains(&goal.label))
+}
+
+pub(super) fn setting_name(ui: &mut Ui, label: &str) -> egui::Response {
+    found(ui, label, |ui| ui.add(egui::Label::new(RichText::new(label).color(p().text)).wrap()))
+}
+
+pub(super) fn found(ui: &mut Ui, label: &str, draw: impl FnOnce(&mut Ui) -> egui::Response) -> egui::Response {
+    let drawn = draw(ui);
+    let Some(goal) = goal(ui.ctx()).filter(|goal| goal.label == label) else { return drawn };
+    let since = goal.since.unwrap_or_else(Instant::now);
+    if since.elapsed().as_secs_f32() >= 0.25 {
+        ui.data_mut(|d| d.remove::<Goal>(goal_id()));
+        return drawn;
+    }
+    ui.scroll_to_rect_animation(drawn.rect, Some(Align::Center), egui::style::ScrollAnimation::none());
+    ui.data_mut(|d| d.insert_temp(goal_id(), Goal { since: Some(since), ..goal }));
+    ui.ctx().request_repaint();
+    drawn
+}
+
 pub(super) fn label_with_note(ui: &mut Ui, label: &str, note: &str) {
     if note.is_empty() {
         // Added straight to the row: a nested column would start at the row's top, above the control's middle.
-        ui.add(egui::Label::new(RichText::new(label).color(p().text)).wrap());
+        setting_name(ui, label);
         return;
     }
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
-        ui.add(egui::Label::new(RichText::new(label).color(p().text)).wrap());
+        setting_name(ui, label);
         info(ui, note);
     });
 }
 
-/// A quiet ⓘ that holds the explanation until it is wanted.
 pub(super) fn info(ui: &mut Ui, note: &str) {
-    let resp = ui.add(egui::Label::new(ico(icon::INFO).size(14.0).color(p().faint)).sense(Sense::hover()));
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, note));
-    resp.on_hover_text(note);
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), Sense::click());
+    let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&resp));
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("More: {note}")));
+    let ink = if open || resp.hovered() || resp.has_focus() { p().text } else { p().faint };
+    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, icon::INFO, icon_font(14.0), ink);
+    let words = |ui: &mut Ui| {
+        ui.set_max_width(280.0);
+        ui.add(egui::Label::new(RichText::new(note).size(13.0).color(p().text)).wrap());
+    };
+    egui::Popup::from_toggle_button_response(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClick).frame(egui::Frame::popup(ui.style()).inner_margin(12)).show(words);
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if !open {
+        resp.on_hover_ui(words);
+    }
 }
 
 /// A label, its note and a switch on one row.
@@ -1897,7 +2006,7 @@ mod tests {
     }
 
     #[test]
-    fn choices_are_as_wide_as_their_labels_and_wrap_when_narrow() {
+    fn tabs_are_as_wide_as_their_labels_and_wrap_when_narrow() {
         let ctx = egui::Context::default();
         crate::theme::install(&ctx);
         for width in [160.0, 340.0, 540.0, 760.0] {
@@ -1909,7 +2018,7 @@ mod tests {
             let _ = ctx.run_ui(input, |ui| {
                 control = ui
                     .scope(|ui| {
-                        choice(ui, &mut 1, &[(0, "Automatic"), (1, "Medium"), (2, "High"), (3, "Extra high"), (4, "Maximum")]);
+                        tabs(ui, &mut 1, &[(0, "Automatic"), (1, "Medium"), (2, "High"), (3, "Extra high"), (4, "Maximum")]);
                     })
                     .response
                     .rect;

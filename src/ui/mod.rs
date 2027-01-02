@@ -1863,6 +1863,7 @@ impl eframe::App for App {
             crate::theme::set_reading(&st.settings.transcript_font, st.settings.transcript_size, st.settings.chat_width);
             crate::theme::set_accent(&st.settings.accent);
             crate::theme::set_code_size(&st.settings.code_size);
+            crate::theme::set_fonts(&ctx, &st.settings.interface_font, &st.settings.code_font);
             crate::theme::set_clock_24h(st.settings.clock_24h);
             crate::theme::set_diff_blue(st.settings.diff_blue);
             self.tools_open = st.settings.tools_open;

@@ -216,10 +216,10 @@ fn notes_and_permissions(ui: &mut Ui, form: &mut Form) {
         ui.spacing_mut().item_spacing.y = 8.0;
         ui.label(RichText::new("Standing notes, one per line").font(medium(12.5)).color(p().muted));
         ui.add(
-            text_field(egui::TextEdit::multiline(&mut form.notes))
+            text_field(egui::TextEdit::multiline(&mut form.notes)
                 .desired_rows(3)
                 .desired_width(f32::INFINITY)
-                .hint_text("Run only the tests for the files you changed."),
+                .hint_text("Run only the tests for the files you changed.")),
         );
         ui.label(RichText::new("Without asking you").font(medium(12.5)).color(p().muted));
         for (label, on) in [
@@ -338,15 +338,14 @@ impl App {
             }
         }
         let pasted_comma = focused && ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Paste(s) if s.contains(','))));
-        let stroke = if focused { Stroke::new(1.0, p().muted.gamma_multiply(0.6)) } else { Stroke::NONE };
+        let stroke = Stroke::new(1.0, if focused { p().text } else { p().edge() });
         let mut remove_idx = None;
         let mut edit_rect = egui::Rect::NOTHING;
         let mut edit_changed = false;
         let box_frame = Frame::new()
-            .fill(p().tint)
             .stroke(stroke)
-            .corner_radius(12)
-            .inner_margin(Margin::symmetric(10, 8))
+            .corner_radius(8)
+            .inner_margin(Margin::symmetric(9, 7))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
@@ -544,7 +543,7 @@ impl App {
             false,
             |ui| label_with_note(ui, "Workers at once", ""),
             |ui| {
-                choice(ui, &mut form.captain.crew_limit, &[(0, "None"), (2, "2"), (4, "4"), (6, "6")]);
+                choice(ui, "Workers at once", &mut form.captain.crew_limit, &[(0, "None"), (2, "2"), (4, "4"), (6, "6")]);
             },
         );
     }
@@ -574,7 +573,7 @@ impl App {
                             ui.vertical(|ui| {
                                 ui.add_space(12.0);
                                 field_label(ui, "Name");
-                                let name = ui.add(text_field(egui::TextEdit::singleline(&mut form.captain.name)).hint_text("Captain name").desired_width(f32::INFINITY));
+                                let name = ui.add(text_field(egui::TextEdit::singleline(&mut form.captain.name).hint_text("Captain name").desired_width(f32::INFINITY)));
                                 self.hot.insert("captain-name", name.rect);
                             });
                         });
@@ -582,7 +581,7 @@ impl App {
                         characters(ui, &mut form);
                         ui.add_space(20.0);
                         field_label(ui, "Instructions");
-                        let job = ui.add(text_field(egui::TextEdit::multiline(&mut form.captain.job)).desired_rows(5).desired_width(f32::INFINITY).hint_text("What this captain should do"));
+                        let job = ui.add(text_field(egui::TextEdit::multiline(&mut form.captain.job).desired_rows(5).desired_width(f32::INFINITY).hint_text("What this captain should do")));
                         self.hot.insert("captain-job", job.rect);
                         ui.add_space(6.0);
                         ui.label(RichText::new("Used from its next message. What it remembers stays.").size(12.0).color(p().faint));
@@ -651,9 +650,9 @@ impl App {
                                 ui.add_space(28.0);
                                 field_label(ui, "Name");
                                 let name = ui.add(
-                                    text_field(egui::TextEdit::singleline(&mut form.captain.name))
+                                    text_field(egui::TextEdit::singleline(&mut form.captain.name)
                                         .hint_text("Captain name")
-                                        .desired_width(f32::INFINITY),
+                                        .desired_width(f32::INFINITY)),
                                 );
                                 self.hot.insert("captain-name", name.rect);
                                 ui.add_space(22.0);
@@ -685,10 +684,10 @@ impl App {
                                 ui.add_space(14.0);
                                 field_label(ui, "Instructions");
                                 ui.add(
-                                    text_field(egui::TextEdit::multiline(&mut form.captain.job))
+                                    text_field(egui::TextEdit::multiline(&mut form.captain.job)
                                         .desired_rows(3)
                                         .desired_width(f32::INFINITY)
-                                        .hint_text("What this captain should do"),
+                                        .hint_text("What this captain should do")),
                                 );
                                 ui.add_space(18.0);
                                 self.model_and_workers(ui, &mut form, false);

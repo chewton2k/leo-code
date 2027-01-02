@@ -1,7 +1,7 @@
 use super::{Reach, Remote, validate_choice};
 use crate::core::Core;
 use crate::state::*;
-use crate::theme::{DEFAULT_CHAT_WIDTH, TRANSCRIPT_FONTS, WIDE_CHAT};
+use crate::theme::{CHAT_SIZES, CHAT_WIDTHS, INTERFACE_FONTS, TRANSCRIPT_FONTS};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -65,7 +65,7 @@ fn screen(id: &str, title: &str, summary: impl Into<String>, footer: &str, rows:
     json!({"id": id, "title": title, "summary": summary.into(), "footer": footer, "rows": rows})
 }
 
-fn with_current(offered: &[f32], current: f32, label: impl Fn(f32) -> String) -> Vec<(f32, String)> {
+pub(crate) fn with_current(offered: &[f32], current: f32, label: impl Fn(f32) -> String) -> Vec<(f32, String)> {
     let mut sizes = offered.to_vec();
     if !sizes.contains(&current) {
         sizes.push(current);
@@ -108,14 +108,16 @@ fn groups(state: &State, facts: &Facts) -> Value {
         json!({"label": "Pairing token", "note": "Never shown on your phone", "value": "Hidden", "lock": true}),
     ];
 
-    let font = TRANSCRIPT_FONTS.iter().find(|(key, _)| *key == settings.transcript_font).map_or("SF Pro", |(_, label)| label);
+    let named = |fonts: &[(&str, &'static str)], saved: &str| fonts.iter().find(|(key, _)| *key == saved).map(|(_, label)| *label);
+    let own = named(&TRANSCRIPT_FONTS[1..], &settings.transcript_font);
+    let font = own.or_else(|| named(&INTERFACE_FONTS, &settings.interface_font)).unwrap_or(INTERFACE_FONTS[0].1);
     let zooms = with_current(&[0.8, 0.9, 1.0, 1.1, 1.25, 1.5], settings.ui_zoom, |zoom| format!("{:.0}%", zoom * 100.0));
-    let sizes = with_current(&[13.0, 14.0, 15.0, 16.0, 18.0], settings.transcript_size, |size| size.to_string());
+    let sizes = with_current(&CHAT_SIZES, settings.transcript_size, |size| size.to_string());
     let reading = vec![
         choice("ui_zoom", "Everything", "", labelled(&zooms)),
-        choice("transcript_font", "Transcript font", "", TRANSCRIPT_FONTS.iter().map(|&(key, label)| (json!(key), label)).collect()),
+        choice("transcript_font", "Chat font", "", TRANSCRIPT_FONTS.iter().map(|&(key, label)| (json!(key), label)).collect()),
         choice("transcript_size", "Chat text", "", labelled(&sizes)),
-        choice("chat_width", "Chat width", "", vec![(json!(640.0_f32), "640"), (json!(DEFAULT_CHAT_WIDTH), "760"), (json!(WIDE_CHAT), "Wide")]),
+        choice("chat_width", "Chat width", "", CHAT_WIDTHS.iter().map(|&(width, label)| (json!(width), label)).collect()),
         choice("send_on_enter", "Send message with", "", vec![(json!(false), "⌘↵"), (json!(true), "Enter")]),
         choice("steer_mid_turn", "While agent is working", "", vec![(json!(false), "Queue"), (json!(true), "Steer")]),
     ];

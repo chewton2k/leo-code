@@ -777,9 +777,9 @@ impl App {
                         open.then(|| (i.consume_key(M::NONE, Key::ArrowDown), i.consume_key(M::NONE, Key::ArrowUp), i.consume_key(M::NONE, Key::Enter)))
                     }).unwrap_or_default();
                     let edit = Frame::new()
-                        .fill(p().tint)
-                        .corner_radius(10)
-                        .inner_margin(Margin::symmetric(10, 6))
+                        .stroke(Stroke::new(1.0, p().edge()))
+                        .corner_radius(8)
+                        .inner_margin(Margin::symmetric(9, 5))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 8.0;

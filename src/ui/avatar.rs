@@ -326,7 +326,7 @@ impl App {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 let mut draft = ui.data(|d| d.get_temp::<String>(draft_id)).unwrap_or(letters);
                 let edit = egui::TextEdit::singleline(&mut draft).char_limit(2).font(medium(14.0)).horizontal_align(Align::Center);
-                let edit = ui.add_sized([44.0, 36.0], text_field(edit).margin(Margin::symmetric(4, 9)));
+                let edit = ui.add_sized([44.0, 36.0], Outlined(edit.margin(Margin::symmetric(4, 9))));
                 edit.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::TextEdit, true, "Letters"));
                 self.hot.insert("project-icon-letters", edit.rect);
                 if edit.changed() {

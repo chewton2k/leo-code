@@ -232,7 +232,7 @@ pub(super) fn show(ui: &mut Ui, pair: &Pair, height: f32) -> bool {
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 12.0;
-                    if segmented(ui, &mut slide, &[(true, "Slide"), (false, "Both")], Some("How to compare")) {
+                    if super::widgets::choice(ui, "How to compare", &mut slide, &[(true, "Slide"), (false, "Both")]) {
                         ui.data_mut(|d| d.insert_temp(choice, slide));
                     }
                     if slide && let (Some(old), Some(new)) = (before.facts, after.facts) {

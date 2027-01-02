@@ -278,7 +278,7 @@ impl App {
 
     fn add_rule(&mut self, ui: &mut Ui) {
         let Some(mut adding) = self.rules.adding.take() else { return };
-        let (mut add, mut cancel) = (false, ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)));
+        let (mut add, mut cancel) = (false, !egui::Popup::is_any_open(ui.ctx()) && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)));
         let ready = if adding.app { adding.act.is_some() } else { !adding.text.trim().is_empty() };
         ui.add_space(8.0);
         let wide = ui.available_width() >= WIDE;
@@ -292,7 +292,7 @@ impl App {
                 buttons(ui, &mut add, &mut cancel);
             }
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                if choice(ui, &mut adding.app, &[(false, "Command"), (true, "App action")]) {
+                if choice(ui, "Rule for", &mut adding.app, &[(false, "Command"), (true, "App action")]) {
                     (adding.error, adding.focus) = ("", !adding.app);
                     if adding.app && self.rules.learning.is_none() {
                         let core = self.core.clone();
@@ -303,7 +303,7 @@ impl App {
                     self.pick_action(ui, &mut adding);
                 } else {
                     let edit = egui::TextEdit::singleline(&mut adding.text).id(egui::Id::new("rule-command")).font(mono(12.5)).hint_text("docker push");
-                    let field = ui.add(text_field(edit).desired_width(f32::INFINITY));
+                    let field = ui.add(text_field(edit.desired_width(f32::INFINITY)));
                     self.hot.insert("rule-command", field.rect);
                     if std::mem::take(&mut adding.focus) {
                         field.request_focus();
@@ -462,5 +462,19 @@ mod tests {
             assert!(at("Needs my OK") < at("Push to main") && at("Push to main") < at("Create issue") && at("Create issue") < at("aws deploy"));
             assert!(at("aws deploy") < at("Push other branches") && at("Leo always blocks this one") < at("Push other branches"));
         }
+        let menu = egui::Id::new("a-menu");
+        let mut escape = |open: bool| {
+            let events = vec![egui::Event::Key { key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }];
+            let _ = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                if open {
+                    egui::Popup::open_id(ui.ctx(), menu);
+                }
+                app.rules_page(ui);
+            });
+            app.rules.adding.is_some()
+        };
+        assert!(escape(true));
+        let _ = ctx.run_ui(Default::default(), |_| {});
+        assert!(!escape(false));
     }
 }

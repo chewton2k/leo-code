@@ -261,7 +261,6 @@ pub(super) struct CodeEditor {
     pub(super) expanded: bool,
     tree_hidden: bool,
     files_hidden: bool,
-    wrap: bool,
     root: Option<String>,
     pub(super) branch: Option<String>,
     pub(super) branch_root: Option<String>,
@@ -1085,9 +1084,11 @@ impl App {
         let mut revert = false;
         egui::Popup::menu(&more).show(|ui| {
             menu_list(ui);
-            let (toggled, at) = menu_switch(ui, "Wrap long lines", &mut self.editor.wrap).inner;
+            let mut wrap = self.core.lock().settings.diff_wrap;
+            let (toggled, at) = menu_switch(ui, "Wrap long lines", &mut wrap).inner;
             self.hot.insert("editor-wrap", at);
             if toggled {
+                self.core.update(|st| st.settings.diff_wrap = wrap);
                 ui.close();
             }
             if menu_item(ui, icon::COPY, "Copy path", "", p().text).clicked() {
@@ -1250,14 +1251,13 @@ impl App {
         Frame::new().inner_margin(Margin::symmetric(10, 6)).show(ui, |ui| {
             ui.horizontal(|ui| {
                 let pad = ((28.0 - ui.text_style_height(&egui::TextStyle::Body)) / 2.0).round() as i8;
-                let edit = ui.add(
+                let edit = ui.add(Outlined(
                     egui::TextEdit::singleline(&mut self.editor.filter)
                         .id(field)
                         .hint_text("Find files or words…")
-                        .background_color(p().tint)
                         .margin(Margin { left: 12, right: 32, top: pad, bottom: pad })
                         .desired_width((ui.available_width() - 28.0).max(80.0)),
-                );
+                ));
                 self.hot.insert("files-filter", edit.rect);
                 if std::mem::take(&mut self.editor.filter_focus) {
                     edit.request_focus();
@@ -1518,14 +1518,13 @@ impl App {
             let mut step = None;
             Frame::new().fill(p().ground).inner_margin(Margin::symmetric(12, 4)).show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    let resp = ui.add(
+                    let resp = ui.add(Outlined(
                         egui::TextEdit::singleline(&mut self.editor.find_query)
                             .id(find_id)
                             .hint_text("Find in file…")
-                            .background_color(p().tint)
                             .margin(Margin::symmetric(12, 6))
                             .desired_width((ui.available_width() - 120.0).clamp(80.0, 260.0)),
-                    );
+                    ));
                     if self.editor.find_focus {
                         resp.request_focus();
                         self.editor.find_focus = false;
@@ -1585,7 +1584,7 @@ impl App {
             editor_footer().show(ui, |ui| {
                 ui.horizontal(|ui| skeleton.label(ui, 136.0, mono(11.0)));
             });
-            let wrap = self.editor.wrap;
+            let wrap = self.core.lock().settings.diff_wrap;
             editor_frame().show(ui, |ui| {
                 let scroll = if wrap { egui::ScrollArea::vertical() } else { egui::ScrollArea::both() };
                 scroll.id_salt(("code-editor", &open_path)).auto_shrink(false).show(ui, |ui| {
@@ -1666,7 +1665,7 @@ impl App {
                 });
             let matches_snapshot = self.editor.cached_matches.clone();
             let active_match = self.editor.find_idx;
-            let wrap = self.editor.wrap;
+            let wrap = self.core.lock().settings.diff_wrap;
             let mut layouter = |ui: &Ui, text: &dyn egui::TextBuffer, width: f32| {
                 let width = if wrap { width } else { f32::INFINITY };
                 let mut job = (*super::syntax::cached_job(ui.ctx(), text.as_str(), lang, code_mono(12.5), &matches_snapshot, active_match)).clone();
@@ -2770,7 +2769,7 @@ impl App {
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                         if self.git_thread.is_some() {
                             let label = format!("All · {}", view.all_files);
-                            let switch = ui.add_enabled_ui(idle, |ui| segmented(ui, &mut scope, &[(false, "This thread"), (true, label.as_str())], Some("Change scope")));
+                            let switch = ui.add_enabled_ui(idle, |ui| choice(ui, "Changes from", &mut scope, &[(false, "This thread"), (true, label.as_str())]));
                             self.hot.insert("changes-scope", switch.response.rect);
                         } else {
                             ui.label(tag(&format!("All · {}", view.all_files)));
@@ -3340,11 +3339,11 @@ impl App {
         ui.label(RichText::new(heading).size(12.0).color(p().muted));
         let hint = |text: &str| RichText::new(if writing { "Writing…" } else { text }).color(p().muted);
         let title = egui::TextEdit::singleline(&mut form.title).id(owner.with("pr-title")).hint_text(hint("Title"));
-        let title = ui.add(title.background_color(p().tint).desired_width(f32::INFINITY).margin(Margin::symmetric(12, 8)));
+        let title = ui.add(text_field(title.desired_width(f32::INFINITY)));
         self.hot.insert("pr-title", title.rect);
         let body = egui::TextEdit::multiline(&mut form.body).id(owner.with("pr-body")).hint_text(hint("Description")).desired_rows(4);
-        egui::ScrollArea::vertical().id_salt("pr-body").max_height(180.0).show(ui, |ui| {
-            ui.add(body.background_color(p().tint).desired_width(f32::INFINITY).margin(Margin::symmetric(12, 8)));
+        tall_field(ui, |ui| {
+            egui::ScrollArea::vertical().id_salt("pr-body").max_height(180.0).show(ui, |ui| ui.add(body.frame(Frame::NONE).desired_width(f32::INFINITY))).inner
         });
         let ready = idle && !form.title.trim().is_empty();
         ui.horizontal(|ui| {
@@ -3381,7 +3380,8 @@ impl App {
         let drafter = self.drafter();
         let writing = self.draft_job.as_ref().is_some_and(|(of, pull, _)| *of == owner && !*pull);
         let mut draft = self.draft_failure(ui, owner);
-        Frame::new().fill(p().tint).corner_radius(8).inner_margin(Margin { left: 12, right: 4, top: 3, bottom: 3 }).show(ui, |ui| {
+        let edge = if ui.memory(|m| m.has_focus(owner.with("commit-edit"))) { p().text } else { p().edge() };
+        Frame::new().stroke(Stroke::new(1.0, edge)).corner_radius(8).inner_margin(Margin { left: 12, right: 4, top: 2, bottom: 2 }).show(ui, |ui| {
             ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 28.0), Layout::right_to_left(Align::Center), |ui| {
                 let enabled = !nothing && self.draft_job.is_none() && self.git_job.is_none() && drafter.is_some();
                 let button = ui.add_enabled_ui(enabled, |ui| toggle_button(ui, icon::LIGHTNING, "Draft commit message from the diff", "", false)).inner
@@ -4460,10 +4460,13 @@ END
         assert_eq!(disk(), text("first", "line 18").replace("line 9\n", "mine\n"));
 
         app.changes_job = Some((cwd.into(), Default::default()));
-        let all = app.hot["changes-scope"].right_center() - egui::vec2(14.0, 0.0);
-        for pressed in [true, false] {
-            let button = egui::Event::PointerButton { pos: all, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE };
-            frame(&mut app, vec![egui::Event::PointerMoved(all), button]);
+        let scope_button = app.hot["changes-scope"];
+        for pos in [scope_button.center(), scope_button.left_bottom() + egui::vec2(40.0, 54.0)] {
+            for pressed in [true, false] {
+                let button = egui::Event::PointerButton { pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE };
+                frame(&mut app, vec![egui::Event::PointerMoved(pos), button]);
+            }
+            frame(&mut app, vec![]);
         }
         let scope = notes_id(&app.git_project, &app.git_thread).with("all-changes");
         assert_eq!(ctx.data(|d| d.get_temp::<bool>(scope)), Some(true), "a background refresh must not swallow the click");

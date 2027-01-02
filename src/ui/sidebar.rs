@@ -510,6 +510,26 @@ fn start_rename(ctx: &egui::Context, key: &str, id: &str, name: String) {
     ctx.memory_mut(|memory| memory.request_focus(rename.with(id)));
 }
 
+fn rename_field(ui: &mut Ui, id: egui::Id, name: &mut String, font: egui::FontId, ink: Color32, height: f32) -> egui::Response {
+    let slot = ui.painter().add(egui::Shape::Noop);
+    let width = (ui.available_width() - 6.0).max(24.0);
+    let edit = ui.add(egui::TextEdit::singleline(name).id(id).font(font).text_color(ink).frame(Frame::NONE).margin(Margin::ZERO).desired_width(width));
+    let around = egui::Rect::from_center_size(edit.rect.center(), egui::vec2(edit.rect.width() + 12.0, (height - 4.0).min(28.0)));
+    ui.painter().set(slot, egui::Shape::Rect(egui::epaint::RectShape::new(around, 7, p().page, Stroke::new(1.0, p().faint), egui::StrokeKind::Inside)));
+    edit
+}
+
+fn row_button(ui: &mut Ui, glyph: &str, name: &str) -> egui::Response {
+    let (rect, button) = ui.allocate_exact_size(egui::vec2(22.0, 22.0), Sense::click());
+    button.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, name));
+    let lit = button.hovered() || button.has_focus();
+    if button.has_focus() {
+        ui.painter().rect_stroke(rect, 6, Stroke::new(1.5, p().text), egui::StrokeKind::Inside);
+    }
+    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, glyph, icon_font(15.0), if lit { p().text } else { p().muted });
+    button.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(name)
+}
+
 fn sidebar_divider(ui: &mut Ui) {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 8.0), Sense::hover());
     ui.painter().hline(rect.shrink2(egui::vec2(8.0, 0.0)).x_range(), rect.center().y, Stroke::new(1.0, p().line));
@@ -910,7 +930,7 @@ impl App {
                 slots.push(carry::Slot { held: held.clone(), within: String::new(), rect: cell.rect, head: cell.rect });
                 self.hold(&cell, held);
                 let mut rename = false;
-                cell.context_menu(|ui| rename = self.project_menu(ui, proj));
+                cell.context_menu(|ui| rename = self.project_menu(ui, proj, self.can_settle(list, proj)));
                 if cell.on_hover_text(format!("{}{}", proj.name, of(&proj.id).words())).clicked() || rename && self.bar.is_some() {
                     self.show_project(Some(proj.id.clone()));
                 }
@@ -1037,12 +1057,11 @@ impl App {
             let ui = &mut ui.new_child(egui::UiBuilder::new().max_rect(bar).layout(Layout::right_to_left(Align::Center)));
             ui.spacing_mut().item_spacing.x = 4.0;
             self.view_menu(ui);
-            ui.add(egui::TextEdit::singleline(&mut filter)
+            ui.add(Outlined(egui::TextEdit::singleline(&mut filter)
                 .id(edit_id)
                 .hint_text("Filter threads")
-                .background_color(p().tint)
                 .margin(margin)
-                .desired_width(f32::INFINITY))
+                .desired_width(f32::INFINITY)))
         };
         if edit.changed() {
             ui.ctx().request_repaint();
@@ -1267,8 +1286,7 @@ impl App {
             .map(|(_, name)| name);
         let here = selected_project && self.thread.is_none() && !self.page_open() && !self.show_settings;
         let mut header = None;
-        let mut settle = false;
-        let can_settle = !proj.archived && list.threads.iter().any(|t| t.project == proj.id && !(none && t.walled) && !t.settled && t.snooze.is_none() && !t.kept && t.can_fold() && !self.thread_unread(t));
+        let can_settle = self.can_settle(list, proj);
         let hidden_threads = if folded { section.pinned.len() + section.folders.iter().map(|g| g.all.len()).sum::<usize>() + section.loose.len() } else { 0 };
         let news = if folded { self.section_news(list, section) } else { News::None };
         let fold_id = egui::Id::new(("project-fold", &proj.id));
@@ -1280,22 +1298,24 @@ impl App {
         }
         let slot = self.slots.len();
         let height = if self.compact_sidebar { 26.0 } else { 32.0 };
+        let near_id = fold_id.with("near");
+        let near = ui.data(|d| d.get_temp::<bool>(near_id)).unwrap_or_default();
         let mut draw = |ui: &mut Ui| row_of(ui, height, &format!("{}{}", proj.name, news.words()), here, 0.0, |ui| {
             ui.spacing_mut().interact_size.y = 20.0;
             ui.spacing_mut().item_spacing.x = 4.0;
             let badge = self.project_icon(ui, proj, if inside { 16.0 } else { 18.0 });
             ui.add_space(5.0);
-            let hovered = ui.rect_contains_pointer(ui.max_rect());
-            let quiet = if hovered || ui.memory(|m| m.focused().is_some()) { 1.0 } else { 0.0 };
+            let hovered = ui.rect_contains_pointer(ui.max_rect().expand2(egui::vec2(8.0, 0.0)));
+            let acts = draft.is_none() && (hovered || near);
+            let (can_add, can_act) = (acts && !proj.archived, acts && !none);
+            let count = RichText::new(hidden_threads.to_string()).size(12.0).color(p().faint);
+            let counted = (hidden_threads > 0 && !acts).then(|| ui.painter().layout_no_wrap(hidden_threads.to_string(), egui::FontId::proportional(12.0), p().faint).size().x);
             let label = if let Some(name) = &mut draft {
-                Some(ui.add(
-                    egui::TextEdit::singleline(name)
-                        .id(project_edit_id)
-                        .font(egui::TextStyle::Small)
-                        .desired_width(f32::INFINITY),
-                ))
+                let (font, ink) = if inside { (egui::FontId::proportional(13.0), p().text) } else { (strong(13.5), p().text) };
+                Some(rename_field(ui, project_edit_id, name, font, ink, height))
             } else {
-                let reserve = 51.0 + if can_settle { 26.0 } else { 0.0 } + if hidden_threads > 0 { 24.0 } else { 0.0 } + if news == News::None { 0.0 } else { 12.0 };
+                let buttons = 26.0 * f32::from(u8::from(can_add) + u8::from(can_act));
+                let reserve = 24.0 + buttons + counted.map_or(0.0, |width| width + 4.0) + if news == News::None { 0.0 } else { 12.0 };
                 let size = egui::vec2((ui.available_width() - reserve).max(0.0), 24.0);
                 ui.allocate_ui_with_layout(size, Layout::left_to_right(Align::Center), |ui| {
                     ui.set_min_size(size);
@@ -1322,25 +1342,18 @@ impl App {
                     let (at, _) = ui.allocate_exact_size(egui::vec2(8.0, 16.0), Sense::hover());
                     ui.painter().circle_filled(at.center(), 4.0, color);
                 }
-                if hidden_threads > 0 {
-                    ui.add_sized([20.0, 20.0], egui::Label::new(RichText::new(hidden_threads.to_string()).size(12.0).color(p().faint)));
-                }
-                if can_settle {
-                    let button = egui::Button::new(ico(icon::CHECK).color(p().muted.gamma_multiply(quiet))).frame(false);
-                    let button = ui.add_enabled_ui(self.settle_job.is_none(), |ui| ui.add_sized([22.0, 20.0], button)).inner;
-                    button.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Settle finished"));
-                    settle = button.on_hover_text("Settle finished").clicked();
+                if counted.is_some() {
+                    ui.add(egui::Label::new(count).selectable(false));
                 }
                 None
             };
-            if none {
-                ui.allocate_space(egui::vec2(23.0, 20.0));
+            let more = can_act.then(|| row_button(ui, icon::DOTS_THREE, "Project actions"));
+            let add = can_add.then(|| row_button(ui, icon::PLUS, "New thread"));
+            for (name, button) in [("project-more", &more), ("project-add", &add)] {
+                if let Some(button) = button {
+                    self.hot.insert(name, button.rect);
+                }
             }
-            let more = (draft.is_none() && !none).then(|| {
-                let button = ui.add_sized([23.0, 20.0], egui::Button::new(ico(icon::DOTS_THREE).color(p().muted.gamma_multiply(quiet))).frame(false));
-                button.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Project actions"));
-                button.on_hover_text("Project actions")
-            });
             let caret = draft.is_none().then(|| {
                 let (space, caret) = ui.allocate_exact_size(egui::vec2(20.0, 24.0), Sense::click());
                 disclosure_caret(ui, space, openness, p().faint, 12.0);
@@ -1348,23 +1361,26 @@ impl App {
                 caret.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, if folded { "Expand project" } else { "Collapse project" }));
                 caret
             });
-            header = Some((caret, badge, label, more));
+            header = Some((caret, badge, label, more, add));
         });
         let row = draw(ui);
-        let Some((caret, badge, label, more)) = header else { return };
+        let Some((caret, badge, label, more, add)) = header else { return };
+        let menu_open = more.as_ref().is_some_and(|more| egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(more)));
+        let focused = [Some(&row), caret.as_ref(), more.as_ref(), add.as_ref()].into_iter().flatten().any(egui::Response::has_focus);
+        if near != (menu_open || focused) {
+            ui.data_mut(|d| d.insert_temp(near_id, !near));
+            ui.ctx().request_repaint();
+        }
         ui.set_opacity(opacity);
         let within = if none { NO_PROJECT.into() } else { proj.parent.clone().filter(|_| inside).unwrap_or_default() };
         self.slots.push(carry::Slot { held: held.clone(), within, rect: row.rect, head: row.rect });
         if draft.is_none() && !filtering && !none {
             self.hold(&row, held);
         }
-        if settle {
-            let (core, project) = (self.core.clone(), proj.id.clone());
-            self.settle_job = Some(spawn_job(ui.ctx(), move || core.settle_finished(Some(&project))));
-        }
-        if none && (badge.clicked() || row.clicked()) {
+        let asked = add.is_some_and(|add| add.clicked());
+        if none && (badge.clicked() || row.clicked() || asked) {
             self.ask_without_project();
-        } else if badge.clicked() && !proj.archived {
+        } else if asked || (badge.clicked() && !proj.archived) {
             self.select_project(proj.id.clone());
         }
         if caret.as_ref().is_some_and(egui::Response::clicked) && !collapsed.remove(&proj.id) {
@@ -1382,14 +1398,24 @@ impl App {
             } else if label.changed() {
                 ui.data_mut(|data| data.insert_temp(project_rename_id, (proj.id.clone(), name)));
             }
-        } else if let Some(more) = &more {
+        } else if none {
+            if can_settle {
+                row.context_menu(|ui| {
+                    menu_rows(ui);
+                    ui.set_width(204.0);
+                    self.settle_item(ui, "");
+                });
+            }
+        } else {
             if row.clicked() && !proj.archived {
                 self.select_project(proj.id.clone());
             }
             rename = row.double_clicked();
-            egui::Popup::menu(more).show(|ui| rename |= self.project_menu(ui, proj));
+            if let Some(more) = &more {
+                egui::Popup::menu(more).show(|ui| rename |= self.project_menu(ui, proj, can_settle));
+            }
             for part in [&row, &badge].into_iter().chain(&caret) {
-                part.context_menu(|ui| rename |= self.project_menu(ui, proj));
+                part.context_menu(|ui| rename |= self.project_menu(ui, proj, can_settle));
             }
         }
         if rename {
@@ -1489,7 +1515,7 @@ impl App {
             disclosure_caret(ui, space, openness, p().faint, 12.0);
             ui.add_sized([16.0, 16.0], egui::Label::new(ico(icon::FOLDER_SIMPLE).color(p().faint)));
             if let Some(name) = &mut draft {
-                edit = Some(ui.add(egui::TextEdit::singleline(name).id(edit_id).desired_width(f32::INFINITY)));
+                edit = Some(rename_field(ui, edit_id, name, egui::TextStyle::Body.resolve(ui.style()), p().text, height));
                 return;
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1610,7 +1636,21 @@ impl App {
         }
     }
 
-    fn project_menu(&mut self, ui: &mut Ui, proj: &Project) -> bool {
+    fn can_settle(&self, list: &SidebarList, proj: &Project) -> bool {
+        let none = proj.id.is_empty();
+        !proj.archived && list.threads.iter().any(|t| t.project == proj.id && !(none && t.walled) && !t.settled && t.snooze.is_none() && !t.kept && t.can_fold() && !self.thread_unread(t))
+    }
+
+    fn settle_item(&mut self, ui: &mut Ui, project: &str) {
+        let settle = ui.add_enabled_ui(self.settle_job.is_none(), |ui| menu_item(ui, icon::CHECK, "Settle finished", "", p().text)).inner;
+        if settle.clicked() {
+            let (core, project) = (self.core.clone(), project.to_string());
+            self.settle_job = Some(spawn_job(ui.ctx(), move || core.settle_finished(Some(&project))));
+            ui.close();
+        }
+    }
+
+    fn project_menu(&mut self, ui: &mut Ui, proj: &Project, can_settle: bool) -> bool {
         let mut rename = false;
         menu_rows(ui);
         ui.set_width(204.0);
@@ -1622,6 +1662,9 @@ impl App {
         if !proj.archived && menu_item(ui, icon::FOLDER_PLUS, "New folder", "", p().text).clicked() {
             self.start_folder(ui.ctx(), &proj.id, None);
             ui.close();
+        }
+        if can_settle {
+            self.settle_item(ui, &proj.id);
         }
         if menu_item(ui, icon::PENCIL_SIMPLE, "Rename", "", p().text).clicked() {
             rename = true;
@@ -1917,7 +1960,8 @@ impl App {
         let mut name = |ui: &mut Ui, dim: bool| {
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                 if let Some(title) = &mut draft {
-                    edit = Some(ui.add(egui::TextEdit::singleline(title).id(edit_id).desired_width(f32::INFINITY).text_color(color)));
+                    let font = if !card { egui::TextStyle::Body.resolve(ui.style()) } else if unread { medium(13.0) } else { reading(13.0) };
+                    edit = Some(rename_field(ui, edit_id, title, font, p().text, 32.0));
                     return;
                 }
                 if dim { ui.multiply_opacity(0.68); }
@@ -2158,13 +2202,13 @@ mod tests {
         assert_eq!((s.sidebar_sort, s.row_status, s.row_plan, s.row_branch), (SidebarSort::Created, true, true, false));
         assert_eq!(s.background_strength.as_str(), "normal");
         assert_eq!(s.accent.as_str(), "default");
-        assert_eq!(s.code_size.as_str(), "medium");
+        assert_eq!((s.code_size.as_str(), s.background.as_str(), s.auto_move), ("13", "none", AutoMove::AtLimit));
         assert!(!s.compact_sidebar && !s.tools_open && s.sidebar_usage && !s.clock_24h && !s.agents_board);
         let bad: Settings = serde_json::from_str(r#"{"background":"mars","background_strength":"max","accent":"neon","code_size":"xl"}"#).unwrap();
-        assert_eq!(super::sky::scene(&bad.background), "constellation");
+        assert_eq!(super::sky::scene(&bad.background), "none");
         assert_eq!(super::sky::strength(&bad.background_strength), "normal");
         assert_eq!(crate::theme::accent_id(&bad.accent), "default");
-        assert_eq!(crate::theme::code_size_id(&bad.code_size), "medium");
+        assert_eq!(crate::theme::code_points(&bad.code_size), 13.0);
     }
 
     #[test]

@@ -4065,6 +4065,14 @@ impl Core {
         });
     }
 
+    pub fn merge_settings(&self, before: &Settings, after: Settings) {
+        if after == *before {
+            return;
+        }
+        let now = self.lock().settings.clone();
+        self.save_settings(if now == *before { after } else { after.onto(before, now) });
+    }
+
     pub fn save_folds(&self, folds: &HashMap<String, bool>) {
         self.update(|st| {
             st.folds.clone_from(folds);

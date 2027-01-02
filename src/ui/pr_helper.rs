@@ -808,7 +808,7 @@ fn pull_loading(ui: &mut Ui, asking: bool, box_height: f32) {
     compose_frame().show(ui, |ui| {
         ui.set_width(ui.available_width());
         let mut selected = asking;
-        ui.add_enabled_ui(false, |ui| choice(ui, &mut selected, &[(false, "Comment"), (true, "Ask agent")]));
+        ui.add_enabled_ui(false, |ui| tabs(ui, &mut selected, &[(false, "Comment"), (true, "Ask agent")]));
         ui.add_space(6.0);
         ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), BOX_TEXT), Layout::left_to_right(Align::Center), |ui| {
             skeleton.label(ui, 112.0, egui::TextStyle::Body.resolve(ui.style()));
@@ -1470,7 +1470,7 @@ impl Detail {
         }
         let frame = compose_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
-            choice(ui, &mut self.asking, &[(false, "Comment"), (true, "Ask agent")]);
+            tabs(ui, &mut self.asking, &[(false, "Comment"), (true, "Ask agent")]);
             ui.add_space(6.0);
             if self.asking {
                 let id = egui::Id::new(("pr-ask", &pull.pr.url));
@@ -1653,13 +1653,16 @@ impl Detail {
             self.refs.keys(ui, app, id, &mut edit.body, &target.cwd);
             let escape = app.escape_text_edit.is_some_and(|focused| focused == id || focused == id.with("title"))
                 && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape));
-            ui.add(egui::TextEdit::singleline(&mut edit.title).id(id.with("title")).hint_text("Title").margin(Margin::symmetric(10, 8)).desired_width(f32::INFINITY));
-            egui::ScrollArea::vertical().id_salt(id.with("scroll")).max_height(260.0).show(ui, |ui| {
-                let body = ui.add(egui::TextEdit::multiline(&mut edit.body).id(id).hint_text("Description").margin(Margin::symmetric(10, 8)).desired_width(f32::INFINITY).desired_rows(8));
-                if focus_edit {
-                    body.request_focus();
-                }
-                self.refs.popup(ui, app, &body, &mut edit.body, &target.cwd);
+            ui.add(text_field(egui::TextEdit::singleline(&mut edit.title).id(id.with("title")).hint_text("Title").desired_width(f32::INFINITY)));
+            tall_field(ui, |ui| {
+                egui::ScrollArea::vertical().id_salt(id.with("scroll")).max_height(260.0).show(ui, |ui| {
+                    let body = ui.add(egui::TextEdit::multiline(&mut edit.body).id(id).hint_text("Description").frame(Frame::NONE).desired_width(f32::INFINITY).desired_rows(8));
+                    if focus_edit {
+                        body.request_focus();
+                    }
+                    self.refs.popup(ui, app, &body, &mut edit.body, &target.cwd);
+                    body
+                }).inner
             });
             if !edit.error.is_empty() {
                 ui.add(egui::Label::new(RichText::new(&edit.error).color(p().bad)).wrap());
@@ -2681,12 +2684,12 @@ fn confirm(ctx: &egui::Context, preview: &mut Preview, answer: &Answer, cleaned:
                 ui.add(egui::Label::new(&pr.title).wrap());
                 ui.add(egui::Label::new(&preview.pull.body).wrap());
                 heading(ui, "New title and description");
-                ui.add(egui::TextEdit::singleline(title).margin(Margin::symmetric(10, 8)).desired_width(f32::INFINITY));
+                ui.add(text_field(egui::TextEdit::singleline(title).desired_width(f32::INFINITY)));
             }
-            ui.add(egui::TextEdit::multiline(&mut preview.body).margin(Margin::symmetric(10, 8)).desired_width(f32::INFINITY).desired_rows(3));
+            ui.add(text_field(egui::TextEdit::multiline(&mut preview.body).desired_width(f32::INFINITY).desired_rows(3)));
             for (issue, (include, text)) in answer.issues.iter().zip(&mut preview.comments) {
                 ui.checkbox(include, format!("{}:{} ({})", issue.file, issue.line, if issue.deleted { "old" } else { "new" }));
-                ui.add_enabled(*include, egui::TextEdit::multiline(text).margin(Margin::symmetric(10, 8)).desired_width(f32::INFINITY).desired_rows(2));
+                ui.add_enabled(*include, text_field(egui::TextEdit::multiline(text).desired_width(f32::INFINITY).desired_rows(2)));
             }
         });
         if *cleaned {

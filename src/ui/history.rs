@@ -1,4 +1,5 @@
 use super::*;
+use super::filters::{self, Name, Piece};
 
 const ROW: f32 = 62.0;
 const ROW_PORTRAIT_W: f32 = 38.0;
@@ -12,6 +13,38 @@ enum Shelf {
     All,
     Settled,
     Archived,
+}
+
+impl Shelf {
+    const EACH: [(Shelf, &'static str, &'static str); 3] =
+        [(Shelf::All, "All", icon::CLOCK_COUNTER_CLOCKWISE), (Shelf::Settled, "Settled", icon::CHECK), (Shelf::Archived, "Archived", icon::ARCHIVE)];
+
+    fn holds(self, past: &Past) -> bool {
+        match self {
+            Shelf::All => true,
+            Shelf::Settled => past.settled,
+            Shelf::Archived => past.archived,
+        }
+    }
+}
+
+#[derive(Clone, Default, PartialEq, Debug)]
+struct Look {
+    query: String,
+    shelf: Shelf,
+    project: Option<String>,
+    provider: Option<Provider>,
+    selected: String,
+}
+
+impl Look {
+    fn shows(&self, past: &Past) -> bool {
+        self.shelf.holds(past) && self.picks(past)
+    }
+
+    fn picks(&self, past: &Past) -> bool {
+        self.project.as_ref().is_none_or(|id| *id == past.project) && self.provider.is_none_or(|provider| provider == past.provider)
+    }
 }
 
 #[derive(Debug)]
@@ -284,63 +317,138 @@ fn past_threads(st: &State, query: &str) -> Vec<Past> {
 }
 
 impl App {
-    pub(super) fn history_page(&mut self, ui: &mut Ui) {
-        let id = ui.make_persistent_id("history");
-        let search_id = ui.make_persistent_id("history-search");
-        let (mut query, mut shelf, mut selected) = ui.data(|d| d.get_temp::<(String, Shelf, String)>(id)).unwrap_or_default();
-        let mut past = past_threads(&self.core.lock(), &query);
-        let total = past.len();
-        let archived = past.iter().filter(|p| p.archived).count();
-        let settled = past.iter().filter(|p| p.settled).count();
-        let compact = ui.available_width() < if self.sidebar_hidden { 500.0 } else { 420.0 };
-        Frame::new().inner_margin(Margin::symmetric(24, 0)).show(ui, |ui| {
-            ui.set_height(52.0);
-            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                ui.add_space(sidebar::under_toggle(ui));
-                ui.label(RichText::new("History").font(medium(14.0)).color(p().text));
-                if !compact {
-                    search_bar(ui, search_id, &mut query, "Search titles, requests and replies");
+    fn history_filters(&mut self, ui: &mut Ui, past: &[Past], look: &mut Look, roomy: bool) {
+        let worded = |piece: Piece, words: &str| {
+            let mut pieces = vec![piece];
+            if roomy {
+                pieces.push(Piece::Words(words.to_owned()));
+            }
+            pieces
+        };
+        let mut seen = HashSet::new();
+        let mut projects: Vec<(&str, &Project)> =
+            past.iter().filter_map(|p| Some((p.project_name.as_str(), p.project_data.as_ref()?))).filter(|(_, project)| seen.insert(&project.id)).collect();
+        projects.sort_by_cached_key(|(name, project)| (name.to_lowercase(), project.id.clone()));
+        let any = |glyph: &'static str| Some(ico(glyph).size(15.0).color(p().muted).into());
+
+        let pieces = match look.provider {
+            Some(provider) => worded(Piece::Agent(provider), provider.label()),
+            None => worded(Piece::Icon(icon::ROBOT, p().muted), "Agent"),
+        };
+        let button = self.filter_button(ui, Name { label: "Agent", hint: "Filter by agent", drops: true }, &pieces);
+        self.hot.insert("history-agent", button.rect);
+        egui::Popup::menu(&button).show(|ui| {
+            menu_list(ui);
+            if menu_choice(ui, any(icon::ROBOT), "All agents", "", look.provider.is_none()).clicked() {
+                look.provider = None;
+            }
+            for provider in Provider::ALL {
+                if menu_choice(ui, Some(provider_logo(provider, 15.0).into()), provider.label(), "", look.provider == Some(provider)).clicked() {
+                    look.provider = Some(provider);
+                }
+            }
+        });
+
+        let picked = look.project.as_ref().and_then(|id| projects.iter().find(|(_, project)| project.id == *id));
+        let pieces = match picked {
+            Some((name, project)) => worded(Piece::Project(Box::new((*project).clone())), name),
+            None => worded(Piece::Icon(icon::STACK, if look.project.is_some() { p().text } else { p().muted }), "Project"),
+        };
+        let button = self.filter_button(ui, Name { label: "Project", hint: "Filter by project", drops: true }, &pieces);
+        self.hot.insert("history-project", button.rect);
+        egui::Popup::menu(&button).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+            menu_list(ui);
+            filters::names(ui, button.id.with("find"), "Search projects", button.clicked(), |ui, query| {
+                if query.is_empty() && menu_choice(ui, any(icon::STACK), "All projects", "", look.project.is_none()).clicked() {
+                    look.project = None;
+                    ui.close();
+                }
+                for (name, project) in projects.iter().filter(|(name, _)| name.to_lowercase().contains(query)) {
+                    let row = menu_row(ui, name, look.project.as_ref() == Some(&project.id), |ui| {
+                        self.project_badge(ui, project, 16.0, Sense::hover());
+                        filters::words(ui, name);
+                    });
+                    if row.clicked() {
+                        look.project = Some(project.id.clone());
+                        ui.close();
+                    }
                 }
             });
         });
-        Frame::new().inner_margin(Margin { left: 24, right: 24, top: 2, bottom: 12 }).show(ui, |ui| {
-            if compact {
-                search_bar(ui, search_id, &mut query, "Search history");
-                ui.add_space(6.0);
-            }
-            let archived_id = ui.next_auto_id().with(2usize);
-            choice(ui, &mut shelf, &[
-                (Shelf::All, &format!("All  {total}")),
-                (Shelf::Settled, &format!("Settled  {settled}")),
-                (Shelf::Archived, &format!("Archived  {archived}")),
-            ]);
-            if let Some(tab) = ui.ctx().read_response(archived_id) {
-                self.hot.insert("history-archived", tab.rect);
+
+        let (_, name, glyph) = Shelf::EACH.into_iter().find(|(shelf, ..)| *shelf == look.shelf).unwrap_or(Shelf::EACH[0]);
+        let ink = if look.shelf == Shelf::All { p().muted } else { p().text };
+        let button = self.filter_button(ui, Name { label: "Status", hint: "Filter by status", drops: true }, &worded(Piece::Icon(glyph, ink), name));
+        self.hot.insert("history-status", button.rect);
+        egui::Popup::menu(&button).show(|ui| {
+            menu_list(ui);
+            for (shelf, name, glyph) in Shelf::EACH {
+                let count = past.iter().filter(|p| shelf.holds(p) && look.picks(p)).count().to_string();
+                if menu_choice(ui, any(glyph), name, &count, look.shelf == shelf).clicked() {
+                    look.shelf = shelf;
+                }
             }
         });
-        past.retain(|p| match shelf { Shelf::All => true, Shelf::Settled => p.settled, Shelf::Archived => p.archived });
+    }
+
+    pub(super) fn history_page(&mut self, ui: &mut Ui) {
+        let id = ui.make_persistent_id("history");
+        let search_id = ui.make_persistent_id("history-search");
+        let mut look = ui.data(|d| d.get_temp::<Look>(id)).unwrap_or_default();
+        let mut past = past_threads(&self.core.lock(), &look.query);
+        let total = past.len();
+        let roomy = ui.available_width() >= 760.0;
+        let stacked_tools = ui.available_width() < 460.0;
+        Frame::new().inner_margin(Margin::symmetric(24, 0)).show(ui, |ui| {
+            ui.set_height(52.0);
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                ui.add_space(sidebar::under_toggle(ui));
+                ui.label(RichText::new("History").font(medium(14.0)).color(p().text));
+            });
+        });
+        Frame::new().inner_margin(Margin { left: 24, right: 24, top: 2, bottom: 12 }).show(ui, |ui| {
+            ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), filters::HEIGHT), Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                self.history_filters(ui, &past, &mut look, roomy);
+                if !stacked_tools {
+                    search_bar(ui, search_id, &mut look.query, "Search titles, requests and replies");
+                }
+            });
+            if stacked_tools {
+                ui.add_space(6.0);
+                search_bar(ui, search_id, &mut look.query, "Search history");
+            }
+        });
+        past.retain(|p| look.shows(p));
         if past.is_empty() {
             let area = ui.available_rect_before_wrap();
             ui.painter().hline(area.x_range(), area.top(), Stroke::new(1.0, p().line));
             Frame::new().inner_margin(Margin::symmetric(24, 12)).show(ui, |ui| {
                 ui.add_space((ui.available_height() * 0.22).max(24.0));
-                let searching = !query.trim().is_empty();
+                let searching = !look.query.trim().is_empty() && total == 0;
+                let others = total > 0 && (look.project.is_some() || look.provider.is_some() || !look.query.trim().is_empty());
                 let (glyph, heading, body, action) = if searching {
                     (
                         icon::MAGNIFYING_GLASS,
                         "No matching threads",
-                        format!("Nothing matched “{}”. Try a different title, request, or reply.", query.trim()),
+                        format!("Nothing matched “{}”. Try a different title, request, or reply.", look.query.trim()),
                         Some((icon::X, "Clear search")),
                     )
-                } else if shelf == Shelf::Archived {
+                } else if others {
+                    (
+                        icon::STACK,
+                        "No matching threads",
+                        "No thread fits these filters.".to_string(),
+                        Some((icon::X, "Clear filters")),
+                    )
+                } else if look.shelf == Shelf::Archived {
                     (
                         icon::ARCHIVE,
                         "No archived threads",
                         "Threads you archive from the sidebar will be kept here for later.".to_string(),
                         (total > 0).then_some((icon::STACK, "View all threads")),
                     )
-                } else if shelf == Shelf::Settled {
+                } else if look.shelf == Shelf::Settled {
                     (
                         icon::CHECK,
                         "No settled threads",
@@ -360,16 +468,16 @@ impl App {
                     ui.set_max_width(max_w);
                     if empty_state(ui, glyph, heading, &body, action) {
                         if searching {
-                            query.clear();
-                        } else if shelf == Shelf::Archived && settled > 0 {
-                            shelf = Shelf::All;
+                            look.query.clear();
+                        } else {
+                            look = Look { query: std::mem::take(&mut look.query), ..Default::default() };
                         }
                     }
                 });
             });
         } else {
-            if !past.iter().any(|p| p.id == selected) {
-                selected = past[0].id.clone();
+            if !past.iter().any(|p| p.id == look.selected) {
+                look.selected = past[0].id.clone();
             }
             let area = ui.available_rect_before_wrap();
             let stacked = area.width() < 620.0;
@@ -387,7 +495,7 @@ impl App {
             let mut list = ui.new_child(egui::UiBuilder::new().id_salt("history-left").max_rect(left));
             list.spacing_mut().item_spacing.y = 0.0;
             let entries = by_day(&past, local_day(now));
-            egui::ScrollArea::vertical().id_salt(("history-list", shelf == Shelf::Archived)).auto_shrink(false).show_rows(
+            egui::ScrollArea::vertical().id_salt(("history-list", look.shelf == Shelf::Archived)).auto_shrink(false).show_rows(
                 &mut list,
                 ROW,
                 entries.len(),
@@ -411,18 +519,18 @@ impl App {
                                     ui.painter().hline(line_left..=line_right, rect.bottom() - 14.0, Stroke::new(1.0, p().line.gamma_multiply(0.75)));
                                 }
                             }
-                            Entry::Thread(index) => self.history_row(ui, &past[index], now, &mut selected, index == 0),
+                            Entry::Thread(index) => self.history_row(ui, &past[index], now, &mut look.selected, index == 0),
                         }
                     }
                 },
             );
-            if let Some(shown) = past.iter().find(|p| p.id == selected) {
+            if let Some(shown) = past.iter().find(|p| p.id == look.selected) {
                 let mut pane = ui.new_child(egui::UiBuilder::new().id_salt("history-right").max_rect(right));
                 self.history_reading(&mut pane, shown, now);
             }
             ui.advance_cursor_after_rect(area);
         }
-        ui.data_mut(|d| d.insert_temp(id, (query, shelf, selected)));
+        ui.data_mut(|d| d.insert_temp(id, look));
     }
 
     fn history_row(&mut self, ui: &mut Ui, past: &Past, now: i64, selected: &mut String, first: bool) {
@@ -671,7 +779,7 @@ mod tests {
             let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 800.0));
             app.hot.clear();
             let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| app.history_page(ui));
-            for key in ["history-archived", "history-first", "history-open"] {
+            for key in ["history-status", "history-project", "history-agent", "history-first", "history-open"] {
                 assert!(screen.contains_rect(app.hot[key]), "{key} {:?}", app.hot[key]);
             }
             assert!(!app.hot["history-first"].intersects(app.hot["history-open"]));
@@ -702,6 +810,12 @@ mod tests {
         assert_eq!(ids("login"), ["old"]);
         assert_eq!(ids("absent"), Vec::<String>::new());
         assert_eq!([day_group(0), day_group(1), day_group(6), day_group(7)], ["Today", "Yesterday", "This week", "Earlier"]);
+        let past = past_threads(&st, "");
+        let shown = |look: Look| past.iter().filter(|p| look.shows(p)).map(|p| p.id.as_str()).collect::<Vec<_>>();
+        assert_eq!(shown(Look { provider: Some(Provider::Claude), ..Default::default() }), ["shelved", "old"]);
+        assert!(shown(Look { provider: Some(Provider::Codex), ..Default::default() }).is_empty());
+        assert!(shown(Look { project: Some("other".into()), ..Default::default() }).is_empty());
+        assert_eq!(shown(Look { project: Some("p".into()), shelf: Shelf::Archived, ..Default::default() }), ["shelved"]);
         assert_eq!(past_threads(&st, "shelved")[0].detail, "leo · Claude · Archived");
         assert_eq!(age(100_000, 99_999), "Just now");
         assert_eq!(age(200_000, 100_000), "Yesterday");

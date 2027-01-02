@@ -860,7 +860,7 @@ impl App {
                 Err(error) => form.error = Some(error),
             }
         }
-        if !cancel && !modal.should_close() {
+        if !cancel && !leaves(&modal) {
             self.schedules_page_state.form = Some(form);
         }
     }
@@ -868,14 +868,14 @@ impl App {
     fn schedule_fields(&mut self, ui: &mut Ui, form: &mut Form, lists: &Lists, now: i64) -> bool {
         let mut submit = false;
         let mut line = |ui: &mut Ui, text: &mut String, hint: &str, width: f32| {
-            let edit = ui.add(text_field(egui::TextEdit::singleline(text)).hint_text(hint).desired_width(width));
+            let edit = ui.add(text_field(egui::TextEdit::singleline(text).hint_text(hint).desired_width(width)));
             submit |= edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
             edit
         };
         let name = line(ui, &mut form.name, "Name, e.g. Morning PR check", f32::INFINITY);
         self.hot.insert("schedule-name", name.rect);
         ui.add_space(10.0);
-        let prompt = ui.add(text_field(egui::TextEdit::multiline(&mut form.prompt)).hint_text("What should the agent do each time this runs?").desired_rows(4).desired_width(f32::INFINITY));
+        let prompt = ui.add(text_field(egui::TextEdit::multiline(&mut form.prompt).hint_text("What should the agent do each time this runs?").desired_rows(4).desired_width(f32::INFINITY)));
         self.hot.insert("schedule-prompt", prompt.rect);
 
         section(ui, "Runs in");
@@ -977,7 +977,7 @@ impl App {
         ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 34.0), Layout::left_to_right(Align::Center), |ui| {
             ui.set_min_height(34.0);
             let kinds = [(When::Time, "At a time"), (When::Once, "Once"), (When::Interval, "Every interval")];
-            let when = ui.scope(|ui| choice(ui, &mut form.when, &kinds)).response;
+            let when = ui.scope(|ui| choice(ui, "Runs", &mut form.when, &kinds)).response;
             self.hot.insert("schedule-when", when.rect);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
