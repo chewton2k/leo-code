@@ -167,11 +167,9 @@ pub(super) fn counts(ui: &mut Ui, added: usize, removed: usize) {
     ui.label(RichText::new(format!("+{added}")).font(mono(SMALL)).color(p().added()));
 }
 
-pub(super) fn checks_warning(ui: &mut Ui, pr: &Pr) {
-    if let Some(unfinished) = pr.unfinished() {
-        let color = if pr.count(CheckState::Failed) > 0 { p().bad } else { p().orange };
-        ui.add(egui::Label::new(RichText::new(format!("{unfinished}.")).color(color)).wrap());
-    }
+pub(super) fn checks_warning(pr: &Pr) -> Option<RichText> {
+    let color = if pr.count(CheckState::Failed) > 0 { p().bad } else { p().orange };
+    pr.unfinished().map(|unfinished| RichText::new(format!("{unfinished}.")).color(color))
 }
 
 impl App {
@@ -596,11 +594,17 @@ impl App {
         let title = if panel { "Open on GitHub".into() } else { format!("#{} {}", pr.number, pr.title) };
         let merging = self.side.merge_job.is_some() || run.merging;
         let mut fix = None;
+        let mut ask_merge = false;
         let mut open_in_leo = false;
         with_trailing(
             ui,
             |ui| {
                 let tag = |ui: &mut Ui, text: &str, color| ui.label(RichText::new(text).size(SMALL).color(color));
+                let mut merge = |ui: &mut Ui| {
+                    if pr.mergeable() {
+                        ask_merge = ui.add(egui::Button::new(RichText::new("Merge").color(p().text)).fill(p().tint)).clicked();
+                    }
+                };
                 ui.add_space(8.0);
                 if fixing {
                     tag(ui, if committing && !busy { "Committing…" } else { "Fixing…" }, p().running);
@@ -620,14 +624,15 @@ impl App {
                     if button.clicked() {
                         fix = Some(true);
                     }
+                    merge(ui);
                 } else if pending && watch.merge {
-                    tag(ui, "Waiting for checks", p().warn);
+                    merge(ui);
+                    tag(ui, "Waiting", p().warn);
                 } else if pending && !watch.tried_head.is_empty() {
+                    merge(ui);
                     tag(ui, "Checking…", p().warn);
                 } else if pr.mergeable() {
-                    if ui.add(egui::Button::new(RichText::new("Merge").color(p().text)).fill(p().tint)).clicked() {
-                        self.side.confirm_merge = Some((pr.number, pr.head.clone()));
-                    }
+                    merge(ui);
                 } else {
                     tag(ui, state, color);
                 }
@@ -646,13 +651,18 @@ impl App {
                 }
             },
         );
+        if ask_merge {
+            self.side.confirm_merge = Some((pr.number, pr.head.clone()));
+        }
         if open_in_leo {
             self.open_pull(pr.url.clone());
         }
         if self.side.confirm_merge.as_ref().is_some_and(|(n, head)| *n == pr.number && *head == pr.head) {
             let method = self.core.lock().settings.merge_method;
             ui.add(egui::Label::new(RichText::new(format!("{} #{} into {}?", method.action(), pr.number, pr.base)).size(SMALL).color(p().warn)).wrap());
-            checks_warning(ui, pr);
+            if let Some(warning) = checks_warning(pr) {
+                ui.add(egui::Label::new(warning.size(SMALL)).wrap());
+            }
             ui.horizontal(|ui| {
                 if ui.button("Confirm merge").clicked() {
                     self.side.confirm_merge = None;
@@ -1012,6 +1022,51 @@ impl App {
 mod tests {
     use super::*;
     use crate::core::Core;
+
+    #[test]
+    fn the_overview_offers_a_merge_beside_a_fix_and_says_what_has_not_passed() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+        let project = app.core.open_project(&dir.0.to_string_lossy());
+        let id = app.core.new_thread(&project, crate::state::Provider::Claude, "default", None);
+        (app.project, app.thread) = (Some(project), Some(id.clone()));
+        app.side.dir = app.git_dir();
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        ctx.all_styles_mut(|s| s.animation_time = 0.0);
+        let check = |state| crate::git::Check { name: "test".into(), state, link: String::new() };
+        let mut pr = Pr { number: 42, title: "Keep the project list in sync when branches change".into(), url: "https://github.com/team/repo/pull/42".into(), state: "OPEN".into(), head: "abc".into(), base: "main".into(), unstable: true, checks: vec![check(CheckState::Failed)], ..Default::default() };
+        let frame = |app: &mut App, pr: &Pr, events| {
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(280.0, 500.0))), events, ..Default::default() };
+            let out = ctx.run_ui(input, |ui| app.pr_rows(ui, pr, false));
+            out.shapes.iter().filter_map(|s| if let egui::Shape::Text(t) = &s.shape { Some((t.galley.text().to_string(), t.pos + t.galley.size() / 2.0)) } else { None }).collect::<Vec<_>>()
+        };
+        let says = |words: &[(String, egui::Pos2)], text: &str| words.iter().any(|(word, _)| word == text);
+        let press = |app: &mut App, pr: &Pr, word: &str| {
+            let at = frame(app, pr, vec![]).iter().find(|(text, _)| text == word).unwrap_or_else(|| panic!("no {word}")).1;
+            for event in [egui::Event::PointerMoved(at)].into_iter().chain([true, false].map(|pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() })) {
+                frame(app, pr, vec![event]);
+            }
+            frame(app, pr, vec![])
+        };
+        let words = frame(&mut app, &pr, vec![]);
+        assert!(says(&words, "Fix") && says(&words, "Merge") && !says(&words, "Confirm merge"), "{words:?}");
+        let words = press(&mut app, &pr, "Merge");
+        assert!(says(&words, "1 check failed.") && says(&words, "Confirm merge"), "{words:?}");
+        assert!(app.side.merge_job.is_none(), "nothing merges before the person confirms");
+        press(&mut app, &pr, "Cancel");
+
+        pr.checks = vec![check(CheckState::Pending)];
+        app.core.edit(&id, |t| (t.harness.pull.number, t.harness.pull.merge) = (42, true));
+        let words = press(&mut app, &pr, "Merge");
+        assert!(says(&words, "Waiting") && says(&words, "1 check is still running."), "{words:?}");
+        press(&mut app, &pr, "Cancel");
+        for stopped in [Pr { unstable: false, ..pr.clone() }, Pr { draft: true, ..pr.clone() }, Pr { conflicting: true, ..pr }] {
+            assert!(!says(&frame(&mut app, &stopped, vec![]), "Merge"));
+        }
+    }
 
     #[test]
     fn a_pull_request_is_read_less_while_away_and_at_once_on_return() {

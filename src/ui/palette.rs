@@ -513,6 +513,7 @@ impl App {
                     acts.push(act("Merge", PullAct::Merge));
                 } else {
                     acts.extend([act("Review", PullAct::Review), act("Fix", PullAct::Fix)]);
+                    acts.extend(pr.mergeable().then(|| act("Merge", PullAct::Merge)));
                 }
                 acts
             } else {

@@ -1381,7 +1381,9 @@ impl Detail {
             } else {
                 let short = &head[..head.len().min(7)];
                 ui.add(egui::Label::new(RichText::new(format!("{} #{number} into {} at {short}?", method.action(), github::one_line(&pull.pr.base, 40))).font(medium(15.0)).color(p().text)).wrap());
-                super::details::checks_warning(ui, &pull.pr);
+                if let Some(unfinished) = super::details::checks_warning(&pull.pr) {
+                    ui.add(egui::Label::new(unfinished).wrap());
+                }
                 if let Some(warning) = warning {
                     ui.add(egui::Label::new(RichText::new(warning).color(p().warn)).wrap());
                 }
