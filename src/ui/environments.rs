@@ -811,7 +811,7 @@ impl App {
                         ui.label(RichText::new("Tailscale name").font(medium(13.0)).color(p().text));
                         ui.add_sized(
                             [ui.available_width(), 36.0],
-                            text_field(egui::TextEdit::singleline(host)).hint_text("leo-macbook-air"),
+                            text_field(egui::TextEdit::singleline(host).hint_text("leo-macbook-air")),
                         );
                     }
                     ui.add_space(6.0);

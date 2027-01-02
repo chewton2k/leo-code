@@ -956,7 +956,7 @@ impl App {
                             });
                             return;
                         }
-                        let field = text_field(egui::TextEdit::singleline(&mut import.query)).id(egui::Id::new(FIELD)).hint_text(hint).desired_width(f32::INFINITY);
+                        let field = text_field(egui::TextEdit::singleline(&mut import.query).id(egui::Id::new(FIELD)).hint_text(hint).desired_width(f32::INFINITY));
                         let edit = ui.add(field);
                         if ui.memory(|m| m.focused().is_none()) {
                             edit.request_focus();

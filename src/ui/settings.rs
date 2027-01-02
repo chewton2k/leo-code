@@ -500,17 +500,6 @@ pub(super) fn setting_choice(ui: &mut Ui, first: bool, lead: impl FnOnce(&mut Ui
     }
 }
 
-fn outlined_field(ui: &mut Ui, edit: impl FnOnce(&mut Ui) -> egui::Response) -> egui::Response {
-    let around = ui.scope_builder(egui::UiBuilder::new().sense(Sense::click()), |ui| Frame::new().inner_margin(Margin::symmetric(12, 9)).show(ui, edit).inner);
-    let field = around.inner;
-    if around.response.clicked() {
-        field.request_focus();
-    }
-    let edge = if field.has_focus() { p().text } else { p().edge() };
-    ui.painter().rect_stroke(around.response.rect, 8, Stroke::new(1.0, edge), egui::StrokeKind::Inside);
-    field
-}
-
 fn rules_field(ui: &mut Ui, owner: &str, saved: &str, (title, hint): (&str, &str)) -> Option<String> {
     let pending = egui::Id::new(RULES_DRAFT);
     let draft = ui.data(|d| d.get_temp::<(String, String)>(pending)).filter(|(of, _)| of == owner);
@@ -532,7 +521,7 @@ fn rules_field(ui: &mut Ui, owner: &str, saved: &str, (title, hint): (&str, &str
         }).inner;
         ui.add_space(5.0);
         let edit = egui::TextEdit::multiline(&mut text).id(pending.with(owner)).hint_text(hint.to_string()).char_limit(WRITE_RULES_CAP).desired_rows(3);
-        let response = outlined_field(ui, |ui| {
+        let response = tall_field(ui, |ui| {
             egui::ScrollArea::vertical().id_salt((RULES_DRAFT, owner)).max_height(140.0).show(ui, |ui| ui.add(edit.frame(Frame::NONE).desired_width(f32::INFINITY))).inner
         })
         .labelled_by(label);
@@ -1043,7 +1032,7 @@ fn cli_path_field(ui: &mut Ui, provider: Provider, saved: &str, hint: &str) {
             last_drawn: 0,
             check: PathCheck::Editing,
         });
-        let response = ui.add(text_field(egui::TextEdit::singleline(&mut edit.draft)).id(id).hint_text(hint.to_string()).desired_width(width));
+        let response = ui.add(text_field(egui::TextEdit::singleline(&mut edit.draft).id(id).hint_text(hint.to_string()).desired_width(width)));
         let response = response.on_hover_text(if edit.draft.is_empty() { hint } else { &edit.draft });
         if response.changed() || response.lost_focus() && matches!(edit.check, PathCheck::Invalid) {
             edit.check = PathCheck::Editing;
@@ -2401,7 +2390,7 @@ impl App {
                 ui.add_space(5.0);
                 let checked = branch_prefix(&draft);
                 let edit = egui::TextEdit::singleline(&mut draft).id(field).font(mono(12.5)).hint_text(BRANCH_PREFIX);
-                let response = ui.add(text_field(edit).desired_width(f32::INFINITY));
+                let response = ui.add(text_field(edit.desired_width(f32::INFINITY)));
                 self.hot.insert("project-prefix", response.rect);
                 let checked = if response.changed() { branch_prefix(&draft) } else { checked };
                 if response.changed() {
@@ -2440,7 +2429,7 @@ impl App {
                 });
                 ui.add_space(5.0);
                 let edit = egui::TextEdit::singleline(&mut command).id_salt(("project-setup", &project.id)).font(mono(12.5)).hint_text("npm ci");
-                let response = ui.add(text_field(edit).desired_width(f32::INFINITY));
+                let response = ui.add(text_field(edit.desired_width(f32::INFINITY)));
                 self.hot.insert("project-setup", response.rect);
                 if response.changed() {
                     ui.data_mut(|d| d.insert_temp(pending, (project.id.clone(), command.clone())));
@@ -2464,7 +2453,7 @@ impl App {
                 });
                 ui.add_space(5.0);
                 let edit = egui::TextEdit::singleline(&mut command).id_salt(("project-cleanup", &project.id)).font(mono(12.5)).hint_text("npm run clean");
-                let response = ui.add(text_field(edit).desired_width(f32::INFINITY));
+                let response = ui.add(text_field(edit.desired_width(f32::INFINITY)));
                 self.hot.insert("project-cleanup", response.rect);
                 if response.changed() {
                     ui.data_mut(|d| d.insert_temp(pending, (project.id.clone(), command.clone())));
@@ -2521,7 +2510,7 @@ impl App {
                         });
                         ui.add_space(5.0);
                         let edit = egui::TextEdit::singleline(&mut checks.command).id(egui::Id::new(("project-check", &project.id))).font(mono(12.5)).hint_text("The agent decides");
-                        let response = ui.add(text_field(edit).desired_width(f32::INFINITY));
+                        let response = ui.add(text_field(edit.desired_width(f32::INFINITY)));
                         self.hot.insert("project-check", response.rect);
                         if response.changed() {
                             ui.data_mut(|d| d.insert_temp(pending, (project.id.clone(), checks.command.clone())));
@@ -3004,8 +2993,8 @@ impl App {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 6.0;
             let name = ui.label(RichText::new("Name").size(12.0).color(p().muted)).id;
-            let edit = egui::TextEdit::singleline(&mut form.profile.name).id(ProfileForm::field(form.at, "name")).hint_text("reviewer").frame(Frame::NONE).desired_width(f32::INFINITY);
-            let field = outlined_field(ui, |ui| ui.add(edit)).labelled_by(name);
+            let edit = egui::TextEdit::singleline(&mut form.profile.name).id(ProfileForm::field(form.at, "name")).hint_text("reviewer").desired_width(f32::INFINITY);
+            let field = ui.add(text_field(edit)).labelled_by(name);
             self.hot.insert("profile-name", field.rect);
             if fresh && !form.shown {
                 field.request_focus();
@@ -3056,8 +3045,8 @@ impl App {
                 ui.add_space(8.0);
             }
             let words = ui.label(RichText::new("Instructions").size(12.0).color(p().muted)).id;
-            let edit = egui::TextEdit::multiline(&mut form.profile.instructions).id(ProfileForm::field(form.at, "instructions")).hint_text("What this worker should do").desired_rows(3).frame(Frame::NONE).desired_width(f32::INFINITY);
-            outlined_field(ui, |ui| ui.add(edit)).labelled_by(words);
+            let edit = egui::TextEdit::multiline(&mut form.profile.instructions).id(ProfileForm::field(form.at, "instructions")).hint_text("What this worker should do").desired_rows(3).desired_width(f32::INFINITY);
+            ui.add(text_field(edit)).labelled_by(words);
             if !form.error.is_empty() {
                 ui.add_space(4.0);
                 quiet(ui, form.error, p().bad);

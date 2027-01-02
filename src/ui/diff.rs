@@ -397,12 +397,11 @@ impl Notes {
         let mut done = None;
         Frame::new().fill(p().raised).corner_radius(8).outer_margin(Margin::symmetric(8, 2)).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
             ui.set_width(width - 40.0);
-            let edit = ui.add(
+            let edit = ui.add(text_field(
                 egui::TextEdit::singleline(&mut d.note)
                     .hint_text(RichText::new("Comment · Enter adds, Esc cancels").color(p().muted))
-                    .desired_width(f32::INFINITY)
-                    .margin(Margin::symmetric(12, 8)),
-            );
+                    .desired_width(f32::INFINITY),
+            ));
             if std::mem::take(&mut d.fresh) {
                 edit.request_focus();
             }

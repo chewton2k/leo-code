@@ -230,7 +230,7 @@ impl Find {
             ui.horizontal_wrapped(|ui| {
                 ui.label(ico(icon::MAGNIFYING_GLASS).color(p().muted));
                 let width = (ui.available_width() - 160.0).clamp(40.0, 220.0);
-                let edit = ui.add(text_field(egui::TextEdit::singleline(&mut self.query)).id(egui::Id::new(edit_id)).hint_text("Find in thread").desired_width(width));
+                let edit = ui.add(text_field(egui::TextEdit::singleline(&mut self.query).id(egui::Id::new(edit_id)).hint_text("Find in thread").desired_width(width)));
                 if !self.focused {
                     edit.request_focus();
                     self.focused = true;

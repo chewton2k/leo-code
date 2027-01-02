@@ -1251,14 +1251,13 @@ impl App {
         Frame::new().inner_margin(Margin::symmetric(10, 6)).show(ui, |ui| {
             ui.horizontal(|ui| {
                 let pad = ((28.0 - ui.text_style_height(&egui::TextStyle::Body)) / 2.0).round() as i8;
-                let edit = ui.add(
+                let edit = ui.add(Outlined(
                     egui::TextEdit::singleline(&mut self.editor.filter)
                         .id(field)
                         .hint_text("Find files or words…")
-                        .background_color(p().tint)
                         .margin(Margin { left: 12, right: 32, top: pad, bottom: pad })
                         .desired_width((ui.available_width() - 28.0).max(80.0)),
-                );
+                ));
                 self.hot.insert("files-filter", edit.rect);
                 if std::mem::take(&mut self.editor.filter_focus) {
                     edit.request_focus();
@@ -1519,14 +1518,13 @@ impl App {
             let mut step = None;
             Frame::new().fill(p().ground).inner_margin(Margin::symmetric(12, 4)).show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    let resp = ui.add(
+                    let resp = ui.add(Outlined(
                         egui::TextEdit::singleline(&mut self.editor.find_query)
                             .id(find_id)
                             .hint_text("Find in file…")
-                            .background_color(p().tint)
                             .margin(Margin::symmetric(12, 6))
                             .desired_width((ui.available_width() - 120.0).clamp(80.0, 260.0)),
-                    );
+                    ));
                     if self.editor.find_focus {
                         resp.request_focus();
                         self.editor.find_focus = false;
@@ -3341,11 +3339,11 @@ impl App {
         ui.label(RichText::new(heading).size(12.0).color(p().muted));
         let hint = |text: &str| RichText::new(if writing { "Writing…" } else { text }).color(p().muted);
         let title = egui::TextEdit::singleline(&mut form.title).id(owner.with("pr-title")).hint_text(hint("Title"));
-        let title = ui.add(title.background_color(p().tint).desired_width(f32::INFINITY).margin(Margin::symmetric(12, 8)));
+        let title = ui.add(text_field(title.desired_width(f32::INFINITY)));
         self.hot.insert("pr-title", title.rect);
         let body = egui::TextEdit::multiline(&mut form.body).id(owner.with("pr-body")).hint_text(hint("Description")).desired_rows(4);
-        egui::ScrollArea::vertical().id_salt("pr-body").max_height(180.0).show(ui, |ui| {
-            ui.add(body.background_color(p().tint).desired_width(f32::INFINITY).margin(Margin::symmetric(12, 8)));
+        tall_field(ui, |ui| {
+            egui::ScrollArea::vertical().id_salt("pr-body").max_height(180.0).show(ui, |ui| ui.add(body.frame(Frame::NONE).desired_width(f32::INFINITY))).inner
         });
         let ready = idle && !form.title.trim().is_empty();
         ui.horizontal(|ui| {
@@ -3382,7 +3380,7 @@ impl App {
         let drafter = self.drafter();
         let writing = self.draft_job.as_ref().is_some_and(|(of, pull, _)| *of == owner && !*pull);
         let mut draft = self.draft_failure(ui, owner);
-        Frame::new().fill(p().tint).corner_radius(8).inner_margin(Margin { left: 12, right: 4, top: 3, bottom: 3 }).show(ui, |ui| {
+        Frame::new().stroke(Stroke::new(1.0, p().edge())).corner_radius(8).inner_margin(Margin { left: 12, right: 4, top: 2, bottom: 2 }).show(ui, |ui| {
             ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 28.0), Layout::right_to_left(Align::Center), |ui| {
                 let enabled = !nothing && self.draft_job.is_none() && self.git_job.is_none() && drafter.is_some();
                 let button = ui.add_enabled_ui(enabled, |ui| toggle_button(ui, icon::LIGHTNING, "Draft commit message from the diff", "", false)).inner

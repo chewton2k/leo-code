@@ -122,7 +122,7 @@ impl PickTime {
                     }
                 });
                 ui.horizontal(|ui| {
-                    let field = text_field(egui::TextEdit::singleline(&mut self.time)).id(id.with("time")).char_limit(8).desired_width(96.0);
+                    let field = text_field(egui::TextEdit::singleline(&mut self.time).id(id.with("time")).char_limit(8).desired_width(96.0));
                     let field = ui.add(field).on_hover_text("Time");
                     if fresh {
                         field.request_focus();

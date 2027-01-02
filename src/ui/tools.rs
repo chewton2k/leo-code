@@ -72,7 +72,7 @@ fn field(ui: &mut Ui, label: &str, hint: &str, value: &mut String, focus: bool) 
         if matches!(label, "Web address" | "Command") {
             edit = edit.font(mono(13.0));
         }
-        let mut response = ui.add(text_field(edit).desired_width(f32::INFINITY));
+        let mut response = ui.add(text_field(edit.desired_width(f32::INFINITY)));
         if let Some(name) = name {
             response = response.labelled_by(name);
         }

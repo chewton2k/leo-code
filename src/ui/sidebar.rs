@@ -1057,12 +1057,11 @@ impl App {
             let ui = &mut ui.new_child(egui::UiBuilder::new().max_rect(bar).layout(Layout::right_to_left(Align::Center)));
             ui.spacing_mut().item_spacing.x = 4.0;
             self.view_menu(ui);
-            ui.add(egui::TextEdit::singleline(&mut filter)
+            ui.add(Outlined(egui::TextEdit::singleline(&mut filter)
                 .id(edit_id)
                 .hint_text("Filter threads")
-                .background_color(p().tint)
                 .margin(margin)
-                .desired_width(f32::INFINITY))
+                .desired_width(f32::INFINITY)))
         };
         if edit.changed() {
             ui.ctx().request_repaint();

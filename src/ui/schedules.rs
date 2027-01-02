@@ -868,14 +868,14 @@ impl App {
     fn schedule_fields(&mut self, ui: &mut Ui, form: &mut Form, lists: &Lists, now: i64) -> bool {
         let mut submit = false;
         let mut line = |ui: &mut Ui, text: &mut String, hint: &str, width: f32| {
-            let edit = ui.add(text_field(egui::TextEdit::singleline(text)).hint_text(hint).desired_width(width));
+            let edit = ui.add(text_field(egui::TextEdit::singleline(text).hint_text(hint).desired_width(width)));
             submit |= edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
             edit
         };
         let name = line(ui, &mut form.name, "Name, e.g. Morning PR check", f32::INFINITY);
         self.hot.insert("schedule-name", name.rect);
         ui.add_space(10.0);
-        let prompt = ui.add(text_field(egui::TextEdit::multiline(&mut form.prompt)).hint_text("What should the agent do each time this runs?").desired_rows(4).desired_width(f32::INFINITY));
+        let prompt = ui.add(text_field(egui::TextEdit::multiline(&mut form.prompt).hint_text("What should the agent do each time this runs?").desired_rows(4).desired_width(f32::INFINITY)));
         self.hot.insert("schedule-prompt", prompt.rect);
 
         section(ui, "Runs in");

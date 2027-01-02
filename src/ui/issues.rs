@@ -752,8 +752,8 @@ impl App {
                     if wide && choice(ui, "Show", &mut issues.only, &tabs) {
                         issues.sel = 0;
                     }
-                    ui.add(text_field(egui::TextEdit::singleline(&mut issues.query)).id(egui::Id::new(FIELD))
-                        .hint_text("Search or paste a link").desired_width(f32::INFINITY))
+                    ui.add(text_field(egui::TextEdit::singleline(&mut issues.query).id(egui::Id::new(FIELD))
+                        .hint_text("Search or paste a link").desired_width(f32::INFINITY)))
                 }).inner;
                 if ui.memory(|m| m.focused().is_none()) {
                     edit.request_focus();

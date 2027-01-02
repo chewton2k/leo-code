@@ -1113,8 +1113,34 @@ pub(super) fn settings_rows(ui: &mut Ui, rows: impl FnOnce(&mut Ui)) {
 }
 
 /// One settings row: label (and an optional quiet line under it) left, controls right.
-pub(super) fn text_field(edit: egui::TextEdit<'_>) -> egui::TextEdit<'_> {
-    edit.margin(egui::Margin::symmetric(12, 8)).background_color(p().tint)
+pub(super) fn text_field(edit: egui::TextEdit<'_>) -> Outlined<'_> {
+    Outlined(edit.margin(egui::Margin::symmetric(12, 8)))
+}
+
+pub(super) struct Outlined<'t>(pub(super) egui::TextEdit<'t>);
+
+impl egui::Widget for Outlined<'_> {
+    fn ui(self, ui: &mut Ui) -> egui::Response {
+        let style = ui.style().clone();
+        let widgets = &mut ui.visuals_mut().widgets;
+        for state in [&mut widgets.noninteractive, &mut widgets.inactive, &mut widgets.hovered, &mut widgets.active] {
+            state.bg_stroke = Stroke::new(1.0, p().edge());
+        }
+        let response = ui.add(self.0.background_color(Color32::TRANSPARENT));
+        ui.set_style(style);
+        response
+    }
+}
+
+pub(super) fn tall_field(ui: &mut Ui, edit: impl FnOnce(&mut Ui) -> egui::Response) -> egui::Response {
+    let around = ui.scope_builder(egui::UiBuilder::new().sense(Sense::click()), |ui| Frame::new().inner_margin(Margin::symmetric(12, 8)).show(ui, edit).inner);
+    let field = around.inner;
+    if around.response.clicked() {
+        field.request_focus();
+    }
+    let edge = if field.has_focus() { p().text } else { p().edge() };
+    ui.painter().rect_stroke(around.response.rect, 8, Stroke::new(1.0, edge), egui::StrokeKind::Inside);
+    field
 }
 
 pub(super) fn setting(ui: &mut Ui, first: bool, lead: impl FnOnce(&mut Ui), right: impl FnOnce(&mut Ui)) {

@@ -2454,11 +2454,11 @@ impl App {
                 let secret = !sending && !decided
                     && self.desk.secret_row(ui, &owner, ui_key.with(("typed", step)), typed, &mut HashMap::new(), self.escape_text_edit);
                 let field = ui.add(
-                    text_field(egui::TextEdit::singleline(typed))
+                    text_field(egui::TextEdit::singleline(typed)
                         .id(ui_key.with(("typed", step)))
                         .hint_text("Or type your own answer")
                         .interactive(!sending && !decided)
-                        .desired_width(f32::INFINITY),
+                        .desired_width(f32::INFINITY)),
                 );
                 if field.changed() && !q.multi && !typed.is_empty() {
                     picked.clear();

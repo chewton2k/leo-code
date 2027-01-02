@@ -311,9 +311,9 @@ impl Preview {
                 reload = reloading(ui, icon::ARROW_CLOCKWISE, busy, |ui| button(ui, ready, icon::ARROW_CLOCKWISE, "Reload preview")).clicked();
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     outside = button(ui, ready, icon::ARROW_SQUARE_OUT, "Open in browser").clicked();
-                    let field = text_field(egui::TextEdit::singleline(&mut self.address))
+                    let field = text_field(egui::TextEdit::singleline(&mut self.address)
                         .hint_text("localhost:3000 or an .html file")
-                        .desired_width(ui.available_width());
+                        .desired_width(ui.available_width()));
                     let response = ui.add(field);
                     go = response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
                 });

@@ -23,7 +23,7 @@ Logical points, from `src/theme.rs` and `src/ui/widgets.rs`. Use the shared help
 | Spacing | 8 between related things, 24 between groups, 20 at a page's left and right edges |
 | Row height | 28 in menus, 44 to 56 in lists |
 | Corners | 8 controls, 10 menus, 14 dialogs |
-| Text box | `text_field`: 12 at the sides, 8 above and below |
+| Text box | `text_field`: thin outline, no fill, 12 at the sides, 8 above and below. One that scrolls uses `tall_field`, so the outline stays put |
 | Dialog | `dialog`: 24 all round |
 | Width | 760 for reading, 980 for wide lists, both centered |
 | Motion | `FAST` 0.12 s, `BASE` 0.18 s, `SLOW` 0.24 s |
@@ -59,7 +59,7 @@ Logical points, from `src/theme.rs` and `src/ui/widgets.rs`. Use the shared help
 | Filter a list | One dropdown per thing to filter, its choices drawn with their real logo, picture or label color |
 | Turn several on or off | The same dropdown, with a checkmark on each one that is on. It stays open while picking, and its button names what is on |
 | Add or edit an item in a list | The row opens in place and saves as it changes. A new one opens at the top of the list with Add and Cancel. No modal |
-| A text box in a form | Thin outline, no fill, 12 × 9 points of room around the text |
+| A text box | Thin outline that turns white while typing, no fill (`text_field`). Only the chat message boxes keep their fill |
 | Switch views in a panel | Underline tabs |
 | A page with nothing in it yet | Centered icon, title, one line and the white action, with example cards side by side under it |
 | One empty section among several | A single muted line |

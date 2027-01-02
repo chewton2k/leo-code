@@ -32,7 +32,7 @@ fn field(ui: &mut Ui, label: &str, hint: &str, value: &mut String, secret: bool,
     let mut entered = false;
     let mut edit = |ui: &mut Ui, label: egui::Id| {
         let edit = egui::TextEdit::singleline(value).id(egui::Id::new(("tickets", hint, secret))).hint_text(hint.to_string()).password(secret);
-        let response = ui.add(text_field(edit).desired_width(f32::INFINITY)).labelled_by(label);
+        let response = ui.add(text_field(edit.desired_width(f32::INFINITY))).labelled_by(label);
         entered = response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
     };
     if beside {

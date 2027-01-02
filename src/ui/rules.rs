@@ -303,7 +303,7 @@ impl App {
                     self.pick_action(ui, &mut adding);
                 } else {
                     let edit = egui::TextEdit::singleline(&mut adding.text).id(egui::Id::new("rule-command")).font(mono(12.5)).hint_text("docker push");
-                    let field = ui.add(text_field(edit).desired_width(f32::INFINITY));
+                    let field = ui.add(text_field(edit.desired_width(f32::INFINITY)));
                     self.hot.insert("rule-command", field.rect);
                     if std::mem::take(&mut adding.focus) {
                         field.request_focus();
