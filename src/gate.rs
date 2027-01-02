@@ -8,16 +8,18 @@ use std::path::{Path, PathBuf};
 
 mod merge;
 mod rules;
+mod shipped;
 pub(crate) use merge::{asked_to_merge, may_merge_pull, merge_rule};
 use merge::MERGES;
 pub use rules::{Deed, Rule, Say, said, set};
 pub(crate) use rules::{deeds, is_main, loosened, ruled};
 use rules::REFUSED;
+pub use shipped::{Picks, SHIPPED, Shipped, shipped, under};
+pub(crate) use shipped::asks_by_rule;
+use shipped::{ASKED, picked};
 
 /// Never run, whoever is watching: the agent is told why and keeps working.
 const BLOCK: &[(&str, &str)] = &[
-    ("sudo ", "needs root"),
-    ("doas ", "needs root"),
     ("mkfs", "formats a disk"),
     ("diskutil", "changes disks"),
     (":(){", "is a fork bomb"),
@@ -42,8 +44,6 @@ const ASK: &[(&str, &str)] = &[
     ("git stash clear", "deletes stashed work"),
     ("git filter-branch", "rewrites history"),
     ("git rebase", "rewrites history"),
-    ("chmod -r", "changes permissions recursively"),
-    ("chown -r", "changes ownership recursively"),
     ("killall", "kills processes"),
     ("kill -9", "kills processes"),
     ("pkill", "kills processes"),
@@ -82,6 +82,10 @@ impl Verdict {
     }
     /// The stricter of two verdicts.
     pub fn max(self, other: Verdict) -> Verdict {
+        picked(self).stricter(picked(other))
+    }
+
+    fn stricter(self, other: Verdict) -> Verdict {
         let hard = |v: Verdict| matches!(v, Verdict::Ask(why) if HARD.contains(&why) || UNREADABLE.contains(&why));
         if (other.rank(), hard(other)) > (self.rank(), hard(self)) { other } else { self }
     }
@@ -100,13 +104,8 @@ fn shell_pipe(cmd: &str) -> Verdict {
         (words.last() == Some(&"<") || typed) && matches!(name.as_str(), "sh" | "bash" | "zsh" | "dash" | "ksh" | "source" | ".")
     });
     let runs = || fed(cmd) || piped_to_program(cmd);
-    if (lower.contains("curl") || lower.contains("wget")) && runs() {
-        Verdict::Block("runs a script downloaded from the internet")
-    } else if decodes(cmd) && runs() {
-        Verdict::Ask("runs a command leo cannot read")
-    } else {
-        Verdict::Allow
-    }
+    let fetched = if (lower.contains("curl") || lower.contains("wget")) && runs() { Verdict::Block("runs a script downloaded from the internet") } else { Verdict::Allow };
+    fetched.max(if decodes(cmd) && runs() { Verdict::Ask("runs a command leo cannot read") } else { Verdict::Allow })
 }
 
 fn decodes(cmd: &str) -> bool {
@@ -260,16 +259,16 @@ fn protected(word: &str, project: Bounds) -> Verdict {
             config = is(".config");
         }
         if path.contains("support/leo-code/mcp") {
-            verdict = verdict.max(Verdict::Block("touches Leo's phone access or agent tokens"));
+            verdict = verdict.stricter(Verdict::Block("touches Leo's phone access or agent tokens"));
         }
         if path.contains("support/leo-code/state") {
-            verdict = verdict.max(Verdict::Block("touches Leo's saved state"));
+            verdict = verdict.stricter(Verdict::Block("touches Leo's saved state"));
         }
         let rc = path.strip_prefix("~/.").is_some_and(|name| name.ends_with("rc") && !name.contains('/'));
         if (hit && home) || rc {
-            verdict = verdict.max(project.elsewhere("touches your SSH keys, shell or agent config"));
+            verdict = verdict.stricter(project.elsewhere("touches your SSH keys, shell or agent config"));
         } else if hit {
-            verdict = verdict.max(Verdict::Ask("touches repo metadata, agent config or secrets"));
+            verdict = verdict.stricter(Verdict::Ask("touches repo metadata, agent config or secrets"));
         }
     }
     verdict
@@ -828,6 +827,7 @@ fn segment(segment: &str, project: Bounds, cwd: &mut Option<PathBuf>, read_only:
             exact.map_or_else(|| judge_text(script, project, cwd), |script| judge_command_in(&script, project, cwd))
         }),
         "eval" => judge_text(&args.join(" "), project, cwd),
+        "sudo" | "doas" => Verdict::Block("needs root").max(judge_text(&as_root(segment, &name), project, cwd)),
         n if inline_flags(n).is_some_and(|flags| args.iter().any(|a| inline_flag(flags, a))) => {
             // The cleaned words lost every quote, including the program's own; read the raw word instead.
             let flags = inline_flags(n).unwrap_or_default();
@@ -904,15 +904,22 @@ fn segment(segment: &str, project: Bounds, cwd: &mut Option<PathBuf>, read_only:
             let rehearsal = |why: &&str| {
                 *why == "publishes a package" && args.iter().filter(|a| a.contains("dry-run")).eq([&"--dry-run"]) && !args.contains(&"false")
             };
-            match (hit(BLOCK).filter(|_| !looks), hit(ASK).or(git).or_else(|| destroys(&name, &args)).filter(|why| !rehearsal(why))) {
-                (Some(why), _) => Verdict::Block(why),
-                (None, Some(why)) => Verdict::Ask(why),
-                _ if sql => Verdict::Ask("deletes database data"),
-                _ => Verdict::Allow,
-            }
+            let blocks = hit(BLOCK).filter(|_| !looks).map(Verdict::Block);
+            let asks = [hit(ASK), git, destroys(&name, &args), sql.then_some("deletes database data")].into_iter().flatten().filter(|why| !rehearsal(why)).map(Verdict::Ask);
+            blocks.into_iter().chain(asks).fold(Verdict::Allow, Verdict::max)
         }
     };
     verdict.max(own)
+}
+
+fn as_root(segment: &str, name: &str) -> String {
+    let mut words = shell_split(segment, char::is_whitespace).filter(|w| !w.is_empty()).skip_while(|w| !basename(&clean(w)).eq_ignore_ascii_case(name)).skip(1).peekable();
+    while let Some(flag) = words.next_if(|w| w.starts_with('-') || assignment(w)) {
+        if matches!(flag, "-u" | "-g" | "-h" | "-p" | "-C" | "-T" | "-U" | "-D" | "-R") {
+            words.next();
+        }
+    }
+    words.collect::<Vec<_>>().join(" ")
 }
 
 fn destroys(name: &str, args: &[&str]) -> Option<&'static str> {
@@ -923,10 +930,10 @@ fn destroys(name: &str, args: &[&str]) -> Option<&'static str> {
         "docker" | "docker-compose" | "podman" if has(&["down"]) && has(&["-v", "--volumes"]) || first == "volume" && matches!(second, "rm" | "prune") => Some(DELETES_CLOUD),
         "terraform" | "tofu" | "terragrunt" if has(&["destroy", "-destroy", "--destroy"]) => Some(DELETES_CLOUD),
         "kubectl" | "oc" if has(&["delete"]) => Some(DELETES_CLOUD),
-        "crontab" if !args.contains(&"-l") => Some("changes scheduled jobs"),
+        "crontab" if !args.contains(&"-l") && first != "-r" => Some("changes scheduled jobs"),
         "helm" if matches!(first, "uninstall" | "delete") => Some(DELETES_CLOUD),
         "dropdb" => Some("deletes database data"),
-        "gh" if second == "delete" && first != "release"
+        "gh" if second == "delete" && !matches!(first, "release" | "repo")
             || first == "api" && (has(&["-XDELETE", "--method=DELETE"]) || args.windows(2).any(|w| matches!(w[0], "-X" | "--method") && w[1].eq_ignore_ascii_case("delete"))) => Some("deletes something on GitHub"),
         "yarn" if first == "publish" || first == "npm" && second == "publish" => Some("publishes a package"),
         "bun" | "poetry" | "uv" if first == "publish" => Some("publishes a package"),
@@ -1625,6 +1632,7 @@ const HARD: &[&str] = &[
     "changes scheduled jobs",
     "edits repo metadata, agent config or secrets",
     "makes something run on its own in the cloud",
+    ASKED,
 ];
 
 const UNREADABLE: &[&str] = &[
@@ -1798,7 +1806,8 @@ fn git_config_risk(cmd: &str, nested: bool) -> bool {
 pub fn sandbox_escape<'a>(cmd: &str, cwd: &str, project: impl Into<Bounds<'a>>) -> Verdict {
     let project = project.into();
     let cmd = &filled(&documents(cmd).rest);
-    readings(cmd).fold(escape_line(cmd, cwd, project), |verdict, bare| verdict.max(escape_line(&bare, cwd, project)))
+    let verdict = readings(cmd).fold(escape_line(cmd, cwd, project), |verdict, bare| verdict.stricter(escape_line(&bare, cwd, project)));
+    if verdict == Verdict::Allow { verdict } else { verdict.max(Verdict::Ask("runs outside the sandbox")) }
 }
 
 fn escape_line(cmd: &str, cwd: &str, project: Bounds) -> Verdict {
@@ -2011,7 +2020,7 @@ fn steers_later(path: &str, project: &str) -> bool {
     named || crate::git::loaded_in(project).iter().any(|loaded| target.starts_with(loaded))
 }
 
-/// While leo fixes a pull request, the text that started the turn came from strangers. Its sandbox has no network,
+/// While leo fixes a pull request, the text that started the turn came from strangers. Its sandbox has no internet,
 /// so this only has to keep the agent inside it: every tool or command leo does not know to stay there is refused.
 pub fn fix_guard(t: &Thread, tool: &str, input: &Value, project: &str) -> Verdict {
     if !t.fixing() {

@@ -1381,6 +1381,10 @@ impl Thread {
         self.harness.pull.fixing.is_some()
     }
 
+    pub fn fix_serves(&self, foreign: bool) -> bool {
+        self.fixing() && !self.walled && !foreign
+    }
+
     /// Whether a finished fix has yet to be committed.
     pub fn uncommitted(&self) -> bool {
         self.harness.pull.fixing.as_ref().is_some_and(|f| f.from.is_some()) && self.status == Status::Idle && !self.last_turn_stopped

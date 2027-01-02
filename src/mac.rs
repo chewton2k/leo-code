@@ -13,7 +13,7 @@ mod imp {
     fn leos_windows() -> Vec<Retained<NSWindow>> {
         let (Some(mtm), Some(winits)) = (MainThreadMarker::new(), objc2::runtime::AnyClass::get("WinitWindow")) else { return vec![] };
         let windows = NSApplication::sharedApplication(mtm).windows();
-        windows.iter_retained().filter(|window| window.isKindOfClass(winits)).collect()
+        windows.iter_retained().filter(|window| window.isKindOfClass(winits) || window.isKindOfClass(PopoutPanel::class())).collect()
     }
 
     fn main_window() -> Option<Retained<NSWindow>> {
@@ -37,20 +37,60 @@ mod imp {
         areas.iter().map(|area| [area.origin.x, top - area.origin.y - area.size.height, area.size.width, area.size.height]).collect()
     }
 
-    pub fn keep_windows_apart() {
-        if let Some(mtm) = MainThreadMarker::new() {
-            NSWindow::setAllowsAutomaticWindowTabbing(false, mtm);
+    pub fn ready_for_popout() {
+        let Some(mtm) = MainThreadMarker::new() else { return };
+        NSWindow::setAllowsAutomaticWindowTabbing(false, mtm);
+        extern "C" fn panel(_: *mut std::ffi::c_void, _: *mut std::ffi::c_void) -> *mut NSWindow {
+            unsafe { objc2::msg_send![PopoutPanel::class(), alloc] }
+        }
+        let Some(winits) = objc2::runtime::AnyClass::get("WinitWindow").filter(|_| main_window().is_some()) else { return };
+        if PopoutPanel::class().instance_size() < winits.instance_size() {
+            return;
+        }
+        unsafe {
+            let imp: unsafe extern "C" fn() = std::mem::transmute(panel as extern "C" fn(_, _) -> _);
+            let maker = objc2::ffi::object_getClass((winits as *const objc2::runtime::AnyClass).cast());
+            objc2::ffi::class_addMethod(maker.cast_mut(), objc2::sel!(alloc).as_ptr(), Some(imp), c"@@:".as_ptr());
         }
     }
 
-    pub fn dress_popout(pinned: bool) {
-        use objc2_app_kit::{NSWindowButton, NSWindowCollectionBehavior as B};
+    objc2::declare_class!(
+        struct PopoutPanel;
+
+        unsafe impl ClassType for PopoutPanel {
+            #[inherits(NSWindow, objc2_app_kit::NSResponder, objc2_foundation::NSObject)]
+            type Super = objc2_app_kit::NSPanel;
+            type Mutability = objc2::mutability::MainThreadOnly;
+            const NAME: &'static str = "LeoPopoutPanel";
+        }
+
+        impl DeclaredClass for PopoutPanel {}
+
+        unsafe impl PopoutPanel {
+            #[method(canBecomeKeyWindow)]
+            fn can_become_key_window(&self) -> bool {
+                true
+            }
+        }
+    );
+
+    pub fn dress_popout(pinned: bool, x: f64, y: f64) {
+        use objc2_app_kit::{NSWindowButton, NSWindowCollectionBehavior as B, NSWindowStyleMask};
         let Some(main) = main_window() else { return };
         let Some(window) = leos_windows().into_iter().find(|window| *window != main) else { return };
         for button in [NSWindowButton::NSWindowMiniaturizeButton, NSWindowButton::NSWindowZoomButton] {
             if let Some(button) = window.standardWindowButton(button) {
                 button.setHidden(true);
             }
+        }
+        place_lights(&window, x, y);
+        unsafe { window.setHidesOnDeactivate(false) };
+        let mut style = window.styleMask();
+        style.set(NSWindowStyleMask::NonactivatingPanel, pinned && window.isKindOfClass(PopoutPanel::class()));
+        if window.styleMask() != style {
+            let typing_in = window.firstResponder();
+            window.setStyleMask(style);
+            window.makeFirstResponder(typing_in.as_deref());
         }
         let wanted = if pinned { B::CanJoinAllSpaces | B::FullScreenAuxiliary } else { B::Default };
         unsafe {
@@ -581,8 +621,13 @@ mod imp {
     /// Move the traffic lights into leo's 52px top bar, as leo notes does (Tauri's
     /// traffic_light_position): grow the title bar container, then place the three buttons.
     pub fn place_traffic_lights(x: f64, y: f64) {
+        if let Some(win) = main_window() {
+            place_lights(&win, x, y);
+        }
+    }
+
+    fn place_lights(win: &NSWindow, x: f64, y: f64) {
         use objc2_app_kit::NSWindowButton;
-        let Some(win) = main_window() else { return };
         let buttons = [NSWindowButton::NSWindowCloseButton, NSWindowButton::NSWindowMiniaturizeButton, NSWindowButton::NSWindowZoomButton]
             .map(|b| win.standardWindowButton(b));
         let [Some(close), Some(mini), Some(zoom)] = buttons else { return };
@@ -978,8 +1023,8 @@ mod imp {
         vec![]
     }
     pub fn minimize() {}
-    pub fn keep_windows_apart() {}
-    pub fn dress_popout(_: bool) {}
+    pub fn ready_for_popout() {}
+    pub fn dress_popout(_: bool, _: f64, _: f64) {}
     pub fn app_icon(_path: &str) -> Option<Vec<u8>> {
         None
     }

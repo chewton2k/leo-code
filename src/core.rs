@@ -2052,6 +2052,12 @@ impl Core {
         (!(foreign && freed)).then_some(attended && !foreign)
     }
 
+    pub(crate) fn picks(&self, thread: &str) -> crate::gate::Picks {
+        let foreign = self.runs_foreign_code(thread);
+        let st = self.lock();
+        st.thread(thread).map_or_else(Default::default, |t| crate::gate::Picks::new(&st.rules(&t.project), foreign || kept_strict(t)))
+    }
+
     pub(crate) fn decide(&self, thread: &str, verdict: crate::gate::Verdict, free: Option<bool>, tool: &str, inputs: &[Value], cwd: &str) -> crate::gate::Verdict {
         use crate::gate::{Verdict, deeds, loosened, merge_rule, ruled};
         let foreign = self.runs_foreign_code(thread);
@@ -2059,7 +2065,7 @@ impl Core {
             let st = self.lock();
             let Some(t) = st.thread(thread) else { return verdict };
             let rules = st.rules(&t.project);
-            let fixed = foreign || t.walled || t.fixing() || t.scout || t.ask_push;
+            let fixed = foreign || kept_strict(t);
             let merges: Vec<_> = inputs.iter().map(|input| {
                 let cmd = if tool == "Bash" { input["command"].as_str().unwrap_or_default().to_string() } else { input.to_string() };
                 merge_rule(t, &rules, !fixed && checks::own_work(&st, t), free, tool, &cmd)
@@ -4635,6 +4641,10 @@ pub(crate) fn leads<'a>(st: &'a State, thread: &str) -> impl Iterator<Item = &'a
 
 pub(crate) fn from_fork(st: &State, thread: &str) -> bool {
     leads(st, thread).any(Thread::on_fork)
+}
+
+fn kept_strict(t: &Thread) -> bool {
+    t.walled || t.fixing() || t.scout || t.ask_push
 }
 
 fn foreign_folders(st: &State, thread: &str) -> Vec<(String, String)> {

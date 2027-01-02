@@ -335,13 +335,12 @@ fn choices(ui: &mut Ui, buttons: Vec<Press>) -> Option<Do> {
     if buttons.is_empty() {
         return act;
     }
-    Frame::new().inner_margin(Margin { left: 8, right: 8, top: 4, bottom: 0 }).show(ui, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
-            for button in buttons {
-                act = button.quiet().show(ui, 0.0).or(act.take());
-            }
-        });
+    Frame::new().inner_margin(Margin { left: 8, right: 8, top: 6, bottom: 6 }).show(ui, |ui| {
+        ui.spacing_mut().item_spacing.y = 6.0;
+        for button in buttons {
+            let button = if matches!(button.act, Do::Change(_)) { button.quiet() } else { button };
+            act = button.show(ui, ui.available_width()).or(act.take());
+        }
     });
     if act.is_some() {
         egui::Popup::close_all(ui.ctx());
@@ -379,9 +378,13 @@ fn push_step(fixes: &Fixes, merge: Option<Press>) -> Option<Step> {
     Some(merge.into_iter().fold(step, Step::with).with(Press::new("Push", Do::Push).tip("Sends the fix to this pull request")))
 }
 
+const TESTS: egui::Vec2 = egui::vec2(360.0, 560.0);
+
 fn check_rows(ui: &mut Ui, pr: &Pr, cwd: &str, steps: &mut Steps, fix: Option<Option<&'static str>>) -> Option<Do> {
     let mut act = None;
-    egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+    let tall = (ui.ctx().content_rect().height() * 0.6).clamp(160.0, TESTS.y);
+    slim_bar(ui);
+    egui::ScrollArea::vertical().max_height(tall).min_scrolled_height(tall).auto_shrink([false, true]).show(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
         for (at, check) in pr.checks.iter().enumerate() {
             let (glyph, color) = check_mark(check.state);
@@ -744,6 +747,7 @@ impl Detail {
                 _ => (Lead::Icon(icon::X_CIRCLE, p().bad), "Tests failed".into()),
             };
             mark(ui, lead, "Tests", |ui| {
+                ui.set_width((ui.ctx().content_rect().width() - 40.0).clamp(150.0, TESTS.x));
                 let shown = if failed > 0 { failed } else { pr.checks.len() - pending };
                 heading(ui, &title, &format!("{shown} of {}", pr.checks.len()));
                 act = check_rows(ui, pr, cwd, &mut self.check_steps, (live && !fixing && fixes.made.is_none() && failed > 1).then_some(held));
@@ -963,6 +967,41 @@ mod tests {
         let (two, six, nine) = (shown(2), shown(6), shown(9));
         assert_eq!((two.x, six.x, nine.x), (264.0, 264.0, 264.0));
         assert!((two.y - 60.0).abs() < 1.0 && six.y > 180.0 && nine.y - six.y < 5.0, "{two} {six} {nine}");
+    }
+
+    #[test]
+    fn the_tests_menu_grows_when_a_test_opens_and_stops_at_its_limit() {
+        let fresh = || {
+            let ctx = egui::Context::default();
+            crate::theme::install(&ctx);
+            ctx
+        };
+        let ctx = fresh();
+        let checks = |count: usize| (0..count).map(|n| Check { name: format!("test {n}"), state: CheckState::Passed, link: format!("https://github.com/a/b/actions/runs/1/job/{n}") }).collect::<Vec<_>>();
+        let high = |ctx: &egui::Context, checks: &[Check], steps: &mut Steps| {
+            let (pr, mut size) = (Pr { checks: checks.to_vec(), ..Default::default() }, 0.0);
+            for frame in 0..12 {
+                let input = egui::RawInput { time: Some(ctx.input(|i| i.time) + frame as f64 * 0.1), screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 1000.0))), ..Default::default() };
+                let _ = ctx.run_ui(input, |ui| {
+                    let popup = egui::Popup::new(egui::Id::new("tests"), ui.ctx().clone(), egui::Rect::from_min_size(egui::pos2(40.0, 40.0), egui::vec2(80.0, 24.0)), ui.layer_id()).open(true);
+                    size = popup.show(|ui| {
+                        ui.set_width(TESTS.x);
+                        check_rows(ui, &pr, ".", steps, None)
+                    }).unwrap().response.rect.height();
+                });
+            }
+            size
+        };
+        let two = checks(2);
+        let mut steps = Steps::default();
+        let shut = high(&ctx, &two, &mut steps);
+        let lines = (0..9).map(|n| github::CheckStep { name: format!("step {n}"), state: github::StepState::Passed, seconds: Some(4), link: String::new() }).collect();
+        steps.read.insert(Steps::key(&two[0]), (Instant::now(), Ok(github::CheckSteps { steps: lines, ..Default::default() })));
+        steps.open.insert(format!("{}\n{}", two[0].name, two[0].link));
+        let open = high(&ctx, &two, &mut steps);
+        assert!(shut < 110.0 && open > shut + 9.0 * 28.0 - 1.0, "{shut} {open}");
+        let many = high(&fresh(), &checks(60), &mut Steps::default());
+        assert!(many > 500.0 && many < TESTS.y + 30.0, "{many}");
     }
 
     #[test]

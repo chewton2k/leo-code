@@ -14,6 +14,7 @@ pub enum Deed {
     Connected,
     Command(String),
     App(String, String),
+    Shipped(String),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -40,6 +41,7 @@ impl Deed {
         match self {
             Deed::PushMain | Deed::Merge => Say::Ask,
             Deed::Connected if asks_first => Say::Ask,
+            Deed::Shipped(_) => shipped(self).map_or(Say::Allow, |group| group.says(asks_first)),
             _ => Say::Allow,
         }
     }
@@ -52,7 +54,7 @@ impl Deed {
             Deed::OpenPull => "opens a pull request",
             Deed::Install => "installs packages",
             Deed::Connected => "changes something in a connected app",
-            Deed::Command(_) | Deed::App(..) => "is on your ask-first list",
+            Deed::Command(_) | Deed::App(..) | Deed::Shipped(_) => ASKED,
         }
     }
 }
@@ -321,7 +323,8 @@ pub fn loosened(verdict: Verdict, rules: &[Rule], deeds: &[Deed], tool: &str, in
     if allowed.is_empty() || UNREADABLE.contains(&why) {
         return verdict;
     }
-    let named = |deed: &&Deed| matches!(deed, Deed::Command(text) if judge_command(text, cwd) == verdict);
+    let picks = Picks::new(rules, false);
+    let named = |deed: &&Deed| matches!(deed, Deed::Command(text) if under(&picks, || judge_command(text, cwd)) == verdict);
     let clear = tool != "Bash" || !HARD.contains(&why) || allowed.iter().any(named);
     if clear && whole(tool, input) { Verdict::Allow } else { verdict }
 }

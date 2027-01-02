@@ -17,6 +17,7 @@ pub(crate) struct Confine {
     pub runs: Vec<PathBuf>,
     pub unloadable: Vec<PathBuf>,
     pub commands: bool,
+    pub serves: bool,
     pub marks: Vec<String>,
 }
 
@@ -92,6 +93,13 @@ const COMMAND_RULES: [&str; 11] = [
     "(deny process-info*)",
     "(allow process-info* (target same-sandbox))",
     "(deny file-read* file-write* file-ioctl (regex #\"^/dev/(tty|pty|r?disk|bpf)\"))",
+];
+
+const SERVE_RULES: [&str; 4] = [
+    "(allow network-bind (local ip \"localhost:*\"))",
+    "(allow network-inbound (local ip \"localhost:*\"))",
+    "(allow network-outbound (remote ip \"localhost:*\"))",
+    "(deny network-outbound (remote ip \"localhost:22\"))",
 ];
 
 fn real(path: &Path) -> PathBuf {
@@ -192,6 +200,9 @@ impl Confine {
         rule("deny file-write-unlink", params(above, "literal"));
         if self.commands {
             rules.extend(COMMAND_RULES.map(String::from));
+        }
+        if self.serves {
+            rules.extend(SERVE_RULES.map(String::from));
         }
         for mark in &self.marks {
             rules.push(format!("(deny mach-lookup (global-name \"{}\"))", marker("out", mark)));
@@ -330,6 +341,11 @@ mod tests {
         ] {
             assert!(!run(&confine, &escape), "{escape}");
         }
+        let serves = Confine { serves: true, ..confine.clone() };
+        let listens = "/usr/bin/nc -l 127.0.0.1 0 & sleep 0.3; kill $!";
+        assert!(run(&serves, listens) && !run(&confine, listens));
+        assert!(run(&serves, &format!("/usr/bin/nc -z 127.0.0.1 {port}")));
+        assert!(!run(&serves, "/usr/bin/nc -z -w 2 1.1.1.1 443") && !run(&serves, "/bin/launchctl list") && !run(&serves, "/usr/bin/nc -z 127.0.0.1 22"));
         let free = Confine { commands: true, writable: vec!["/".into()], ..Default::default() };
         assert!(run(&free, &format!("/bin/cat '{}'", hidden.join("key").display())), "the control must be able to read it");
         assert!(std::process::Command::new("/usr/bin/nc").args(["-z", "127.0.0.1", &port.to_string()]).status().unwrap().success());

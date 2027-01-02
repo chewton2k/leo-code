@@ -441,6 +441,11 @@ fn open_up(config: &mut Value, home: &Path, web: bool) {
     }
 }
 
+fn serve_here(config: &mut Value) {
+    config["permissions"]["leo"]["network"] = json!({"enabled": true, "mode": "limited", "allow_local_binding": true, "domains": {}});
+    config["features"]["network_proxy"] = json!(true);
+}
+
 fn thread_params(t: &Thread, cwd: &str, mcp: Option<&crate::mcp::Endpoint>, user_servers: &[String], walls: &[std::path::PathBuf], reach: &crate::state::Reach) -> Value {
     let mut p = json!({
         "cwd": cwd,
@@ -554,6 +559,9 @@ fn open(core: &Arc<Core>, id: &str, number: u64) -> Result<Option<Session>, Stri
             let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
             open_up(&mut params["config"], home.as_deref().unwrap_or(Path::new("/")), home.is_some() && srv.limits_web());
         }
+    }
+    if t.fix_serves(foreign) && srv.limits_web() {
+        serve_here(&mut params["config"]);
     }
     set_reply_style(&mut params, core.lock().settings.terse_replies, t.is_worker());
     if !t.scout {
@@ -1843,7 +1851,7 @@ fn apply(core: &Arc<Core>, srv: &Server, id: &str, number: u64, ev: Ev) {
                 let t = st.thread(id);
                 (t.map(|t| thread_dir(&st, t)).unwrap_or_default(), t.is_some_and(|t| t.scout), t.is_none_or(|t| t.status == Status::Stopping))
             };
-            let reach = core.reach(id);
+            let (reach, picks) = (core.reach(id), core.picks(id));
             let foreign = core.runs_foreign_code(id);
             let closed = foreign || core.lock().thread(id).is_some_and(|t| t.walled || t.fixing());
             let bounds = crate::gate::Bounds::new(&project, &reach.open).closed(closed);
@@ -1875,13 +1883,15 @@ fn apply(core: &Arc<Core>, srv: &Server, id: &str, number: u64, ev: Ev) {
                     };
                     let outside = !base.canonicalize().is_ok_and(|b| Path::new(&project).canonicalize().is_ok_and(|own| b.starts_with(own)));
                     let judge = |cmd: &str| judge_command_in(cmd, bounds, Some(base.as_path())).max(escape(cmd));
-                    let verdict = if detail.trim().is_empty() && actions.iter().all(|a| a.trim().is_empty()) {
-                        Verdict::Ask("runs an unspecified command")
-                    } else {
-                        actions.iter().fold(judge(&detail), |verdict, action| verdict.max(judge(action)))
-                    };
-                    let verdict = if typed { verdict.max(Verdict::Ask("runs a command leo cannot read")) } else { verdict };
-                    let verdict = if walled && outside { verdict.max(Verdict::Ask("runs outside the sandbox")) } else { verdict };
+                    let verdict = crate::gate::under(&picks, || {
+                        let verdict = if detail.trim().is_empty() && actions.iter().all(|a| a.trim().is_empty()) {
+                            Verdict::Ask("runs an unspecified command")
+                        } else {
+                            actions.iter().fold(judge(&detail), |verdict, action| verdict.max(judge(action)))
+                        };
+                        let verdict = if typed { verdict.max(Verdict::Ask("runs a command leo cannot read")) } else { verdict };
+                        if walled && outside { verdict.max(Verdict::Ask("runs outside the sandbox")) } else { verdict }
+                    });
                     asked = actions.iter().cloned().chain([detail.clone()]).collect();
                     if let Some(t) = &fixing {
                         contained = crate::gate::fix_guard(t, "Bash", &json!({"dangerouslyDisableSandbox": true}), &project);
@@ -1903,7 +1913,7 @@ fn apply(core: &Arc<Core>, srv: &Server, id: &str, number: u64, ev: Ev) {
                     let edit = srv.turns.lock().unwrap().values().find(|t| t.leo_id == id && t.number == number).and_then(|t| t.asked.get(&item).cloned());
                     change = Some((edit.unwrap_or_default(), detail.clone(), root.clone()));
                     let files = srv.turns.lock().unwrap().values().find(|t| t.leo_id == id && t.number == number).and_then(|t| t.files.get(&item).cloned());
-                    let verdict = file_verdict(files.as_deref(), root.is_some(), bounds);
+                    let verdict = crate::gate::under(&picks, || file_verdict(files.as_deref(), root.is_some(), bounds));
                     if let Some(t) = &fixing {
                         let edited = |path: &String| crate::gate::fix_guard(t, "Edit", &json!({"file_path": path}), &project);
                         contained = files.iter().flatten().map(edited).fold(contained, Verdict::max);
@@ -1965,10 +1975,11 @@ fn apply(core: &Arc<Core>, srv: &Server, id: &str, number: u64, ev: Ev) {
         Ev::ToolCall { request, name, detail } => {
             let free = core.runs_free(id);
             let input: Value = detail.split_once('\n').and_then(|(_, input)| serde_json::from_str(input).ok()).unwrap_or_default();
+            let picks = core.picks(id);
             let (settled, guards, stopping, cwd) = {
                 let st = core.lock();
                 let t = st.thread(id);
-                let settled = t.map_or(crate::gate::Verdict::Allow, |t| crate::gate::settle(crate::gate::judge_for(t, &name, &Value::Null, ""), free));
+                let settled = t.map_or(crate::gate::Verdict::Allow, |t| crate::gate::settle(crate::gate::under(&picks, || crate::gate::judge_for(t, &name, &Value::Null, "")), free));
                 let guards = t.map_or(crate::gate::Verdict::Allow, |t| crate::gate::publish_guard(t, &name, "").max(crate::gate::fix_guard(t, &name, &Value::Null, "")));
                 (settled, guards, t.is_none_or(|t| t.status == Status::Stopping), t.map(|t| thread_dir(&st, t)).unwrap_or_default())
             };
@@ -2291,7 +2302,7 @@ mod tests {
                     if request["method"] == "thread/start" {
                         let config = &request["params"]["config"];
                         let leo = &config["permissions"]["leo"];
-                        return (leo["filesystem"]["~/.cache/uv"] == "write", leo["network"]["enabled"] == true, config["web_search"] == "live");
+                        return (leo["filesystem"]["~/.cache/uv"] == "write", leo["network"]["enabled"] == true && leo["network"]["domains"]["*"] == "allow", config["web_search"] == "live");
                     }
                 }
                 (false, false, false)
@@ -3242,6 +3253,9 @@ mod tests {
                 assert_eq!(config["permissions"]["leo"]["filesystem"][format!("/home/{secret}")], "none");
             }
         }
+        let mut fix = json!({"permissions": {"leo": {"filesystem": {}}}});
+        serve_here(&mut fix);
+        assert_eq!(fix["permissions"]["leo"]["network"]["domains"], json!({}), "a fix reaches this Mac and no website");
         assert!(closed["permissions"]["leo"].get("network").is_none() && closed.get("features").is_none(), "without the limit, the web stays closed");
         assert_eq!(closed["permissions"]["leo"]["filesystem"]["~/.npm/_cacache"], "write");
     }
