@@ -1288,7 +1288,7 @@ impl Detail {
                         app.toast_as(Tone::Good, "Copied the link");
                     }
                     let Some(pull) = pull.as_ref().filter(|p| p.pr.state == "OPEN") else { return };
-                    if self.merge_job.is_none() && pull.pr.can_merge() && pull.standing.can_write && reviewing(pull).is_some_and(|given| given != "APPROVED") && menu_item(ui, icon::GIT_MERGE, "Merge", "", p().text).clicked() {
+                    if self.merge_job.is_none() && pull.pr.mergeable() && pull.standing.can_write && reviewing(pull).is_some_and(|given| given != "APPROVED") && menu_item(ui, icon::GIT_MERGE, "Merge", "", p().text).clicked() {
                         menu = Some(Menu::Merge);
                     }
                     if pull.standing.can_write {
@@ -1381,6 +1381,7 @@ impl Detail {
             } else {
                 let short = &head[..head.len().min(7)];
                 ui.add(egui::Label::new(RichText::new(format!("{} #{number} into {} at {short}?", method.action(), github::one_line(&pull.pr.base, 40))).font(medium(15.0)).color(p().text)).wrap());
+                super::details::checks_warning(ui, &pull.pr);
                 if let Some(warning) = warning {
                     ui.add(egui::Label::new(RichText::new(warning).color(p().warn)).wrap());
                 }
@@ -3570,6 +3571,16 @@ mod tests {
         ready.pr.comments.clear();
         (ready.review_needed, ready.pr.clear) = (false, true);
         has(&look(&mut app, &ready), &["3 fixes ready", "Merge", "Push"], &["Fix all"]);
+
+        let mut early = info.clone();
+        early.pr.head = "fed".into();
+        early.pr.comments.clear();
+        (early.review_needed, early.pr.unstable) = (false, true);
+        has(&look(&mut app, &early), &["Fix all", "Merge"], &["Ready to merge"]);
+        early.pr.checks[0].state = CheckState::Pending;
+        has(&look(&mut app, &early), &["Tests running", "Merge"], &["Ready to merge"]);
+        early.standing.can_write = false;
+        has(&look(&mut app, &early), &["Tests running"], &["Merge"]);
 
         info.pr.head = "def".into();
         info.pr.checks[0].state = CheckState::Pending;

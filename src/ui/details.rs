@@ -167,6 +167,13 @@ pub(super) fn counts(ui: &mut Ui, added: usize, removed: usize) {
     ui.label(RichText::new(format!("+{added}")).font(mono(SMALL)).color(p().added()));
 }
 
+pub(super) fn checks_warning(ui: &mut Ui, pr: &Pr) {
+    if let Some(unfinished) = pr.unfinished() {
+        let color = if pr.count(CheckState::Failed) > 0 { p().bad } else { p().orange };
+        ui.add(egui::Label::new(RichText::new(format!("{unfinished}.")).color(color)).wrap());
+    }
+}
+
 impl App {
     pub(super) fn pr_state(&self) -> Option<&str> {
         self.side.git.pr.as_ref().map(|pr| pr.state.as_str())
@@ -617,7 +624,7 @@ impl App {
                     tag(ui, "Waiting for checks", p().warn);
                 } else if pending && !watch.tried_head.is_empty() {
                     tag(ui, "Checking…", p().warn);
-                } else if pr.can_merge() {
+                } else if pr.mergeable() {
                     if ui.add(egui::Button::new(RichText::new("Merge").color(p().text)).fill(p().tint)).clicked() {
                         self.side.confirm_merge = Some((pr.number, pr.head.clone()));
                     }
@@ -645,6 +652,7 @@ impl App {
         if self.side.confirm_merge.as_ref().is_some_and(|(n, head)| *n == pr.number && *head == pr.head) {
             let method = self.core.lock().settings.merge_method;
             ui.add(egui::Label::new(RichText::new(format!("{} #{} into {}?", method.action(), pr.number, pr.base)).size(SMALL).color(p().warn)).wrap());
+            checks_warning(ui, pr);
             ui.horizontal(|ui| {
                 if ui.button("Confirm merge").clicked() {
                     self.side.confirm_merge = None;
